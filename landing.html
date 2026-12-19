@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#06080F">
+<meta name="description" content="Пульс Альт — умный напарник для создания сайтов, ботов, кода и карточек WB / Ozon. Скачайте для Windows, Android и iPhone.">
+<title>Пульс Альт — умный напарник для сайтов, ботов, кода и карточек WB / Ozon</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@600;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#06080F;
+    --blue:#3B82F6;
+    --indigo:#6366F1;
+    --amber:#F59E0B;
+    --gold:#FBBF24;
+    --text:#E8ECF5;
+    --muted:#8A94AB;
+    --muted-dim:rgba(138,148,171,0.55);
+    --glass:rgba(16,20,34,0.6);
+    --glass-line:rgba(255,255,255,0.08);
+    --spring:cubic-bezier(0.16,1,0.3,1);
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);color:var(--text);
+    font-family:'Inter','Segoe UI',-apple-system,BlinkMacSystemFont,system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+    overflow-x:hidden;line-height:1.6;
+  }
+  ::selection{background:rgba(59,130,246,0.30)}
+  ::-webkit-scrollbar{width:7px;height:7px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:rgba(138,148,171,0.22);border-radius:8px}
+  ::-webkit-scrollbar-thumb:hover{background:rgba(138,148,171,0.4)}
+
+  /* ============ Космический фон ============ */
+  .space{position:fixed;inset:0;z-index:0;pointer-events:none;background:var(--bg);overflow:hidden}
+  #starCanv{position:absolute;inset:0;width:100%;height:100%}
+  .nebula{position:absolute;border-radius:50%;filter:blur(70px);opacity:0;transition:opacity 2.2s ease}
+  body.loaded .nebula{opacity:var(--o,0.5)}
+  .nebula.n1{width:520px;height:520px;left:-140px;top:-120px;background:radial-gradient(circle,rgba(59,130,246,0.55),transparent 65%);--o:0.55}
+  .nebula.n2{width:460px;height:460px;right:-120px;top:18%;background:radial-gradient(circle,rgba(99,102,241,0.5),transparent 65%);--o:0.45}
+  .nebula.n3{width:420px;height:420px;left:28%;bottom:-160px;background:radial-gradient(circle,rgba(245,158,11,0.34),transparent 65%);--o:0.34}
+  .grid{
+    position:absolute;inset:0;
+    background-image:
+      linear-gradient(rgba(99,102,241,0.05) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(99,102,241,0.05) 1px,transparent 1px);
+    background-size:56px 56px;
+    -webkit-mask-image:radial-gradient(ellipse 70% 60% at 50% 40%,#000 30%,transparent 75%);
+    mask-image:radial-gradient(ellipse 70% 60% at 50% 40%,#000 30%,transparent 75%);
+  }
+
+  /* ============ Referral banner ============ */
+  #refBanner{
+    position:fixed;top:0;left:0;right:0;z-index:200;
+    background:linear-gradient(90deg,rgba(245,158,11,0.16),rgba(251,191,36,0.22),rgba(245,158,11,0.16));
+    border-bottom:1px solid rgba(251,191,36,0.35);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    transform:translateY(-100%);transition:transform .5s var(--spring);
+    text-align:center;padding:14px 20px;color:#FFE9BC;font-weight:600;font-size:14.5px;
+  }
+  #refBanner.show{transform:translateY(0)}
+  #refBanner b{color:var(--gold)}
+
+  /* ============ Nav ============ */
+  nav{position:fixed;top:0;left:0;right:0;z-index:100;display:flex;align-items:center;justify-content:space-between;padding:16px 40px;transition:background .3s ease,border-color .3s ease,border-bottom .3s;border-bottom:1px solid transparent}
+  nav.scrolled{background:rgba(6,8,15,0.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--glass-line)}
+  .nav-logo{display:flex;align-items:center;gap:10px;font-family:'Unbounded',sans-serif;font-size:16px;font-weight:800;letter-spacing:.5px}
+  .nav-logo .dot{width:12px;height:12px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#60A5FA,#3B82F6 55%,#6366F1);box-shadow:0 0 14px rgba(59,130,246,0.7);animation:pulse 2.4s var(--spring) infinite}
+  @keyframes pulse{0%,100%{box-shadow:0 0 10px rgba(59,130,246,0.5)}50%{box-shadow:0 0 24px rgba(99,102,241,0.9)}}
+  .nav-links{display:flex;gap:32px;align-items:center}
+  .nav-links a{color:var(--muted);text-decoration:none;font-size:14px;font-weight:500;transition:color .2s}
+  .nav-links a:hover{color:var(--text)}
+  .nav-cta{display:inline-flex;align-items:center;gap:8px;padding:11px 22px;border-radius:12px;border:none;cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;color:#fff;background:linear-gradient(135deg,var(--blue),var(--indigo));box-shadow:0 6px 24px rgba(59,130,246,0.35);text-decoration:none;transition:transform .18s,box-shadow .18s}
+  .nav-cta:hover{transform:translateY(-1px);box-shadow:0 10px 30px rgba(99,102,241,0.5)}
+  .burger{display:none;background:none;border:none;color:var(--text);font-size:24px;cursor:pointer}
+
+  /* ============ Layout ============ */
+  .wrap{position:relative;z-index:2;max-width:1200px;margin:0 auto;padding:0 40px}
+
+  /* ============ Hero ============ */
+  .hero{min-height:100vh;display:flex;align-items:center;justify-content:center;position:relative;padding:130px 0 60px}
+  .hero-inner{display:grid;grid-template-columns:1.05fr 0.95fr;gap:48px;align-items:center;width:100%}
+  .kicker{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;letter-spacing:.5px;color:#A5B4FC;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.3);padding:7px 14px;border-radius:20px;margin-bottom:22px}
+  .kicker .pulse-dot{width:8px;height:8px;border-radius:50%;background:var(--amber);box-shadow:0 0 12px var(--amber);animation:pulse 2s var(--spring) infinite}
+  .hero h1{
+    font-family:'Unbounded',sans-serif;font-weight:900;font-size:clamp(40px,6vw,68px);line-height:1.04;letter-spacing:1.5px;
+    background:linear-gradient(110deg,#9EC2FF 0%,#3B82F6 30%,#8B9BFF 58%,#FBBF24 100%);
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+  }
+  .hero .sub{font-size:clamp(16px,2.2vw,20px);color:var(--muted);font-weight:500;max-width:520px;margin-top:18px}
+  .hero .sub b{color:var(--text);font-weight:700}
+  .cta-row{display:flex;flex-wrap:wrap;gap:14px;margin-top:36px}
+  .btn{
+    display:inline-flex;align-items:center;gap:10px;padding:16px 26px;border-radius:14px;border:none;cursor:pointer;
+    font-family:inherit;font-size:15px;font-weight:700;color:#fff;text-decoration:none;
+    transition:transform .18s,box-shadow .18s,background .18s,border-color .18s;position:relative;overflow:hidden;
+  }
+  .btn:active{transform:scale(0.98)}
+  .btn-windows{background:linear-gradient(135deg,var(--blue),var(--indigo));box-shadow:0 10px 30px rgba(59,130,246,0.4)}
+  .btn-windows:hover{transform:translateY(-2px);box-shadow:0 16px 40px rgba(59,130,246,0.55)}
+  .btn-android{background:rgba(16,20,34,0.7);border:1px solid rgba(59,130,246,0.4);box-shadow:0 8px 24px rgba(0,0,0,0.4)}
+  .btn-android:hover{transform:translateY(-2px);border-color:rgba(59,130,246,0.7);background:rgba(59,130,246,0.12);box-shadow:0 12px 32px rgba(59,130,246,0.35)}
+  .btn-ios{background:rgba(16,20,34,0.7);border:1px solid rgba(251,191,36,0.4);box-shadow:0 8px 24px rgba(0,0,0,0.4)}
+  .btn-ios:hover{transform:translateY(-2px);border-color:rgba(251,191,36,0.75);background:rgba(245,158,11,0.12);box-shadow:0 12px 32px rgba(245,158,11,0.3)}
+  .btn .ico{font-size:19px}
+  .btn small{display:block;font-weight:500;font-size:11.5px;opacity:.75}
+  .btn big{font-size:15px;font-weight:700}
+  .btn-text{display:flex;flex-direction:column;align-items:flex-start;line-height:1.25}
+  .hero-note{margin-top:16px;font-size:12.5px;color:var(--muted-dim)}
+
+  .sphere-wrap{position:relative;display:flex;align-items:center;justify-content:center;height:520px}
+  #sphereHero{width:440px;height:440px;cursor:pointer;filter:drop-shadow(0 0 40px rgba(99,102,241,0.25))}
+  .sphere-halo{position:absolute;width:440px;height:440px;border-radius:50%;background:radial-gradient(circle,rgba(59,130,246,0.14),transparent 60%);animation:halo 5s var(--spring) infinite}
+  @keyframes halo{0%,100%{transform:scale(1);opacity:.8}50%{transform:scale(1.06);opacity:1}}
+  .hero-scroll{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);color:var(--muted-dim);font-size:12px;letter-spacing:1px;text-transform:uppercase;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .hero-scroll .line{width:1px;height:44px;background:linear-gradient(rgba(99,102,241,0.7),transparent);animation:drop 1.8s cubic-bezier(0.4,0,0.2,1) infinite}
+  @keyframes drop{0%{transform:scaleY(0);transform-origin:top}45%{transform:scaleY(1);transform-origin:top}55%{transform:scaleY(1);transform-origin:bottom}100%{transform:scaleY(0);transform-origin:bottom}}
+
+  /* ============ Sections generic ============ */
+  section{position:relative;padding:110px 0}
+  .sec-head{text-align:center;max-width:720px;margin:0 auto 56px}
+  .sec-eyebrow{font-size:12.5px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:var(--amber);margin-bottom:14px}
+  .sec-title{font-size:clamp(28px,4vw,42px);font-weight:800;font-family:'Unbounded',sans-serif;letter-spacing:.5px;line-height:1.15}
+  .sec-title .grad{background:linear-gradient(90deg,var(--blue),var(--indigo),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sec-sub{color:var(--muted);font-size:16.5px;margin-top:16px}
+
+  /* ============ Reveal ============ */
+  .reveal{opacity:0;transform:translateY(34px)}
+  .reveal.in{opacity:1;transform:none;transition:opacity .8s ease,transform .8s var(--spring)}
+  .reveal.d1{transition-delay:.08s}.reveal.d2{transition-delay:.16s}.reveal.d3{transition-delay:.24s}.reveal.d4{transition-delay:.32s}.reveal.d5{transition-delay:.4s}.reveal.d6{transition-delay:.48s}
+
+  /* ============ Interactive preview ============ */
+  .preview-wrap{position:relative;margin-top:10px}
+  .preview{
+    position:relative;border-radius:22px;overflow:hidden;border:1px solid var(--glass-line);
+    background:rgba(11,14,22,0.7);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+    box-shadow:0 40px 100px rgba(0,0,0,0.6);
+  }
+  .preview-titlebar{display:flex;align-items:center;gap:8px;padding:13px 18px;border-bottom:1px solid var(--glass-line);background:rgba(255,255,255,0.02)}
+  .pwt-dot{width:11px;height:11px;border-radius:50%}
+  .pwt-dot.r{background:#ff5f57}.pwt-dot.y{background:#febc2e}.pwt-dot.g{background:#28c840}
+  .pwt-title{margin-left:10px;font-size:12.5px;color:var(--muted)}
+  .preview-body{display:grid;grid-template-columns:210px 1fr;min-height:460px}
+  .preview-side{border-right:1px solid var(--glass-line);padding:16px 12px;display:flex;flex-direction:column;gap:4px;background:rgba(255,255,255,0.01)}
+  .ps-logo{display:flex;align-items:center;gap:9px;padding:6px 8px 16px;font-family:'Unbounded',sans-serif;font-size:13px;font-weight:800;color:#c3cdff}
+  .ps-logo .dot{width:11px;height:11px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#60A5FA,#3B82F6 60%,#6366F1);box-shadow:0 0 10px rgba(59,130,246,0.7)}
+  .ps-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:9px;color:var(--muted);font-size:12.5px;font-weight:500}
+  .ps-item.active{background:rgba(59,130,246,0.12);color:var(--text);border:1px solid rgba(59,130,246,0.2)}
+  .ps-item.online{margin-top:auto;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.25);color:#FFE9BC}
+  .ps-item .bd{width:8px;height:8px;border-radius:50%;background:var(--amber);box-shadow:0 0 10px var(--amber)}
+  .preview-main{display:flex;flex-direction:column;overflow:hidden}
+  .pm-bar{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--glass-line)}
+  .pm-field{flex:1;padding:9px 14px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid var(--glass-line);font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .pm-send{width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,var(--blue),var(--indigo));display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;box-shadow:0 4px 14px rgba(59,130,246,0.4)}
+  .pm-thread{flex:1;padding:18px;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+  .chat-line{display:flex;gap:10px;max-width:82%;opacity:0;transform:translateY(14px);transition:opacity .5s ease,transform .5s var(--spring)}
+  .chat-line.in{opacity:1;transform:none}
+  .chat-line.user{align-self:flex-end;flex-direction:row-reverse}
+  .chat-av{width:26px;height:26px;border-radius:8px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:13px}
+  .chat-line.ai .chat-av{background:linear-gradient(135deg,rgba(99,102,241,.2),rgba(59,130,246,.05));border:1px solid rgba(99,102,241,.3)}
+  .chat-line.user .chat-av{background:linear-gradient(135deg,rgba(245,158,11,.16),rgba(99,102,241,.05));border:1px solid rgba(245,158,11,.3)}
+  .chat-bubble{padding:10px 14px;border-radius:14px;font-size:12.5px;line-height:1.55;border:1px solid var(--glass-line);background:rgba(255,255,255,0.03)}
+  .chat-line.user .chat-bubble{background:linear-gradient(135deg,rgba(59,130,246,.14),rgba(99,102,241,.06));border-color:rgba(59,130,246,.25)}
+  .chat-line.ai .chat-bubble{border-left:2px solid var(--blue)}
+  .chat-bubble b{color:#c3cdff}
+  .chat-bubble .g{color:var(--amber);font-weight:600}
+  .steps{display:flex;gap:10px;margin-top:auto;padding-top:14px}
+  .step-chip{flex:1;display:flex;flex-direction:column;gap:6px;padding:11px 13px;border-radius:13px;background:rgba(255,255,255,0.025);border:1px solid var(--glass-line);font-size:11px;color:var(--muted);opacity:0;transform:translateY(16px);transition:all .5s var(--spring);transition-delay:var(--d)}
+  .step-chip.in{opacity:1;transform:none}
+  .step-chip .num{width:22px;height:22px;border-radius:50%;background:linear-gradient(135deg,var(--blue),var(--indigo));display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;color:#fff}
+  .step-chip b{color:var(--text);font-size:12px}
+  .step-chip .chk{color:var(--amber);font-size:10px;letter-spacing:.5px}
+
+  /* ============ Feature cards ============ */
+  .feat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:22px}
+  .feat-card{
+    position:relative;border-radius:20px;padding:30px 26px;overflow:hidden;
+    background:var(--glass);border:1px solid var(--glass-line);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    transition:transform .3s var(--spring),border-color .3s;
+  }
+  .feat-card:hover{transform:translateY(-6px);border-color:rgba(59,130,246,0.35)}
+  .feat-card::before{
+    content:'';position:absolute;top:0;left:0;right:0;bottom:0;opacity:0;z-index:0;
+    background:radial-gradient(280px circle at var(--mx,50%) var(--my,50%),rgba(59,130,246,0.13),transparent 45%);
+    transition:opacity .3s;pointer-events:none;
+  }
+  .feat-card:hover::before{opacity:1}
+  .feat-ico{font-size:32px;margin-bottom:18px;filter:drop-shadow(0 4px 14px rgba(99,102,241,0.4))}
+  .feat-card h3{font-size:18px;font-weight:750;margin-bottom:10px;color:var(--text)}
+  .feat-card p{font-size:13.5px;color:var(--muted);line-height:1.6}
+  .feat-tag{position:absolute;top:20px;right:20px;font-size:10.5px;font-weight:700;letter-spacing:1px;color:var(--amber);background:rgba(245,158,11,0.12);padding:4px 10px;border-radius:20px;border:1px solid rgba(245,158,11,0.25)}
+
+  /* ============ Referral section ============ */
+  .ref-card{
+    position:relative;border-radius:26px;padding:52px;overflow:hidden;
+    background:linear-gradient(135deg,rgba(99,102,241,0.14),rgba(59,130,246,0.08) 50%,rgba(245,158,11,0.1));
+    border:1px solid rgba(99,102,241,0.3);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  }
+  .ref-card::before{content:'';position:absolute;top:-120px;right:-80px;width:300px;height:300px;border-radius:50%;background:radial-gradient(circle,rgba(251,191,36,0.14),transparent 65%)}
+  .ref-grid{display:grid;grid-template-columns:1.1fr 0.9fr;gap:40px;align-items:center;position:relative;z-index:1}
+  .ref-title{font-size:clamp(24px,3vw,34px);font-weight:800;font-family:'Unbounded',sans-serif}
+  .ref-title .gold{color:var(--gold)}
+  .ref-desc{color:var(--muted);margin:16px 0 24px;font-size:15.5px}
+  .ref-perk{display:flex;align-items:center;gap:10px;font-size:14.5px;color:var(--text);margin-bottom:12px;font-weight:550}
+  .ref-perk .pm{color:var(--gold);font-weight:800}
+  .ref-actions{display:flex;flex-direction:column;gap:14px;background:rgba(6,8,15,0.5);border:1px solid var(--glass-line);padding:24px;border-radius:18px}
+  .ref-label{font-size:12px;color:var(--muted);font-weight:700;letter-spacing:1px;text-transform:uppercase}
+  .ref-link-box{display:flex;gap:10px}
+  .ref-link{flex:1;padding:13px 15px;border-radius:12px;border:1px solid var(--glass-line);background:rgba(255,255,255,0.03);color:var(--text);font-size:13px;font-family:inherit}
+  .ref-btn{padding:0 18px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--gold),var(--amber));color:#1a1203;font-weight:800;cursor:pointer;font-family:inherit}
+  .ref-copy-btn{padding:13px;border-radius:12px;border:1px solid rgba(59,130,246,0.4);background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff;font-weight:700;cursor:pointer;font-family:inherit;display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;transition:transform .18s}
+  .ref-copy-btn:hover{transform:translateY(-1px);box-shadow:0 8px 24px rgba(59,130,246,0.4)}
+
+  /* ============ Pricing ============ */
+  .price-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:22px;align-items:stretch}
+  .price-card{
+    position:relative;display:flex;flex-direction:column;border-radius:22px;padding:32px 26px;
+    background:var(--glass);border:1px solid var(--glass-line);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    transition:transform .3s var(--spring),border-color .3s,box-shadow .3s;
+  }
+  .price-card:hover{transform:translateY(-6px);border-color:rgba(59,130,246,0.4)}
+  .price-card.featured{
+    background:linear-gradient(160deg,rgba(99,102,241,0.18),rgba(59,130,246,0.06) 55%,rgba(245,158,11,0.1));
+    border:1px solid var(--gold);box-shadow:0 24px 70px rgba(245,158,11,0.16);
+  }
+  .price-badge{position:absolute;top:-13px;left:50%;transform:translateX(-50%);padding:6px 16px;border-radius:20px;background:linear-gradient(135deg,var(--gold),var(--amber));color:#1a1203;font-size:11px;font-weight:800;letter-spacing:.5px;white-space:nowrap;box-shadow:0 6px 18px rgba(245,158,11,0.4)}
+  .price-name{font-size:15px;font-weight:700;color:var(--text)}
+  .price-amount{font-family:'Unbounded',sans-serif;font-size:30px;font-weight:800;margin:12px 0 4px}
+  .price-amount .cur{font-size:16px;color:var(--muted)}
+  .price-amount.gold{color:var(--gold)}
+  .price-cap{font-size:12px;color:var(--muted);margin-bottom:18px}
+  .price-feats{list-style:none;margin-bottom:24px;display:flex;flex-direction:column;gap:9px}
+  .price-feats li{font-size:13px;color:var(--muted);display:flex;gap:9px;align-items:flex-start}
+  .price-feats li::before{content:'✓';color:var(--gold);font-weight:800;flex-shrink:0}
+  .pay-btn{margin-top:auto;width:100%;padding:14px;border-radius:13px;border:none;cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;color:#fff;background:linear-gradient(135deg,var(--blue),var(--indigo));transition:transform .18s,box-shadow .18s}
+  .pay-btn:hover{transform:translateY(-2px);box-shadow:0 10px 26px rgba(59,130,246,0.45)}
+  .pay-btn.gold{background:linear-gradient(135deg,var(--gold),var(--amber));color:#1a1203}
+  .pay-btn.gold:hover{box-shadow:0 10px 26px rgba(245,158,11,0.45)}
+  .pay-secure{text-align:center;font-size:12px;color:var(--muted-dim);margin-top:20px}
+
+  /* ============ Footer ============ */
+  footer{border-top:1px solid var(--glass-line);padding:56px 0 40px;position:relative;z-index:2}
+  .foot-grid{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:40px}
+  .foot-brand{font-family:'Unbounded',sans-serif;font-size:17px;font-weight:800;display:flex;align-items:center;gap:10px;margin-bottom:14px;color:var(--text)}
+  .foot-desc{color:var(--muted);font-size:13.5px;max-width:300px;line-height:1.7}
+  .foot-col h4{font-size:13px;font-weight:700;color:var(--text);margin-bottom:16px;letter-spacing:.5px}
+  .foot-col a{display:block;color:var(--muted);text-decoration:none;font-size:13.5px;padding:5px 0;transition:color .2s}
+  .foot-col a:hover{color:var(--blue)}
+  .foot-bottom{border-top:1px solid var(--glass-line);margin-top:44px;padding-top:24px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--muted-dim)}
+  .foot-legal{display:flex;gap:22px;flex-wrap:wrap}
+  .foot-legal a{color:var(--muted-dim);text-decoration:none;transition:color .2s}
+  .foot-legal a:hover{color:var(--text)}
+
+  /* ============ Modals ============ */
+  .modal-overlay{position:fixed;inset:0;z-index:300;background:rgba(4,6,10,0.66);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;opacity:0;transition:opacity .25s}
+  .modal-overlay.show{display:flex;opacity:1}
+  .modal-pop{width:440px;max-width:92vw;border-radius:22px;background:#0C101A;border:1px solid var(--gold);padding:34px;text-align:center;box-shadow:0 30px 90px rgba(0,0,0,0.6)}
+  .modal-ico{font-size:46px;margin-bottom:16px;filter:drop-shadow(0 6px 18px rgba(245,158,11,0.4))}
+  .modal-pop h2{font-size:20px;font-weight:800;margin-bottom:10px}
+  .modal-pop p{color:var(--muted);font-size:14px;line-height:1.6}
+  .modal-pop .pkg{color:var(--gold);font-weight:700}
+  .modal-close-btn{margin-top:22px;width:100%;padding:14px;border-radius:13px;border:none;background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff;font-weight:700;cursor:pointer;font-family:inherit;font-size:14px}
+  .toast{position:fixed;bottom:30px;left:50%;transform:translateX(-50%) translateY(20px);z-index:400;background:#0C101A;border:1px solid rgba(59,130,246,0.4);color:var(--text);padding:13px 22px;border-radius:13px;font-size:13.5px;font-weight:600;opacity:0;pointer-events:none;transition:all .3s var(--spring);box-shadow:0 14px 40px rgba(0,0,0,0.5)}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .toast.gold{border-color:rgba(245,158,11,0.5)}
+
+  @media(max-width:1080px){
+    .hero-inner{grid-template-columns:1fr;text-align:center;gap:30px}
+    .hero .sub{margin-left:auto;margin-right:auto}
+    .hero{min-height:auto;padding:130px 0 80px}
+    .cta-row{justify-content:center}
+    .kicker{margin-left:auto;margin-right:auto}
+    .sphere-wrap{height:420px}
+    #sphereHero{width:340px;height:340px}
+    .sphere-halo{width:340px;height:340px}
+    .feat-grid,.price-grid{grid-template-columns:repeat(2,1fr)}
+    .ref-grid{grid-template-columns:1fr}
+    .preview-body{grid-template-columns:1fr}
+    .preview-side{display:none}
+    .foot-grid{grid-template-columns:1fr 1fr}
+  }
+  @media(max-width:640px){
+    .wrap{padding:0 20px}
+    nav{padding:14px 20px}
+    .nav-links{display:none}
+    .burger{display:block}
+    .cta-row{flex-direction:column}
+    .btn{width:100%;justify-content:center}
+    .hero-scroll{display:none}
+    .sphere-wrap{height:340px}
+    #sphereHero{width:280px;height:280px}
+    .sphere-halo{width:280px;height:280px}
+    .feat-grid,.price-grid{grid-template-columns:1fr}
+    .ref-card{padding:30px}
+    section{padding:80px 0}
+    .steps{flex-direction:column}
+    .foot-grid{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<div class="space">
+  <canvas id="starCanv"></canvas>
+  <div class="grid"></div>
+  <div class="nebula n1"></div>
+  <div class="nebula n2"></div>
+  <div class="nebula n3"></div>
+</div>
+
+<div id="refBanner">🎁 <b>Вас пригласил друг</b> — вам начислено <b>+15 бонусных запросов</b>!</div>
+
+<nav id="nav">
+  <div class="nav-logo"><span class="dot"></span> Пульс Альт</div>
+  <div class="nav-links" id="navLinks">
+    <a href="#features">Возможности</a>
+    <a href="#preview">Превью</a>
+    <a href="#referral">Рефералка</a>
+    <a href="#pricing">Тарифы</a>
+    <a class="nav-cta" href="/download/windows" onclick="window._dlWindows(event)">💻 Скачать</a>
+  </div>
+  <button class="burger" id="burgerBtn">☰</button>
+</nav>
+
+<!-- ============ HERO ============ -->
+<header class="hero">
+  <div class="wrap hero-inner">
+    <div class="hero-text reveal in">
+      <div class="kicker"><span class="pulse-dot"></span> ИИ-напарник 3-в-1 для сети и маркетплейсов</div>
+      <h1>Пульс Альт</h1>
+      <p class="sub">Умный напарник для <b>создания сайтов, ботов, кода</b> и <b>карточек WB / Ozon</b> за минуты.</p>
+      <div class="cta-row">
+        <a class="btn btn-windows" href="/download/windows" id="btnWin">
+          <span class="ico">💻</span>
+          <span class="btn-text"><big>Скачать для Windows</big><small>PulseAlt_Windows.zip · ~42 МБ</small></span>
+        </a>
+        <a class="btn btn-android" href="/download/android" id="btnAnd">
+          <span class="ico">📱</span>
+          <span class="btn-text"><big>Скачать для Android</big><small>Мобильная установка</small></span>
+        </a>
+        <a class="btn btn-ios" href="/app" id="btnIos">
+          <span class="ico">🍎</span>
+          <span class="btn-text"><big>Установить на iPhone</big><small>PWA · Safari: Поделиться → «На экран "Домой"»</small></span>
+        </a>
+      </div>
+      <div class="hero-note">Бесплатный старт · 3 модели · без карты · готов через 1 минуту</div>
+    </div>
+    <div class="sphere-wrap reveal in d2">
+      <div class="sphere-halo"></div>
+      <canvas id="sphereHero"></canvas>
+    </div>
+  </div>
+  <div class="hero-scroll">Листайте вниз<span class="line"></span></div>
+</header>
+
+<!-- ============ INTERACTIVE PREVIEW ============ -->
+<section id="preview">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <div class="sec-eyebrow">Живая демонстрация</div>
+      <h2 class="sec-title">Как агент создаёт за <span class="grad">3 шага</span></h2>
+      <p class="sec-sub">Прямо на этом экране — как «Пульс Альт» собирает сайт и продающую карточку для Wildberries / Ozon.</p>
+    </div>
+    <div class="preview-wrap reveal">
+      <div class="preview">
+        <div class="preview-titlebar">
+          <span class="pwt-dot r"></span><span class="pwt-dot y"></span><span class="pwt-dot g"></span>
+          <span class="pwt-title">Пульс Альт — новая задача</span>
+        </div>
+        <div class="preview-body">
+          <div class="preview-side">
+            <div class="ps-logo"><span class="dot"></span> Пульс Альт</div>
+            <div class="ps-item active">💬 Новый чат</div>
+            <div class="ps-item">🌐 Сайт визитка</div>
+            <div class="ps-item">🛍️ Карточка WB</div>
+            <div class="ps-item">🤖 Telegram-бот</div>
+            <div class="ps-item">📑 Таблица</div>
+            <div class="ps-item">⚡ Автосборка</div>
+            <div class="ps-item online"><span class="bd"></span> 3 модели онлайн</div>
+          </div>
+          <div class="preview-main">
+            <div class="pm-bar">
+              <div class="pm-field">Собери продающую карточку товара для Ozon…</div>
+              <div class="pm-send">↑</div>
+            </div>
+            <div class="pm-thread" id="pmThread">
+              <div class="chat-line user" data-s="0">
+                <span class="chat-av">👤</span>
+                <div class="chat-bubble">Собери сайт-визитку для кофейни «Кофе&Код»: меню, адрес, кнопка заказа</div>
+              </div>
+              <div class="chat-line ai" data-s="1">
+                <span class="chat-av">✦</span>
+                <div class="chat-bubble"><b>Создал index.html</b> — визитку с меню и картой. Проверил код — ошибок нет.<br>Открыть в браузере? → <span class="g">готово ✓</span></div>
+              </div>
+              <div class="chat-line user" data-s="2">
+                <span class="chat-av">👤</span>
+                <div class="chat-bubble">Теперь карточку на Wildberries: беспроводные наушники, бесплатная доставка</div>
+              </div>
+              <div class="chat-line ai" data-s="3">
+                <span class="chat-av">✦</span>
+                <div class="chat-bubble">Готово: <b>заголовок + SEO</b> + <b>инфографика 5 слайдов</b> + <b>характеристики</b> + <b>юнит-экономика</b>. <span class="g">Сохранил kartochka.txt</span></div>
+              </div>
+              <div class="chat-line user" data-s="4">
+                <span class="chat-av">👤</span>
+                <div class="chat-bubble">И если просто, работал ли ты сегодня?</div>
+              </div>
+              <div class="chat-line ai" data-s="5">
+                <span class="chat-av">✦</span>
+                <div class="chat-bubble">Запущен, работаю. Задача: <b>сайт + карточка</b>. Оба файла готовы и проверены.</div>
+              </div>
+              <div class="steps">
+                <div class="step-chip" style="--d:0s"><span class="num">1</span><b>План файлов</b><span class="chk">list_files ✓</span></div>
+                <div class="step-chip" style="--d:.15s"><span class="num">2</span><b>Создание & проверка</b><span class="chk">write + check ✓</span></div>
+                <div class="step-chip" style="--d:.3s"><span class="num">3</span><b>Автоисправление</b><span class="chk">готово ✓</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FEATURES ============ -->
+<section id="features">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <div class="sec-eyebrow">Возможности</div>
+      <h2 class="sec-title">Всё нужное в <span class="grad">одном окне</span></h2>
+      <p class="sec-sub">Четыре суперсилы, которые работают прямо на вашем компьютере.</p>
+    </div>
+    <div class="feat-grid">
+      <div class="feat-card reveal">
+        <span class="feat-tag">Быстро</span>
+        <div class="feat-ico">🌐</div>
+        <h3>Сайты и боты за 1 минуту</h3>
+        <p>Опишите проект — агент сам соберёт сайт, бота, интерфейс и соберёт файлы в папку. Всё проверяется и исправляется автоматически.</p>
+      </div>
+      <div class="feat-card reveal d1">
+        <span class="feat-tag">Для селлеров</span>
+        <div class="feat-ico">🛍️</div>
+        <h3>SEO-карточки для WB и Ozon</h3>
+        <p>Продающий заголовок, SEO-описание, инфографика на 5 слайдов, характеристики и юнит-экономика — без запрещённых слов.</p>
+      </div>
+      <div class="feat-card reveal d2">
+        <span class="feat-tag">Умный код</span>
+        <div class="feat-ico">⚡</div>
+        <h3>Умный код и автоисправление</h3>
+        <p>Пишет готовый работающий код, а сам проверяет его (py_compile / node --check) и исправляет ошибки до полной готовности.</p>
+      </div>
+      <div class="feat-card reveal d3">
+        <span class="feat-tag">Три модели</span>
+        <div class="feat-ico">🎙️</div>
+        <h3>Голосовое управление и 3 модели</h3>
+        <p>GigaChat, DeepSeek и Gemini — переключайте в один клик. Диктуйте задачи голосом на русском языке.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ REFERRAL ============ -->
+<section id="referral">
+  <div class="wrap">
+    <div class="ref-card reveal">
+      <div class="ref-grid">
+        <div>
+          <div class="sec-eyebrow">Программа приглашений</div>
+          <div class="ref-title">🎁 Пригласи друга — <span class="gold">+15 запросов</span></div>
+          <p class="ref-desc">Поделитесь ссылкой, и каждый новый пользователь получит бонусные запросы, а вы — больше бесплатных возможностей.</p>
+          <div class="ref-perk"><span class="pm">+15</span> бонусных запросов новому другу</div>
+          <div class="ref-perk"><span class="pm">+25</span> запросов вам за каждого приглашённого</div>
+        </div>
+        <div class="ref-actions">
+          <span class="ref-label">Ваша персональная ссылка</span>
+          <div class="ref-link-box">
+            <input class="ref-link" id="refLink" readonly value="/?ref=you123">
+            <button class="ref-btn" id="refNew">⚡</button>
+          </div>
+          <button class="ref-copy-btn" id="refCopy">📋 Скопировать ссылку и текст приглашения</button>
+          <span class="ref-label" style="margin-top:6px">или заархивируйте ссылку в <a href="#referral" style="color:var(--blue)">настройках приложения</a></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ PRICING ============ -->
+<section id="pricing">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <div class="sec-eyebrow">Прозрачные тарифы</div>
+      <h2 class="sec-title">Честные цены, <span class="grad">без подписок</span></h2>
+      <p class="sec-sub">Оплата через ЮKassa. Начните бесплатно — платите только когда нужно больше.</p>
+    </div>
+    <div class="price-grid">
+      <div class="price-card reveal">
+        <div class="price-name">Бесплатный старт</div>
+        <div class="price-amount">0 <span class="cur">₽</span></div>
+        <div class="price-cap">навсегда, без карты</div>
+        <ul class="price-feats">
+          <li>До 40 запросов в день в GigaChat</li>
+          <li>Сайты, боты и карточки WB/Ozon</li>
+          <li>Голосовое управление</li>
+          <li>+15 запросов по рефералке</li>
+        </ul>
+        <button class="pay-btn" data-pkg="Старт бесплатно"><span>👍 Начать</span></button>
+      </div>
+      <div class="price-card reveal d1">
+        <div class="price-name">Старт</div>
+        <div class="price-amount">290 <span class="cur">₽</span></div>
+        <div class="price-cap">100 запросов · разовая</div>
+        <ul class="price-feats">
+          <li>100 запросов к DeepSeek</li>
+          <li>Полный доступ к сборке</li>
+          <li>Приоритет задач</li>
+          <li>Без ежемесячной оплаты</li>
+        </ul>
+        <button class="pay-btn" data-pkg="Старт · 100 запросов" data-amount="290"><span>💳 Оплатить</span></button>
+      </div>
+      <div class="price-card featured reveal d2">
+        <div class="price-badge">Популярный</div>
+        <div class="price-name">Профи</div>
+        <div class="price-amount gold">690 <span class="cur">₽</span></div>
+        <div class="price-cap">300 запросов · разовая</div>
+        <ul class="price-feats">
+          <li>300 запросов к DeepSeek и Gemini</li>
+          <li>Тяжёлые архитектурные задачи</li>
+          <li>Максимальное автоисправление</li>
+          <li>Лучшая цена за запрос</li>
+        </ul>
+        <button class="pay-btn gold" data-pkg="Профи · 300 запросов" data-amount="690"><span>💳 Оплатить</span></button>
+      </div>
+      <div class="price-card reveal d3">
+        <div class="price-name">Безлимит</div>
+        <div class="price-amount">1 290 <span class="cur">₽</span></div>
+        <div class="price-cap">30 дней · без ограничений</div>
+        <ul class="price-feats">
+          <li>Безлимит на все модели</li>
+          <li>30 дней доступа</li>
+          <li>Лучший для ежедневной работы</li>
+          <li>Без скрытых условий</li>
+        </ul>
+        <button class="pay-btn" data-pkg="Безлимит · 30 дней" data-amount="1290"><span>💳 Оплатить</span></button>
+      </div>
+    </div>
+    <div class="pay-secure reveal">🔒 Оплата защищена ЮKassa. Бонусные запросы зачисляются на ваше устройство автоматически.</div>
+  </div>
+</section>
+
+<!-- ============ FOOTER ============ -->
+<footer>
+  <div class="wrap">
+    <div class="foot-grid">
+      <div>
+        <div class="foot-brand"><span class="dot" style="width:11px;height:11px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#60A5FA,#3B82F6 60%,#6366F1);display:inline-block;box-shadow:0 0 12px rgba(59,130,246,0.7)"></span> Пульс Альт</div>
+        <div class="foot-desc">Умный ИИ-напарник для создания сайтов, ботов, кода и продающих карточек Wildberries и Ozon. Работает локально, в вашем распоряжении 3 модели.</div>
+      </div>
+      <div class="foot-col">
+        <h4>Продукт</h4>
+        <a href="#features">Возможности</a>
+        <a href="#preview">Превью</a>
+        <a href="#pricing">Тарифы</a>
+        <a href="#referral">Реферальная программа</a>
+      </div>
+      <div class="foot-col">
+        <h4>Загрузка</h4>
+        <a href="/download/windows" onclick="window._dlWindows(event)">💻 Windows</a>
+        <a href="/download/android" onclick="window._dlAndroid(event)">📱 Android</a>
+        <a href="/app" onclick="window._dlIos(event)">🍎 iPhone (PWA)</a>
+      </div>
+      <div class="foot-col">
+        <h4>Документы</h4>
+        <a href="#" data-legal="terms">📜 Правила и оферта</a>
+        <a href="#" data-legal="privacy">Политика конфиденциальности</a>
+        <a href="#" data-legal="copyright">© Авторские права</a>
+        <a href="#" data-legal="payments">Оплата и возврат</a>
+      </div>
+    </div>
+    <div class="foot-bottom">
+      <span>© 2026 Пульс Альт. Все права защищены.</span>
+      <div class="foot-legal">
+        <a href="#" data-legal="terms">📜 Правила, оферта и авторские права</a>
+        <a href="#" data-legal="privacy">Конфиденциальность</a>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<!-- ============ Modals ============ -->
+<div class="modal-overlay" id="payModal">
+  <div class="modal-pop">
+    <div class="modal-ico">💳</div>
+    <h2>Оплата через ЮKassa</h2>
+    <p>Тариф: <span class="pkg" id="payPkgName"></span> — <span class="pkg" id="payAmount"></span> ₽.<br>Подтвердите платёжное окно ЮKassa во всплывающем окне.</p>
+    <button class="modal-close-btn" id="payClose">Понятно</button>
+  </div>
+</div>
+<div class="modal-overlay" id="legalModal">
+  <div class="modal-pop" style="text-align:left">
+    <div class="modal-ico" id="legalIco">📜</div>
+    <h2 id="legalTitle">Правила и оферта</h2>
+    <p id="legalBody">Здесь будет юридический текст.</p>
+    <button class="modal-close-btn" id="legalClose">Закрыть</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* ============ Stellar background ============ */
+(function(){
+  var c=document.getElementById('starCanv'),ctx=c.getContext('2d');
+  var W,H,stars=[],pr=Math.min(window.devicePixelRatio||1,2);
+  function resize(){
+    W=c.clientWidth;H=c.clientHeight;c.width=W*pr;c.height=H*pr;ctx.setTransform(pr,0,0,pr,0,0);
+    initStars();
+  }
+  function initStars(){
+    stars=[];
+    var n=Math.floor(W*H/9000);
+    for(var i=0;i<n;i++){
+      stars.push({x:Math.random()*W,y:Math.random()*H,r:Math.random()*1.3+0.2,a:Math.random()*0.5+0.15,sp:Math.random()*0.5+0.15,ph:Math.random()*Math.PI*2});
+    }
+  }
+  var t=0;
+  function draw(){
+    t+=0.005;
+    ctx.clearRect(0,0,W,H);
+    for(var i=0;i<stars.length;i++){
+      var s=stars[i];
+      var alpha=s.a*(0.6+0.4*Math.sin(t*8*s.sp+s.ph));
+      ctx.globalAlpha=alpha;
+      ctx.fillStyle=Math.random()>0.85?'rgba(245,158,11,0.9)':'rgba(200,215,255,1)';
+      ctx.beginPath();ctx.arc(s.x,s.y,s.r,0,Math.PI*2);ctx.fill();
+    }
+    ctx.globalAlpha=1;
+    requestAnimationFrame(draw);
+  }
+  window.addEventListener('resize',resize);
+  resize();requestAnimationFrame(draw);
+  setTimeout(function(){document.body.classList.add('loaded');},80);
+})();
+
+/* ============ 3D energy sphere ============ */
+(function(){
+  var canvas=document.getElementById('sphereHero');if(!canvas)return;
+  var ctx=canvas.getContext('2d');var W,H,pr=Math.min(window.devicePixelRatio||1,2);
+  function resize(){
+    W=canvas.clientWidth;H=canvas.clientHeight;canvas.width=W*pr;canvas.height=H*pr;ctx.setTransform(pr,0,0,pr,0,0);
+  }
+  resize();window.addEventListener('resize',function(){if(canvas.isConnected)resize();});
+  var C1=[59,130,246],C2=[99,102,241],C3=[245,158,11];
+  function lerp(a,b,tt){return a+(b-a)*tt;}
+  function mix(tt){
+    if(tt>1)tt=1;if(tt<0)tt=0;
+    if(tt<0.5)return [lerp(C1[0],C2[0],tt*2),lerp(C1[1],C2[1],tt*2),lerp(C1[2],C2[2],tt*2)];
+    return [lerp(C2[0],C3[0],(tt-0.5)*2),lerp(C2[1],C3[1],(tt-0.5)*2),lerp(C2[2],C3[2],(tt-0.5)*2)];
+  }
+  function col(c,a){return 'rgba('+Math.round(c[0])+','+Math.round(c[1])+','+Math.round(c[2])+','+a+')';}
+  var N=64,parts=[];
+  for(var i=0;i<N;i++){
+    parts.push({a:Math.random()*Math.PI*2,b:Math.random()*Math.PI*2,r:0.45+Math.random()*1.0,sp:(0.4+Math.random()*0.8)*(Math.random()<0.5?-1:1),ph:Math.random()*Math.PI*2,hue:Math.random()});
+  }
+  var t=0,mx=0,my=0,tx=0,ty=0;
+  function move(e){
+    var r=canvas.getBoundingClientRect();
+    tx=((e.clientX-r.left)/r.width-0.5)*2;ty=((e.clientY-r.top)/r.height-0.5)*2;
+  }
+  canvas.addEventListener('mousemove',move);
+  canvas.addEventListener('touchmove',function(e){var tl=e.touches[0];move(tl);},{passive:true});
+  function draw(){
+    if(!canvas.isConnected)return;
+    t+=0.02;mx+=(tx-mx)*0.05;my+=(ty-my)*0.05;
+    ctx.clearRect(0,0,W,H);
+    var cx=W/2,cy=H/2,R=Math.min(W,H)*0.40;
+    var tiltX=mx*0.2,tiltY=my*0.2;
+    var glow=ctx.createRadialGradient(cx+tiltX,cy+tiltY,0,cx+tiltX,cy+tiltY,R*1.3);
+    glow.addColorStop(0,'rgba(59,130,246,0.20)');glow.addColorStop(0.5,'rgba(99,102,241,0.08)');glow.addColorStop(1,'rgba(59,130,246,0)');
+    ctx.fillStyle=glow;ctx.beginPath();ctx.arc(cx,cy,R*1.3,0,Math.PI*2);ctx.fill();
+    var pulse=1+0.03*Math.sin(t*1.6);
+    for(var k=0;k<3;k++){
+      var rot=t*0.5+k*Math.PI/3;
+      ctx.save();ctx.translate(cx+tiltX,cy+tiltY);ctx.rotate(Math.sin(t*0.3+k)*0.15);
+      ctx.beginPath();ctx.ellipse(0,0,R*Math.abs(Math.cos(rot))*0.92*pulse,R*0.5*pulse,0,0,Math.PI*2);
+      ctx.strokeStyle='rgba(99,102,241,'+(0.12+0.05*Math.sin(t))+')';ctx.lineWidth=1;ctx.stroke();ctx.restore();
+    }
+    for(var i=0;i<parts.length;i++){
+      var p=parts[i],ang=p.a+t*p.sp,wob=p.ph+t*0.8;
+      var prx=cx+Math.cos(ang)*Math.sin(p.b+wob*0.3)*R*p.r*pulse+tiltX;
+      var pry=cy+Math.sin(ang)*Math.sin(p.b+wob*0.3)*R*p.r*pulse+tiltY;
+      var depth=Math.cos(p.b+wob*0.3);
+      var size=1.3+(depth>0?1.3:0);
+      ctx.fillStyle=col(mix(p.hue),0.3+0.55*Math.abs(depth));
+      ctx.beginPath();ctx.arc(prx,pry,size,0,Math.PI*2);ctx.fill();
+    }
+    var px=cx-R*1.5+((t*0.45)%3.0)*R;
+    ctx.beginPath();ctx.moveTo(px,cy-R*0.85);
+    for(var j=0;j<=24;j++){
+      var x=px+(j/24)*R,d=Math.abs(x-px)/R;
+      var y=cy-Math.sin(d*Math.PI)*R*0.34*Math.sin(t*0.7);
+      ctx.lineTo(x,y);
+    }
+    var grad=ctx.createLinearGradient(0,cy-R,0,cy+R);
+    grad.addColorStop(0,'rgba(245,158,11,0.85)');grad.addColorStop(0.5,'rgba(99,102,241,0.8)');grad.addColorStop(1,'rgba(59,130,246,0.9)');
+    ctx.strokeStyle=grad;ctx.lineWidth=2;ctx.shadowColor='rgba(99,102,241,0.6)';ctx.shadowBlur=9;ctx.stroke();ctx.shadowBlur=0;
+    var cg=ctx.createRadialGradient(cx,cy,0,cx,cy,R*0.42);
+    cg.addColorStop(0,'rgba(99,102,241,0.4)');cg.addColorStop(0.5,'rgba(59,130,246,0.12)');cg.addColorStop(1,'rgba(59,130,246,0)');
+    ctx.fillStyle=cg;ctx.beginPath();ctx.arc(cx,cy,R*0.42,0,Math.PI*2);ctx.fill();
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+
+/* ============ Nav + burger ============ */
+(function(){
+  var nav=document.getElementById('nav');
+  function scan(){nav.classList.toggle('scrolled',window.scrollY>30);}
+  window.addEventListener('scroll',scan);scan();
+  var burger=document.getElementById('burgerBtn'),links=document.getElementById('navLinks');
+  burger.addEventListener('click',function(){
+    var vis=links.style.display==='flex';
+    links.style.display=vis?'none':'flex';
+    links.style.flexDirection='column';
+    links.style.position='absolute';links.style.top='64px';links.style.left='0';links.style.right='0';
+    links.style.background='rgba(6,8,15,0.95)';links.style.padding='20px';links.style.gap='16px';
+    links.style.backdropFilter='blur(14px)';links.style.borderBottom='1px solid var(--glass-line)';
+  });
+})();
+
+/* ============ Reveal on scroll ============ */
+(function(){
+  var io=new IntersectionObserver(function(entries){
+    entries.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target);}});
+  },{threshold:0.12});
+  document.querySelectorAll('.reveal').forEach(function(el){io.observe(el);});
+})();
+
+/* ============ Feature card spotlight ============ */
+document.querySelectorAll('.feat-card').forEach(function(card){
+  card.addEventListener('mousemove',function(e){
+    var r=card.getBoundingClientRect();
+    card.style.setProperty('--mx',(e.clientX-r.left)+'px');
+    card.style.setProperty('--my',(e.clientY-r.top)+'px');
+  });
+});
+
+/* ============ Interactive preview ============ */
+(function(){
+  var lines=document.querySelectorAll('#pmThread .chat-line');
+  var chips=document.querySelectorAll('#pmThread .step-chip');
+  var started=false;
+  var io=new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting&&!started){started=true;
+        var i=0;
+        var id=setInterval(function(){
+          if(i<lines.length){lines[i].classList.add('in');i++;}
+          else{clearInterval(id);chips.forEach(function(c){c.classList.add('in');});}
+        },900);
+        io.disconnect();
+      }
+    });
+  },{threshold:0.3});
+  io.observe(document.getElementById('pmThread'));
+})();
+
+/* ============ Referral ============ */
+(function(){
+  var params=new URLSearchParams(window.location.search);
+  var refId=params.get('ref');
+  if(refId){
+    var b=document.getElementById('refBanner');
+    b.classList.add('show');
+    setTimeout(function(){b.classList.remove('show');},6000);
+    var inp=document.getElementById('refLink');
+    inp.value=window.location.origin+window.location.pathname+'/?ref='+refId;
+    document.getElementById('refNew').style.display='none';
+  }
+  function makeInvite(){
+    var myRef=document.getElementById('refLink').value;
+    var u=new URL(window.location.href);u.searchParams.set('ref','myname');
+    return 'Привет! Попробуй «Пульс Альт» — ИИ-напарник для сайтов, ботов и карточек WB/Ozon.\nПо ссылке тебе начислят +15 бонусных запросов:\n'+myRef;
+  }
+  document.getElementById('refCopy').addEventListener('click',function(){
+    var text=makeInvite();
+    var ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');}catch(e){}
+    document.body.removeChild(ta);
+    showToast('Ссылка и текст приглашения скопированы 🎉','gold');
+  });
+  document.getElementById('refNew').addEventListener('click',function(){
+    var inp=document.getElementById('refLink');
+    inp.value=window.location.origin+window.location.pathname+'/?ref=you'+Math.floor(Math.random()*9000+1000);
+    showToast('Ссылка обновлена — делитесь!','gold');
+  });
+})();
+
+/* ============ Download actions ============ */
+function dlWindows(e){ } /* резерв, сервер отдаёт файл напрямую */
+window._dlWindows=function(e){ };
+window._dlAndroid=function(e){ };
+window._dlIos=function(e){ };
+
+/* ============ Pricing / payment ============ */
+document.querySelectorAll('.pay-btn').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var pkg=btn.dataset.pkg,amount=btn.dataset.amount;
+    document.getElementById('payPkgName').textContent=pkg;
+    document.getElementById('payAmount').textContent=amount||'0';
+    openModal('payModal');
+  });
+});
+function openModal(id){var m=document.getElementById(id);m.classList.add('show');m.style.display='flex';}
+function closeModal(id){var m=document.getElementById(id);m.classList.remove('show');setTimeout(function(){m.style.display='none';},220);}
+document.getElementById('payClose').addEventListener('click',function(){closeModal('payModal');});
+document.getElementById('legalClose').addEventListener('click',function(){closeModal('legalModal');});
+document.querySelectorAll('.modal-overlay').forEach(function(m){
+  m.addEventListener('click',function(e){if(e.target===m)closeModal(m.id);});
+});
+
+/* ============ Legal ============ */
+var LEGAL={
+  terms:{ico:'📜',title:'Правила и оферта',body:'Эта оферта регулирует использование программы «Пульс Альт». Устанавливая и используя продукт, вы принимаете условия настоящего соглашения.\n\nПрограмма предоставляется «как есть». Проектный ИИ-агент выполняет сборку кода автоматически; конечную проверку и ответственность за использование сгенерированных файлов несёт пользователь.\n\nПолный текст доступен по запросу: support@pulsealt.ru'},
+  privacy:{ico:'🔒',title:'Политика конфиденциальности',body:'Пульс Альт работает локально на вашем устройстве. Тексты задач и сгенерированные файлы не передаются третьим лицам, кроме случая обращения к выбранным вами облачным моделям при платных запросах.\n\nПодробности — по запросу: support@pulsealt.ru'},
+  copyright:{ico:'©',title:'Авторские права',body:'© 2026 Пульс Альт. Все права защищены. Название, логотип и интерфейс являются собственностью правообладателя.\n\nЗапрещено полное или частичное копирование продукта без письменного разрешения.'},
+  payments:{ico:'💳',title:'Оплата и возврат',body:'Оплата производится через сервис ЮKassa. Тарифы являются разовыми пакетами запросов или подпиской на 30 дней.\n\nПосле оплаты бонусные запросы зачисляются автоматически. При возникновении вопросов пишите: support@pulsealt.ru'}
+};
+document.querySelectorAll('[data-legal]').forEach(function(a){
+  a.addEventListener('click',function(e){
+    e.preventDefault();
+    var k=a.dataset.legal,item=LEGAL[k];
+    if(!item)return;
+    document.getElementById('legalIco').textContent=item.ico;
+    document.getElementById('legalTitle').textContent=item.title;
+    document.getElementById('legalBody').textContent=item.body;
+    openModal('legalModal');
+  });
+});
+
+/* ============ Toast ============ */
+var toastT;
+function showToast(msg,isGold){
+  var t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast show'+(isGold?' gold':'');
+  clearTimeout(toastT);toastT=setTimeout(function(){t.className='toast';},2800);
+}
+</script>
+</body>
+</html>
