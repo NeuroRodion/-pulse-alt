@@ -13,9 +13,9 @@ HOST = "0.0.0.0"
 
 
 def main() -> None:
-    port = int(os.environ.get("PORT", "8080"))
+    port = int(os.environ.get("PORT", "8000"))
     httpd = ThreadingHTTPServer((HOST, port), _Handler)
-    print(f"Пульс Альт · лендинг: http://{HOST}:{port}")
+    print(f"Server listening on {HOST}:{port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

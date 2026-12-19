@@ -163,16 +163,16 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    port = 8000
+    port = int(os.environ.get("PORT", "8000"))
     if len(sys.argv) > 1 and sys.argv[1] == "--port":
         try:
             port = int(sys.argv[2])
         except (IndexError, ValueError):
             print("Использование: python web_server.py [--port 8000]")
             sys.exit(1)
-    host = "127.0.0.1"
+    host = "0.0.0.0"
     httpd = ThreadingHTTPServer((host, port), _Handler)
-    print(f"Пульс Альт · лендинг: http://{host}:{port}")
+    print(f"Server listening on {host}:{port}")
     print(f"  landing.html:     {os.path.exists(LANDING)}")
     print(f"  dist/PulseAlt:    {os.path.isdir(DISTRO_DIR)}  (→ /download/windows)")
     print(f"  index.html (PWA): {os.path.exists(APP_UI)}  (→ /app)")
