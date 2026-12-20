@@ -1817,7 +1817,9 @@ async def _zip_build(folder, user_key, build_id):
 # ---------------------------------------------------------------------------
 async def _cors_middleware(request, handler):
     if request.method == "OPTIONS":
-        return web.Response(status=204, headers=_cors_headers(request))
+        # Любой preflight-запрос отвечаем 200 OK с полным набором CORS-заголовков,
+        # чтобы браузеры и приложения не видели «Failed to fetch».
+        return web.Response(status=200, headers=_cors_headers(request))
     response = await handler(request)
     for k, v in _cors_headers(request).items():
         response.headers[k] = v
@@ -1844,8 +1846,8 @@ def _cors_headers(request):
         allow = CORS_ORIGINS[0]
     return {
         "Access-Control-Allow-Origin": allow,
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, Authorization",
         "Access-Control-Allow-Credentials": "false" if allow == "*" else "true",
     }
 
