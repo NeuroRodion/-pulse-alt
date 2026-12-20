@@ -1,4 +1,43 @@
+"""Пульс Альт — десктопный клиент (локальное окно pywebview + облачный бэкенд).
+
+Архитектура «клиент ↔ облако»:
+  * Локально на ПК работают только операции с проектом:
+      - выбор папки проекта (Tk-диалог),
+      - чтение и правка файлов,
+      - локальная сборка кода (агент-цикл) и запуск результата в браузере,
+      - открытие готовых HTML-файлов и экспорт ZIP.
+  * Все запросы к нейросетям (GigaChat, DeepSeek, Gemini), учёт лимитов,
+    реферальная программа и оплата ЮKassa выполняются ЧЕРЕЗ облачный бэкенд
+    (server.py) по адресу PULSEALT_API_BASE. На локальной машине НЕ хранится
+    ни одного секретного ключа — только идентификатор клиента (не секрет),
+    который передаётся в заголовке X-User-Key.
+
+    Если сервер при запуске не может достучаться до облачного API, клиент
+    всё равно открывается и показывает понятное сообщение «облако недоступно».
+
+Запуск:
+    python app.py                 # окно pywebview
+    PULSEALT_API_BASE=... python app.py   # переопределить адрес облака
+
+Локальные эндпоинты (aiohttp, 127.0.0.1):
+    GET  /                        — UI приложения (index.html)
+    POST /api/select_folder       — выбор папки проекта на этом ПК
+    GET  /api/local_project       — текущая выбранная папка
+    POST /api/list_files          — перечислить файлы папки
+    POST /api/read_file           — прочитать файл
+    POST /api/write_file          — записать/изменить файл
+    POST /api/local_build         — сборка кода в выбранную папку (модели — облако)
+    POST /api/open_browser        — запустить index.html в браузере
+    POST /api/open_file           — открыть готовый HTML в браузере
+    POST /api/export_zip          — упаковать папку в ZIP
+
+Прокси на облачный бэкенд:
+    GET  /api/ping /api/models /api/limits /api/payment_result
+    POST /api/chat /api/build /api/redeem_referral /api/pay /api/set_owner_key
+"""
+
 import os
+import re
 import socket
 import sys
 import threading
@@ -12,6 +51,30 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 WINDOW_BG_COLOR = "#07090F"
+
+# Облачный бэкенд (единственное место, где указывается адрес; секретов здесь НЕТ).
+CLOUD_API_BASE = os.environ.get(
+    "PULSEALT_API_BASE", "https://bot-1797720534-3104-neurorodion-dev.bothost.tech"
+).rstrip("/")
+
+MAX_AGENT_STEPS = 8
+REQUEST_RUB_RATE = 10.0
+
+# Модельный диапазон совпадает с облачным сервером (id используются как есть).
+MODELS = {
+    "gigachat": {"id": "gigachat", "label": "🇷🇺 GigaChat · Базовый", "model": "GigaChat"},
+    "deepseek": {"id": "deepseek", "label": "⚡ DeepSeek V4.1 Flash · Код", "model": "deepseek/deepseek-v4.1-flash-1214"},
+    "gemini": {"id": "gemini", "label": "🧠 Gemini Helium · Профи", "model": "google/gemini-helium"},
+}
+
+APP_DATA = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PulseAlt"
+)
+_CMD_README = (
+    "Проект сгенерирован ИИ-агентом «Пульс Альт».\n"
+    "Запуск: pip install -r requirements.txt, затем запустите главный файл.\n"
+    "Папка: {folder}\nСгенерировано: {date}\n"
+)
 
 
 def _resource_path(*names):
@@ -30,167 +93,13 @@ def _resource_path(*names):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), *names)
 
 
-_ENV_PATH = _resource_path(".env")
-
-
-def _load_dotenv_simple(path):
-    """Лёгкая замена python-dotenv: тянем только os (stdlib), чтобы не тащить
-    внешние импорты на верхнем уровне — окно должно показываться мгновенно."""
-    try:
-        if not os.path.exists(path):
-            return
-        with open(path, "r", encoding="utf-8-sig") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, _, v = line.partition("=")
-                os.environ[k.strip()] = v.strip()
-    except Exception:  # noqa: BLE001
-        pass
-
-
-_load_dotenv_simple(_ENV_PATH)
-
-
-def _getenv(key, default=""):
-    return os.getenv(key, default).strip()
-
-
-# ---- Ключи (подтягиваем POLZA параллельно из bot\.env если нужно) ----
-# Сначала пробуем вшитый/соседний .env, затем известные места.
-def _fallback_env_value(key):
-    for path in [
-        r"C:\Users\Admin\Documents\bot\.env",
-        r"C:\Users\Admin\Documents\vk_bot\.env",
-    ]:
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8-sig") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            k, _, v = line.partition("=")
-                            if k.strip() == key:
-                                return v.strip()
-        except Exception:
-            continue
-    return ""
-
-
-GIGACHAT_CREDENTIALS = _getenv("GIGACHAT_CREDENTIALS", _fallback_env_value("GIGACHAT_CREDENTIALS"))
-GIGACHAT_AUTH_URL = _getenv(
-    "GIGACHAT_AUTH_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
-)
-GIGACHAT_API_BASE = _getenv(
-    "GIGACHAT_API_BASE", "https://gigachat.devices.sberbank.ru/api/v1"
-).rstrip("/")
-GIGACHAT_SCOPE = _getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
-GIGACHAT_MODEL = _getenv("GIGACHAT_MODEL", "GigaChat")
-
-POLZA_API_KEY = _getenv("POLZA_API_KEY", _fallback_env_value("POLZA_API_KEY"))
-POLZA_API_BASE = _getenv("POLZA_API_BASE", "https://api.polza.ai/api/v1").rstrip("/")
-POLZA_CHAT_URL = POLZA_API_BASE + "/chat/completions"
-
-YOOKASSA_SHOP_ID = _getenv("YOOKASSA_SHOP_ID", _fallback_env_value("YOOKASSA_SHOP_ID"))
-YOOKASSA_SECRET_KEY = _getenv("YOOKASSA_SECRET_KEY", _fallback_env_value("YOOKASSA_SECRET_KEY"))
-
-OWNER_KEY = _getenv("OWNER_KEY", "PULSE-OWNER-498325143")
-
-DAILY_BUDGET_RUB = int(_getenv("DAILY_BUDGET_RUB", "100") or 100)
-NEWBIE_FREE_REQUESTS = int(_getenv("NEWBIE_FREE_REQUESTS", "10") or 10)
-DAILY_FREE_LIMIT = int(_getenv("DAILY_FREE_LIMIT", "40") or 40)
-
-MAX_AGENT_STEPS = 8
-
-# ---- Три уровня моделей ----
-# requests_used: сколько «запросов» (дневных для GigaChat / бонусных для Polza) тратит модель
-# rub_weight / REQUEST_RUB_RATE: сводные расходы в бюджет Polza.ai
-REQUEST_RUB_RATE = 10.0
-MODELS = {
-    "gigachat": {
-        "id": "gigachat",
-        "label": "🇷🇺 GigaChat · Базовый",
-        "channel": "gigachat",
-        "model": GIGACHAT_MODEL,
-        "desc": "Бесплатный Сбер GigaChat · 0 ₽, тратит суточные запросы",
-        "requests_used": 1,
-        "weight": 0,
-    },
-    "deepseek": {
-        "id": "deepseek",
-        "label": "⚡ DeepSeek V4.1 Flash · Код",
-        "channel": "polza",
-        "model": "deepseek/deepseek-v4.1-flash-1214",
-        "desc": "Сложный код и многофайловая сборка · 1 платный запрос",
-        "requests_used": 1,
-        "weight": 1,
-    },
-    "gemini": {
-        "id": "gemini",
-        "label": "🧠 Gemini Helium · Профи",
-        "channel": "polza",
-        "model": "google/gemini-helium",
-        "desc": "Тяжёлые архитектурные и исследовательские задачи · 2 платных запроса",
-        "requests_used": 2,
-        "weight": 2,
-    },
-}
-
-PACKAGES = [
-    {"id": "p100", "name": "Пакет · 100 запросов", "price": "290", "quota": 100},
-    {"id": "p300", "name": "Пакет · 300 запросов", "price": "690", "quota": 300},
-    {"id": "p30d", "name": "Безлимит · 30 дней", "price": "1290", "quota": -1, "days": 30},
-]
-PACKAGE_MAP = {p["id"]: p for p in PACKAGES}
-
-REFERRAL_NEW = 15    # новому пользователю
-REFERRAL_INVITER = 25  # пригласившему
-
-_DB_PATH = os.path.join(
-    os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PulseAlt"),
-    "pulsealt.db",
-)
-
-_gigachat_token = None
-_gigachat_token_expires = None
-_GIGACHAT_SEMAPHORE = None
-_RETRYABLE_STATUS = (429, 500, 502, 503, 504)
-
-_chat_system = (
-    "Ты — Пульс Альт, умный, дружелюбный и премиальный ИИ-ассистент на русском языке. "
-    "Общайся коротко и по существу, помогай с вопросами, текстами, кодом, идеями и планированием. "
-    "Отвечай развёрнуто, когда нужно, и лаконично — когда просят кратко."
-).strip()
-
-# Специализированный системный промпт для селлеров маркетплейсов (WB / Ozon / Яндекс Маркет)
+# Специализированный системный промпт для селлеров маркетплейсов (WB / Ozon / Яндекс Маркет).
+# Только клиентская подсказка для определения тематики; сам запрос уходит в облако.
 _MARKETPLACE_SYSTEM = (
     "Ты — эксперт по карточкам товаров на маркетплейсах Wildberries, Ozon и Яндекс Маркет. "
     "По запросу селлера выдавай готовый к копированию, структурированный результат с чёткими "
     "разделами и заголовками. Используй прямое форматирование (заголовки, списки, таблицы через "
-    "табуляцию), чтобы текст можно было сразу вставить в карточку или редактор.\n\n"
-    "При любом профильном запросе раскрывай следующие блоки (если они уместны по контексту):\n"
-    "1. ПРОДАЮЩИЙ ЗАГОЛОВОК — до 2–3 вариантов: короткий цепляющий (до ~60–64 символов) и "
-    "расширенный с ключами. Ключевые слова вплетай естественно, БЕЗ спама, повторов "
-    "и запрещённых WB/Ozon слов («лучший», «самый», «оригинальный», «№1», «дёшево», «скидка», "
-    "«бесплатно», «новинка» и т.п.). Предупреждай, если какое-то слово может быть заблокировано.\n"
-    "2. SEO-ОПИСАНИЕ — структурированный текст (1000+ символов): лид-абзац с пользой для покупателя, "
-    "характеристики, преимущества, применение, условия гарантии/возврата. Разбей на абзацы "
-    "и маркированные списки. Добавь список из 10–15 семантических ключей на нижнем уровне.\n"
-    "3. ИНФОГРАФИКА: 5 СЛАЙДОВ — для каждого слайда отдельно укажи, ЧТО разместить и какой текст/"
-    "цифру вынести крупно, чтобы поднять CTR: (1) товар с ключевой выгодой, (2) размеры/состав/"
-    "преимущество, (3) применение/в контексте, (4) сравнение или «до/после», (5) гарантии, отзывы, "
-    "призыв к действию. Не рекомендую текст, запрещённый модерацией.\n"
-    "4. ТАБЛИЦА ХАРАКТЕРИСТИК — готовые строки «параметр | значение» по товару.\n"
-    "5. ЮНИТ-ЭКОНОМИКА — расчёт при указанных исходных: себестоимость/закуп, цена на площадке, "
-    "комиссия WB (≈15%)/Ozon, логистика, эквайринг, налог, итоговая «чистая» маржа и рентабельность "
-    "в %. Если данных нет — покажи формулу и пример с подставленными типовыми значениями, "
-    "закрыто введите пользовательские цифры.\n"
-    "6. ОТВЕТЫ НА ОТЗЫВЫ — 2–3 готовых вежливых ответа на типовые отзывы (негативный про брак/доставку, "
-    "вопрос про размер, благодарность), каждая до 3–4 предложений, без обвинения покупателя.\n\n"
-    "Если запрос не про карточку, а про общий вопрос, отвечай как обычный ассистент. "
-    "Соблюдай официальные правила Wildberries, Ozon и законодательство РФ о торговле и защите "
-    "прав потребителей — не продвигай запрещённые категории и приёмы."
+    "табуляцию), чтобы текст можно было сразу вставить в карточку или редактор."
 ).strip()
 
 
@@ -237,114 +146,72 @@ class _TkPicker:
         return self.result
 
 
-# ---------------------------------------------------------------------------
-# GigaChat (бесплатный Сбер, ssl=False, очередь Semaphore(1))
-# ---------------------------------------------------------------------------
-async def _get_gigachat_token() -> str:
-    global _gigachat_token, _gigachat_token_expires
-    if _gigachat_token and _gigachat_token_expires and datetime.now() < _gigachat_token_expires:
-        return _gigachat_token
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "RqUID": str(uuid.uuid4()),
-        "Authorization": f"Basic {GIGACHAT_CREDENTIALS}",
-    }
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            GIGACHAT_AUTH_URL, headers=headers, data={"scope": GIGACHAT_SCOPE}, ssl=False
-        ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-    _gigachat_token = data["access_token"]
-    _gigachat_token_expires = datetime.now() + timedelta(minutes=25)
-    return _gigachat_token
-
-
-async def _gigachat_request(messages, timeout=90.0, temperature=0.4) -> str:
-    async def _call():
-        token = await _get_gigachat_token()
-        payload = {"model": GIGACHAT_MODEL, "messages": messages, "temperature": temperature}
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
-        async with aiohttp.ClientSession() as s:
-            async with s.post(
-                f"{GIGACHAT_API_BASE}/chat/completions",
-                headers=headers,
-                json=payload,
-                ssl=False,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                if resp.status >= 400:
-                    body = (await resp.text())[:300]
-                    raise RuntimeError(f"GigaChat HTTP {resp.status}: {body}")
-                data = await resp.json()
-                return (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-
-    last_exc = None
-    for attempt in range(3):
+def _client_key() -> str:
+    """Устойчивый идентификатор клиента (НЕ секрет) для облачных лимитов/рефералки/оплаты."""
+    try:
+        os.makedirs(APP_DATA, exist_ok=True)
+        p = os.path.join(APP_DATA, "client_key.txt")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                key = f.read().strip()
+            if key:
+                return key
+        import hashlib
+        host = socket.gethostname() or "unknown"
+        user = os.environ.get("USERNAME", os.path.expanduser("~"))
+        key = "ck_" + hashlib.sha256((host + "|" + user).encode()).hexdigest()[:24]
         try:
-            async with _GIGACHAT_SEMAPHORE:
-                return await _call()
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            retryable = isinstance(exc, (ConnectionError, OSError, TimeoutError)) or (
-                "HTTP" in str(exc)
-                and any(f"HTTP {code}" in str(exc) for code in _RETRYABLE_STATUS)
-            )
-            if not retryable or attempt >= 2:
-                break
-            await asyncio.sleep(1.2 * (attempt + 1))
-    raise RuntimeError(f"GigaChat не ответил: {last_exc}")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(key)
+        except Exception:  # noqa: BLE001
+            pass
+        return key
+    except Exception:  # noqa: BLE001
+        return "guest"
 
 
 # ---------------------------------------------------------------------------
-# Polza.ai (мощные модели) — OpenAI-совместимый endpoint
+# Облачный прокси — ЕДИНСТВЕННЫЙ путь ко всем AI-запросам, лимитам, оплате.
+# Секреты живут только на сервере; сюда попадает только идентификатор клиента.
 # ---------------------------------------------------------------------------
-async def _polza_request(model: str, messages, timeout=120.0, temperature=0.4) -> str:
-    payload = {"model": model, "messages": messages, "temperature": temperature}
+async def _cloud_request(method: str, path: str, body=None, query=None):
+    import asyncio
+    import aiohttp
+
+    url = CLOUD_API_BASE + path
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {POLZA_API_KEY}",
+        "X-User-Key": _client_key(),
         "Accept": "application/json",
     }
-    last_exc = None
-    for attempt in range(3):
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.post(
-                    POLZA_CHAT_URL,
-                    headers=headers,
-                    json=payload,
-                    ssl=True,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    body = await resp.text()
-                    if resp.status >= 400:
-                        raise RuntimeError(f"Polza.ai HTTP {resp.status}: {body[:300]}")
-                    data = json.loads(body)
-                    return (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            retryable = isinstance(exc, (ConnectionError, OSError, TimeoutError)) or (
-                "HTTP" in str(exc)
-                and any(f"HTTP {code}" in str(exc) for code in _RETRYABLE_STATUS)
-            )
-            if not retryable or attempt >= 2:
-                break
-            await asyncio.sleep(1.2 * (attempt + 1))
-    raise RuntimeError(f"Polza.ai не ответил: {last_exc}")
+    timeout = aiohttp.ClientTimeout(total=300)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async with s.request(method, url, headers=headers, json=body, params=query or {}) as resp:
+            try:
+                payload = await resp.json(content_type=None)
+            except Exception:  # noqa: BLE001
+                text = await resp.text()
+                payload = {"ok": False, "error": text[:500]}
+            return payload, resp.status
 
 
 async def _model_request(model_id: str, messages, temperature=0.4) -> str:
-    """Маршрутизация запроса к выбранной модели."""
-    cfg = MODELS.get(model_id, MODELS["gigachat"])
-    if cfg["channel"] == "polza":
-        return await _polza_request(cfg["model"], messages, temperature=temperature)
-    return await _gigachat_request(messages, temperature=temperature)
-
-
-def _model_worker_label(channel: str) -> str:
-    return "Polza.ai" if channel == "polza" else "GigaChat"
+    """Запрос к модели ЧЕРЕЗ облачный бэкенд (без локальных ключей)."""
+    if not messages:
+        raise RuntimeError("Пустое сообщение")
+    last = messages[-1]
+    user_text = (last.get("content") or "").strip()
+    history = messages[:-1] if len(messages) > 1 else []
+    try:
+        payload, _status = await _cloud_request(
+            "POST", "/api/chat",
+            {"message": user_text, "history": history, "model": model_id},
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Облако недоступно: {exc}") from exc
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or "Облачный бэкенд не ответил")
+    return (payload.get("reply") or "").strip()
 
 
 def _strict_roles(messages):
@@ -364,195 +231,7 @@ def _strict_roles(messages):
 
 
 # ---------------------------------------------------------------------------
-# База: лимиты, рефералы, оплата, бюджет расходов
-# ---------------------------------------------------------------------------
-def _db_conn():
-    os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(_DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=DELETE")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS users(
-            user_key TEXT PRIMARY KEY,
-            daily_requests INTEGER NOT NULL DEFAULT 0,
-            bonus_requests INTEGER NOT NULL DEFAULT 0,
-            unlimited_until TEXT,
-            last_day TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS referrals(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ref_key TEXT UNIQUE,
-            owner_user TEXT,
-            created TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS redeemed_refs(
-            ref_key TEXT, user_key TEXT, PRIMARY KEY(ref_key, user_key)
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS payments(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_key TEXT, package TEXT, amount TEXT, payment_id TEXT,
-            status TEXT, created TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS budget(
-            day TEXT PRIMARY KEY, spent_rub REAL NOT NULL DEFAULT 0
-        )"""
-    )
-    conn.commit()
-    return conn
-
-
-def _ensure_user(conn, user_key):
-    today = date.today().isoformat()
-    row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
-    if row is None:
-        conn.execute(
-            "INSERT INTO users(user_key,bonus_requests,daily_requests,last_day) "
-            "VALUES(?,?,0,?)",
-            (user_key, NEWBIE_FREE_REQUESTS, today),
-        )
-    else:
-        if row["last_day"] != today:
-            conn.execute(
-                "UPDATE users SET daily_requests=0, last_day=? WHERE user_key=?",
-                (today, user_key),
-            )
-    conn.commit()
-
-
-def _current_user_key():
-    return "owner" if _is_owner() else _machine_key()
-
-
-def _is_owner():
-    try:
-        # Владелец: запущен на личном ПК (системный профиль Admin) ЛИБО использован мастер-ключ.
-        profile_admin = os.path.expanduser("~").lower().endswith("admin")
-        if profile_admin:
-            return True
-        # Если задан мастер-ключ OWNER_KEY, сверяем с глобальной переменной/сайтом.
-        entered = getattr(sys, "_pulsealt_owner_key", "") or ""
-        if OWNER_KEY and entered and entered == OWNER_KEY:
-            return True
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _machine_key():
-    try:
-        import hashlib
-        host = socket.gethostname() or "unknown"
-        user = os.environ.get("USERNAME", os.path.expanduser("~"))
-        return hashlib.sha256((host + "|" + user).encode()).hexdigest()[:16]
-    except Exception:  # noqa: BLE001
-        return "guest"
-
-
-def _spent_today() -> float:
-    conn = _db_conn()
-    row = conn.execute("SELECT spent_rub FROM budget WHERE day=?", (date.today().isoformat(),)).fetchone()
-    conn.close()
-    return float(row["spent_rub"] if row else 0)
-
-
-def _budget_ok(weight: int) -> bool:
-    if weight <= 0:
-        return True
-    return (_spent_today() + weight * REQUEST_RUB_RATE) <= DAILY_BUDGET_RUB
-
-
-def _spend_rub(weight: int):
-    if weight <= 0:
-        return
-    conn = _db_conn()
-    day = date.today().isoformat()
-    conn.execute(
-        "INSERT INTO budget(day,spent_rub) VALUES(?,?) "
-        "ON CONFLICT(day) DO UPDATE SET spent_rub=spent_rub+excluded.spent_rub",
-        (day, weight * REQUEST_RUB_RATE),
-    )
-    conn.commit()
-    conn.close()
-
-
-def _usage(user_key):
-    conn = _db_conn()
-    _ensure_user(conn, user_key)
-    row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
-    conn.close()
-    unlimited_until = row["unlimited_until"] or ""
-    unlimited = bool(unlimited_until) and date.fromisoformat(unlimited_until) >= date.today()
-    return {
-        "daily_requests": row["daily_requests"],
-        "bonus_requests": row["bonus_requests"],
-        "unlimited": unlimited,
-        "unlimited_until": unlimited_until,
-    }
-
-
-def check_quota(user_key, model_id):
-    """Проверяет, можно ли пользователю совершить запрос выбранной моделью.
-    Возвращает (ok: bool, reason: str)."""
-    cfg = MODELS.get(model_id, MODELS["gigachat"])
-    if _is_owner():
-        # владелец: безлимит по запросам, но действует стоп-кран расходов Polza
-        if cfg["channel"] == "polza" and not _budget_ok(cfg["weight"]):
-            return False, "Достигнут суточный лимит расходов (стоп-кран). Вернитесь на бесплатный GigaChat."
-        return True, ""
-    usage = _usage(user_key)
-    if usage["unlimited"]:
-        if cfg["channel"] == "polza" and not _budget_ok(cfg["weight"]):
-            return False, "Достигнут суточный лимит расходов (стоп-кран). Вернитесь на бесплатный GigaChat."
-        return True, ""
-    if cfg["id"] == "gigachat":
-        if usage["daily_requests"] >= DAILY_FREE_LIMIT:
-            return False, "Сегодняшние бесплатные запросы исчерпаны. Пригласите друга или пополните лимиты."
-        return True, ""
-    need = cfg["requests_used"]
-    if usage["bonus_requests"] < need:
-        return False, "Недостаточно бонусных запросов для этой модели. Пригласите друга или купите пакет."
-    if not _budget_ok(cfg["weight"]):
-        return False, "Достигнут суточный лимит расходов. Используйте бесплатный GigaChat."
-    return True, ""
-
-
-def record_usage(user_key, model_id, success=True):
-    cfg = MODELS.get(model_id, MODELS["gigachat"])
-    if _is_owner():
-        if success:
-            _spend_rub(cfg["weight"])
-        return
-    conn = _db_conn()
-    _ensure_user(conn, user_key)
-    usage = _usage(user_key)
-    if not usage["unlimited"]:
-        if cfg["id"] == "gigachat":
-            conn.execute("UPDATE users SET daily_requests=daily_requests+1 WHERE user_key=?", (user_key,))
-        else:
-            conn.execute(
-                "UPDATE users SET bonus_requests=MAX(0,bonus_requests-?) WHERE user_key=?",
-                (cfg["requests_used"], user_key),
-            )
-        conn.commit()
-    if success:
-        _spend_rub(cfg["weight"])
-    conn.close()
-
-
-def _referral_link(user_key: str) -> str:
-    return f"pulsealt://referral/{user_key}"
-
-
-# ---------------------------------------------------------------------------
-# Агент-разработчик: автономный цикл до MAX_AGENT_STEPS шагов
+# Агент-разработчик: локальная сборка в выбранную папку (модели — облако)
 # ---------------------------------------------------------------------------
 _BUILD_SYSTEM = (
     "Ты — автономный ИИ-агент-разработчик «Пульс Альт». Работаешь пошагово в реальной папке "
@@ -569,7 +248,8 @@ def _json_extract(text):
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
         raise ValueError("Ответ агента не содержит JSON-объекта")
-    return json.loads(text[start : end + 1])
+    import json
+    return json.loads(text[start:end + 1])
 
 
 def _safe_name(description):
@@ -579,7 +259,6 @@ def _safe_name(description):
 
 
 def _list_files(folder):
-    """list_files: перечисляет файлы проекта."""
     existing = []
     if os.path.isdir(folder):
         for root, _dirs, fnames in os.walk(folder):
@@ -591,7 +270,7 @@ def _list_files(folder):
 
 
 def _check_code(path):
-    """check_code: py_compile / node --check."""
+    import subprocess
     ext = os.path.splitext(path)[1].lower()
     if ext == ".py":
         try:
@@ -615,19 +294,68 @@ def _check_code(path):
     return True, "OK"
 
 
-async def _ai_build(channel, folder, description):
-    """Пошаговый цикл агента: plan, write, check, fix. Использует выбранную модель."""
+async def _write_one(model_id, rel, description, files, existing_content, operation):
+    prompt = (
+        f"Ты пишешь файл «{rel}» для проекта по описанию ниже. "
+        "Верни строго JSON объект вида {\"content\": \"...полное содержимое файла...\"}. "
+        "Внутри JSON экранируй кавычки и переносы строк корректно.\n"
+        f"Проект будет содержать файлы: {', '.join(files)}\n"
+        f"Описание: {description}"
+    )
+    if operation == "read_file+write_file" and existing_content:
+        prompt += "\n\nСуществующее содержимое файла (обнови, сохранив нужную часть):\n" + existing_content[:6000]
+    text = await _model_request(
+        model_id,
+        _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
+        temperature=0.3,
+    )
+    try:
+        data = _json_extract(text)
+        content = str(data.get("content", ""))
+    except Exception:  # noqa: BLE001
+        content = f"# Ошибка генерации файла: {text[:200]}"
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
+        content = re.sub(r"\s*```\s*$", "", content, count=1)
+    return content
+
+
+async def _fix_one(model_id, rel, description, old_content, bad):
+    errs = "; ".join(f"{r}: {m}" for r, m in bad)
+    prompt = (
+        f"Файл «{rel}» содержит ошибки синтаксиса/проверки:\n{errs}\n\n"
+        "Верни строго JSON объект вида {\"content\": \"...\"} "
+        "с исправленным полным содержимым файла. "
+        "Сохрани всю логику, исправь именно ошибки. Не добавляй markdown-ограждения.\n"
+        f"Описание проекта: {description}\n\nТекущее содержимое файла:\n" + old_content
+    )
+    text = await _model_request(
+        model_id,
+        _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
+        temperature=0.2,
+    )
+    try:
+        data = _json_extract(text)
+        content = str(data.get("content", ""))
+    except Exception:  # noqa: BLE001
+        content = old_content
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
+        content = re.sub(r"\s*```\s*$", "", content, count=1)
+    return content
+
+
+async def _ai_build(model_id, folder, description):
+    import asyncio
     files_created = []
     steps = []
     attempt = 0
-    label_worker = _model_worker_label(channel)
+    label_worker = "облако"
 
     while attempt < MAX_AGENT_STEPS:
         attempt += 1
         name_hint = _safe_name(description)
         py_name = f"{name_hint}.py"
-
-        # --- Шаг 1: list_files + план файлов ---
         existing = _list_files(folder)
         existing_str = ", ".join(existing) if existing else "(пусто)"
         plan_prompt = (
@@ -638,7 +366,7 @@ async def _ai_build(channel, folder, description):
             f"Главный Python-модуль назови {py_name}. Описание:\n" + description
         )
         text = await _model_request(
-            channel,
+            model_id,
             _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": plan_prompt}]),
         )
         try:
@@ -660,11 +388,10 @@ async def _ai_build(channel, folder, description):
             if wants_web and "index.html" not in files:
                 files.insert(0, "index.html")
             files = files[:12]
-        except Exception:
+        except Exception:  # noqa: BLE001
             files = [py_name, "index.html", "README.txt"]
         steps.append({"label": f"Осмотрел проект и составил план файлов · {label_worker}", "err": False})
 
-        # --- read_file существующих файлов + write_file ---
         produced = {}
         for rel in files:
             abspath = os.path.join(folder, rel)
@@ -673,21 +400,14 @@ async def _ai_build(channel, folder, description):
                 try:
                     with open(abspath, "r", encoding="utf-8") as f:
                         existing_content = f.read()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     existing_content = ""
             operation = "read_file+write_file" if existing_content else "write_file"
-            content = await _write_one(
-                channel, rel, description, files, existing_content, operation
-            )
+            content = await _write_one(model_id, rel, description, files, existing_content, operation)
             produced[rel] = content
-            label = (
-                f"Обновил {os.path.basename(rel)}"
-                if os.path.exists(abspath)
-                else f"Создал {os.path.basename(rel)}"
-            )
+            label = f"Обновил {os.path.basename(rel)}" if os.path.exists(abspath) else f"Создал {os.path.basename(rel)}"
             steps.append({"label": label + f" · {label_worker}", "err": False})
 
-        # --- сохранение на диск ---
         for rel, content in produced.items():
             abspath = os.path.join(folder, rel)
             os.makedirs(os.path.dirname(abspath), exist_ok=True)
@@ -697,7 +417,6 @@ async def _ai_build(channel, folder, description):
                 files_created.append(rel)
         steps.append({"label": "Сохранил файлы в папку проекта", "err": False})
 
-        # --- check_code и автоисправление ---
         bad = []
         code_files = [r for r in produced if r.endswith((".py", ".js"))]
         for rel in code_files:
@@ -710,11 +429,8 @@ async def _ai_build(channel, folder, description):
             break
 
         for rel in bad:
-            steps.append({
-                "label": f"В {os.path.basename(rel)} найдена ошибка — исправляю",
-                "err": True,
-            })
-            new_content = await _fix_one(channel, rel, description, produced[rel], bad)
+            steps.append({"label": f"В {os.path.basename(rel)} найдена ошибка — исправляю", "err": True})
+            new_content = await _fix_one(model_id, rel, description, produced[rel], bad)
             produced[rel] = new_content
             abspath = os.path.join(folder, rel)
             with open(abspath, "w", encoding="utf-8") as f:
@@ -731,88 +447,30 @@ async def _ai_build(channel, folder, description):
     has_index = os.path.exists(os.path.join(folder, "index.html"))
     display_main = "index.html" if has_index else (os.path.join(folder, py_name) if os.path.exists(os.path.join(folder, py_name)) else py_name)
     return {
-        "ok": True,
-        "steps": steps,
-        "files": files_created,
-        "main": display_main,
-        "hasIndex": has_index,
-        "folder": folder,
+        "ok": True, "steps": steps, "files": files_created,
+        "main": display_main, "hasIndex": has_index, "folder": folder,
     }
 
 
-async def _write_one(channel, rel, description, files, existing_content, operation):
-    prompt = (
-        f"Ты пишешь файл «{rel}» для проекта по описанию ниже. "
-        "Верни строго JSON объект вида {\"content\": \"...полное содержимое файла...\"}. "
-        "Внутри JSON экранируй кавычки и переносы строк корректно.\n"
-        f"Проект будет содержать файлы: {', '.join(files)}\n"
-        f"Описание: {description}"
-    )
-    if operation == "read_file+write_file" and existing_content:
-        prompt += (
-            "\n\nСуществующее содержимое файла (обнови, сохранив нужную часть):\n"
-            + existing_content[:6000]
-        )
-    text = await _model_request(
-        channel,
-        _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
-        temperature=0.3,
-    )
-    try:
-        data = _json_extract(text)
-        content = str(data.get("content", ""))
-    except Exception:
-        content = f"# Ошибка генерации файла: {text[:200]}"
-    if content.startswith("```"):
-        content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
-        content = re.sub(r"\s*```\s*$", "", content, count=1)
-    return content
-
-
-async def _fix_one(channel, rel, description, old_content, bad):
-    errs = "; ".join(f"{r}: {m}" for r, m in bad)
-    prompt = (
-        f"Файл «{rel}» содержит ошибки синтаксиса/проверки:\n{errs}\n\n"
-        "Верни строго JSON объект вида {\"content\": \"...\"} "
-        "с исправленным полным содержимым файла. "
-        "Сохрани всю логику, исправь именно ошибки. Не добавляй markdown-ограждения.\n"
-        f"Описание проекта: {description}\n\nТекущее содержимое файла:\n" + old_content
-    )
-    text = await _model_request(
-        channel,
-        _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
-        temperature=0.2,
-    )
-    try:
-        data = _json_extract(text)
-        content = str(data.get("content", ""))
-    except Exception:
-        content = old_content
-    if content.startswith("```"):
-        content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
-        content = re.sub(r"\s*```\s*$", "", content, count=1)
-    return content
-
-
 def _marketplace_card_files(folder, description, body_text):
-    """Сохраняет готовую карточку товара по описанию в выбранной папке (режим «Сборка»).
-    Записывает .txt с готовым к копированию текстом и .html страницу карточки."""
+    """Сохраняет готовую карточку товара по описанию в выбранной папке."""
+    from html import escape as esc_
     title = _safe_name(description) or "kartochka"
     base = os.path.join(folder, f"{title}_kartochka")
     txt_path = base + ".txt"
     html_path = base + ".html"
 
     def _markup_body(body_text):
-        esc_ = body_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        esc = body_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         lines = []
-        for raw in esc_.splitlines():
+        for raw in esc.splitlines():
             s = raw.rstrip()
             if not s:
                 continue
             if s.startswith("### "):
                 lines.append(f"<h3>{s[4:]}</h3>")
             elif s.startswith("## "):
-                lines.append(f"<h2>{s[3:]}</h2>")
+                lines.append(f"<h2>{s[2:]}</h2>")
             elif s.startswith("# "):
                 lines.append(f"<h2>{s[2:]}</h2>")
             elif s.startswith("* ") or s.startswith("- "):
@@ -824,7 +482,7 @@ def _marketplace_card_files(folder, description, body_text):
     html = (
         "<!DOCTYPE html><html lang='ru'><head><meta charset='UTF-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<title>Карточка товара · " + esc(title) + "</title>"
+        "<title>Карточка товара · " + esc_(title) + "</title>"
         "<style>"
         "body{background:#0B0E16;color:#E8ECF5;font-family:'Inter','Segoe UI',sans-serif;"
         "margin:0;padding:34px 20px;} .wrap{max-width:760px;margin:0 auto;}"
@@ -848,8 +506,7 @@ def _marketplace_card_files(folder, description, body_text):
     return [os.path.basename(txt_path), os.path.basename(html_path)]
 
 
-async def _generate_card_text(channel, description):
-    """Генерирует текст готовой карточки товара по маркетплейс-промпту."""
+async def _generate_card_text(model_id, description):
     prompt = (
         "Составь полную готовую карточку товара по описанию селлера ниже. "
         "Выдай текст строго по разделам с заголовками: "
@@ -859,146 +516,133 @@ async def _generate_card_text(channel, description):
         "Описание товара:\n" + description
     )
     return await _model_request(
-        channel,
+        model_id,
         _strict_roles([{"role": "user", "content": _MARKETPLACE_SYSTEM}, {"role": "user", "content": prompt}]),
         temperature=0.3,
     )
-async def api_chat(request):
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    user_text = (body.get("message") or "").strip()
-    if not user_text:
-        return web.json_response({"ok": False, "error": "Пустое сообщение"}, status=400)
-    model_id = body.get("model") or "gigachat"
-    if model_id not in MODELS:
-        model_id = "gigachat"
-    user_key = _current_user_key()
-    ok, reason = check_quota(user_key, model_id)
-    if not ok:
-        return web.json_response({"ok": False, "error": reason}, status=403)
-    system = _MARKETPLACE_SYSTEM if _is_marketplace_request(user_text) else _chat_system
-    messages = _strict_roles([
-        {"role": "user", "content": system},
-        *body.get("history", []),
-        {"role": "user", "content": user_text},
-    ])
-    try:
-        answer = await _model_request(model_id, messages)
-        record_usage(user_key, model_id, success=True)
-        cfg = MODELS[model_id]
-        return web.json_response({"ok": True, "reply": answer, "model": cfg["label"]})
-    except Exception as exc:  # noqa: BLE001
-        record_usage(user_key, model_id, success=False)
-        return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
-async def api_models(request):  # noqa: ARG001
-    owner = _is_owner()
-    user_key = _current_user_key()
-    usage = _usage(user_key)
-    out = []
-    for mid, cfg in MODELS.items():
-        ok, reason = check_quota(user_key, mid)
-        out.append({
-            **cfg,
-            "available": ok,
-            "reason": reason if not ok else "",
-            "hidden_unless_owner": False,
-        })
-    return web.json_response({
-        "ok": True,
-        "models": out,
-        "owner": owner,
-        "budget": {
-            "daily": DAILY_BUDGET_RUB,
-            "spent": round(_spent_today(), 1),
-        },
-        "usage": usage,
-    })
+# ---------------------------------------------------------------------------
+# Локальные эндпоинты (проект-операции на этом ПК)
+# ---------------------------------------------------------------------------
+_shared_folder = {"path": None}
 
 
 async def api_select_folder(request):  # noqa: ARG001
+    import asyncio
     picker = _TkPicker()
     folder = await asyncio.to_thread(picker.pick)
+    if folder:
+        _shared_folder["path"] = folder
     return web.json_response({"ok": bool(folder), "folder": folder or None})
 
 
-async def api_build_project(request):
+async def api_local_project(request):  # noqa: ARG001
+    return web.json_response({"ok": True, "folder": _shared_folder["path"]})
+
+
+async def api_list_files(request):
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
+        body = {}
+    folder = body.get("folder") or _shared_folder["path"]
+    if not folder or not os.path.isdir(folder):
+        return web.json_response({"ok": False, "error": "Не выбрана папка проекта"}, status=400)
+    return web.json_response({"ok": True, "files": _list_files(folder)})
+
+
+async def api_read_file(request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    folder = (body.get("folder") or "").strip()
+    folder = body.get("folder") or _shared_folder["path"]
+    fname = (body.get("file") or "").strip().replace("\\", "/")
+    if not folder or not fname:
+        return web.json_response({"ok": False, "error": "Не указаны папка или файл"}, status=400)
+    full = os.path.normpath(os.path.join(folder, fname))
+    if not os.path.abspath(full).startswith(os.path.abspath(folder) + os.sep) or not os.path.isfile(full):
+        return web.json_response({"ok": False, "error": "Файл не найден или вне папки проекта"}, status=400)
+    try:
+        with open(full, "r", encoding="utf-8") as f:
+            return web.json_response({"ok": True, "content": f.read()})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
+async def api_write_file(request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    folder = body.get("folder") or _shared_folder["path"]
+    fname = (body.get("file") or "").strip().replace("\\", "/")
+    content = body.get("content")
+    if content is None or not folder or not fname:
+        return web.json_response({"ok": False, "error": "Не указаны папка, файл или содержимое"}, status=400)
+    full = os.path.normpath(os.path.join(folder, fname))
+    if not os.path.abspath(full).startswith(os.path.abspath(folder) + os.sep):
+        return web.json_response({"ok": False, "error": "Путь вне папки проекта"}, status=400)
+    try:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content)
+        return web.json_response({"ok": True, "file": fname})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
+async def api_local_build(request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    folder = body.get("folder") or _shared_folder["path"]
     description = (body.get("description") or "").strip() or "Крошечное консольное приложение на Python"
     model_id = body.get("model") or "deepseek"
     if model_id not in MODELS:
         model_id = "deepseek"
     if not folder or not os.path.isdir(folder):
         return web.json_response({"ok": False, "error": "Не выбрана папка проекта"}, status=400)
-    user_key = _current_user_key()
-    ok, reason = check_quota(user_key, model_id)
-    if not ok:
-        return web.json_response({"ok": False, "error": reason}, status=403)
     try:
-        cfg = MODELS[model_id]
         if _is_marketplace_request(description):
-            # Режим «Сборка» для селлера: генерируем и сохраняем готовую карточку (.txt + .html)
-            text = await _generate_card_text(cfg["channel"], description)
+            text = await _generate_card_text(model_id, description)
             files_saved = _marketplace_card_files(folder, description, text or "Товар не описан — укажите данные для генерации карточки.")
-            record_usage(user_key, model_id, success=True)
             return web.json_response({
                 "ok": True,
-                "steps": [{"label": f"Сгенерировал карточку товара по промпту · {_model_worker_label(cfg['channel'])}", "err": False}],
-                "files": files_saved,
-                "main": files_saved[-1],
-                "hasIndex": False,
-                "folder": folder,
+                "steps": [{"label": "Сгенерировал карточку товара по промпту · облако", "err": False}],
+                "files": files_saved, "main": files_saved[-1], "hasIndex": False, "folder": folder,
             })
-        result = await _ai_build(cfg["channel"], folder, description)
-        record_usage(user_key, model_id, success=True)
+        result = await _ai_build(model_id, folder, description)
         return web.json_response(result)
     except Exception as exc:  # noqa: BLE001
-        record_usage(user_key, model_id, success=False)
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
 
 async def api_open_browser(request):
     try:
         body = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    folder = (body.get("folder") or "").strip()
+    except Exception:  # noqa: BLE001
+        body = {}
+    folder = body.get("folder") or _shared_folder["path"]
     index = os.path.join(folder, "index.html") if folder else ""
     if not index or not os.path.exists(index):
         return web.json_response({"ok": False, "error": "index.html не найден в папке проекта"}, status=400)
-
     serv_port = _find_free_port()
     handler = _DirectoryHandler(index)
-
-    async def _run():
-        app = web.Application()
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", serv_port)
-        await site.start()
-
-    t = threading.Thread(target=lambda: asyncio.new_event_loop().run_until_complete(_run()), daemon=True)
-    t.start()
-
+    _start_local_http(serv_port, handler)
     import webbrowser
     webbrowser.open(f"http://127.0.0.1:{serv_port}/")
     return web.json_response({"ok": True, "url": f"http://127.0.0.1:{serv_port}/"})
 
 
 async def api_open_file(request):
-    """Открывает готовый HTML-файл (например, карточку товара) в локальном браузере."""
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    folder = (body.get("folder") or "").strip()
+    folder = body.get("folder") or _shared_folder["path"]
     fname = (body.get("file") or "").strip()
     if not folder or not fname:
         return web.json_response({"ok": False, "error": "Не указаны папка или файл"}, status=400)
@@ -1006,23 +650,49 @@ async def api_open_file(request):
     full = os.path.join(folder, fname)
     if not os.path.exists(full) or not fname.lower().endswith(".html"):
         return web.json_response({"ok": False, "error": "HTML-файл не найден"}, status=400)
-
     serv_port = _find_free_port()
     handler = _FileHandler(full)
-
-    async def _run():
-        app = web.Application()
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", serv_port)
-        await site.start()
-
-    t = threading.Thread(target=lambda: asyncio.new_event_loop().run_until_complete(_run()), daemon=True)
-    t.start()
-
+    _start_local_http(serv_port, handler)
     import webbrowser
     webbrowser.open(f"http://127.0.0.1:{serv_port}/")
     return web.json_response({"ok": True, "url": f"http://127.0.0.1:{serv_port}/"})
+
+
+async def api_export_zip(request):
+    import zipfile
+    from datetime import datetime
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    folder = body.get("folder") or _shared_folder["path"]
+    if not folder or not os.path.isdir(folder):
+        return web.json_response({"ok": False, "error": "Не выбрана папка проекта"}, status=400)
+    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+    if not os.path.isdir(desktop):
+        desktop = os.path.split(folder)[0]
+    base = os.path.basename(folder.rstrip("/\\")) or "project"
+    zip_path = os.path.join(desktop, f"{base}.zip")
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            has_readme = False
+            for root, _dirs, files in os.walk(folder):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    rel = os.path.relpath(full, folder)
+                    zf.write(full, rel)
+                    if rel.lower() == "readme.txt":
+                        has_readme = True
+            if not has_readme:
+                readme_text = (
+                    "Проект сгенерирован ИИ-агентом «Пульс Альт».\n\n"
+                    f"Папка: {folder}\nСгенерировано: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n\n"
+                    "Запуск: pip install -r requirements.txt, затем запустите главный файл.\n"
+                )
+                zf.writestr("README.txt", readme_text)
+        return web.json_response({"ok": True, "path": zip_path})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
 
 class _DirectoryHandler:
@@ -1064,200 +734,114 @@ class _FileHandler:
         return web.Response(text=data, content_type="text/html", charset="utf-8")
 
 
-async def api_export_zip(request):
+def _start_local_http(port, handler):
+    def _run(port_, handler_):
+        import asyncio as _aio
+        app = web.Application()
+        if isinstance(handler_, _DirectoryHandler):
+            app.router.add_get("/", handler_)
+            app.router.add_get("/{tail:.*}", handler_)
+        else:
+            app.router.add_get("/", handler_)
+        runner = web.AppRunner(app)
+        loop = _aio.new_event_loop()
+        _aio.set_event_loop(loop)
+        loop.run_until_complete(runner.setup())
+        site = web.TCPSite(runner, "127.0.0.1", port_)
+        loop.run_until_complete(site.start())
+        loop.run_forever()
+
+    threading.Thread(target=_run, args=(port, handler), daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Прокси на облачный бэкенд (chat / models / build / limits / referrall / pay)
+# ---------------------------------------------------------------------------
+async def proxy_chat(request):
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    folder = (body.get("folder") or "").strip()
-    if not folder or not os.path.isdir(folder):
-        return web.json_response({"ok": False, "error": "Не выбрана папка проекта"}, status=400)
-
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    if not os.path.isdir(desktop):
-        desktop = os.path.split(folder)[0]
-    base = os.path.basename(folder.rstrip("/\\")) or "project"
-    zip_path = os.path.join(desktop, f"{base}.zip")
-
-    try:
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for root, _dirs, files in os.walk(folder):
-                for fn in files:
-                    full = os.path.join(root, fn)
-                    rel = os.path.relpath(full, folder)
-                    zf.write(full, rel)
-            if not any(
-                os.path.relpath(os.path.join(r, f), folder).lower() == "readme.txt"
-                for r, _, fs in os.walk(folder) for f in fs
-            ):
-                readme_text = (
-                    "Проект сгенерирован ИИ-агентом «Пульс Альт».\n\n"
-                    f"Папка: {folder}\nСгенерировано: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n\n"
-                    "Запуск: pip install -r requirements.txt, затем запустите главный файл.\n"
-                )
-                zf.writestr("README.txt", readme_text)
-        return web.json_response({"ok": True, "path": zip_path})
-    except Exception as exc:  # noqa: BLE001
-        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    payload, status = await _cloud_request("POST", "/api/chat", body)
+    return web.json_response(payload, status=status)
 
 
-# ---- Лимиты, рефералы и ЮKassa ----
-async def api_limits(request):  # noqa: ARG001
-    owner = _is_owner()
-    user_key = _current_user_key()
-    usage = _usage(user_key)
-    return web.json_response({
-        "ok": True,
-        "owner": owner,
-        "usage": usage,
-        "limits": {
-            "daily_requests": DAILY_FREE_LIMIT,
-            "bonus_requests": -1 if owner else None,
-        },
-        "budget": {"daily": DAILY_BUDGET_RUB, "spent": round(_spent_today(), 1)},
-        "referral_link": _referral_link(user_key),
-        "referral_terms": {"new": REFERRAL_NEW, "inviter": REFERRAL_INVITER},
-        "packages": PACKAGES,
-    })
+async def proxy_models(request):  # noqa: ARG001
+    payload, status = await _cloud_request("GET", "/api/models")
+    return web.json_response(payload, status=status)
 
 
-async def api_redeem_referral(request):
+async def proxy_build(request):
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    ref_key = (body.get("ref_key") or "").strip().replace("pulsealt://referral/", "")
-    if not ref_key:
-        return web.json_response({"ok": False, "error": "Нет реферальной ссылки"}, status=400)
-    user_key = _current_user_key()
-    if _is_owner():
-        return web.json_response({"ok": False, "error": "Владельцу не нужно активировать рефералки"}, status=400)
-    conn = _db_conn()
-    _ensure_user(conn, user_key)
-    # пригласивший — тот, кто создал ref_key (упоминается в реферальной записи)
-    done = conn.execute(
-        "SELECT 1 FROM redeemed_refs WHERE ref_key=? AND user_key=?",
-        (ref_key, user_key),
-    ).fetchone()
-    if done:
-        conn.close()
-        return web.json_response({"ok": True, "note": "Рефералка уже активирована"})
-    # выдать +15 новому
-    conn.execute(
-        "UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?",
-        (REFERRAL_NEW, user_key),
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO redeemed_refs(ref_key,user_key) VALUES(?,?)",
-        (ref_key, user_key),
-    )
-    conn.commit()
-    conn.close()
-    return web.json_response({
-        "ok": True,
-        "note": f"Активировано! +{REFERRAL_NEW} бонусных запросов.",
-        "bonus_requests": _usage(user_key)["bonus_requests"],
-    })
+    payload, status = await _cloud_request("POST", "/api/build", body)
+    return web.json_response(payload, status=status)
 
 
-async def api_pay(request):
+async def proxy_limits(request):  # noqa: ARG001
+    payload, status = await _cloud_request("GET", "/api/limits")
+    return web.json_response(payload, status=status)
+
+
+async def proxy_redeem_referral(request):
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    pkg_id = (body.get("package") or "").strip()
-    pkg = PACKAGE_MAP.get(pkg_id)
-    if not pkg:
-        return web.json_response({"ok": False, "error": "Неизвестный пакет"}, status=400)
-    if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
-        return web.json_response({"ok": False, "error": "Оплата пока не настроена"}, status=400)
+    payload, status = await _cloud_request("POST", "/api/redeem_referral", body)
+    return web.json_response(payload, status=status)
 
-    user_key = _current_user_key()
-    if _is_owner():
-        # владельцу оплата не нужна
-        return web.json_response({"ok": False, "error": "Владельцу оплата не требуется"}, status=400)
 
-    idem = str(uuid.uuid4())
+async def proxy_pay(request):
     try:
-        auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
-        async with aiohttp.ClientSession(auth=auth) as s:
-            async with s.post(
-                "https://api.yookassa.ru/v3/payments",
-                headers={"Idempotence-Key": idem, "Content-Type": "application/json"},
-                json={
-                    "amount": {"value": pkg["price"], "currency": "RUB"},
-                    "capture": True,
-                    "confirmation": {"type": "redirect", "return_url": "pulsealt://payment"},
-                    "description": f"Пульс Альт · {pkg['name']}",
-                    "metadata": {"pulsealt_user": user_key, "package": pkg_id},
-                },
-            ) as resp:
-                if resp.status >= 400:
-                    tb = (await resp.text())[:300]
-                    return web.json_response({"ok": False, "error": f"ЮKassa: {resp.status}: {tb}"}, status=502)
-                data = await resp.json()
-    except Exception as exc:  # noqa: BLE001
-        return web.json_response({"ok": False, "error": f"ЮKassa недоступна: {exc}"}, status=502)
-
-    conn = _db_conn()
-    conn.execute(
-        "INSERT INTO payments(user_key,package,amount,payment_id,status,created) VALUES(?,?,?,?,?,?)",
-        (user_key, pkg_id, pkg["price"], data.get("id"), data.get("status"), datetime.now().isoformat()),
-    )
-    conn.commit()
-    conn.close()
-    url = (data.get("confirmation") or {}).get("confirmation_url", "")
-    return web.json_response({"ok": True, "url": url, "payment_id": data.get("id")})
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    payload, status = await _cloud_request("POST", "/api/pay", body)
+    return web.json_response(payload, status=status)
 
 
-async def api_confirm(reference):  # noqa: ARG001
-    """Заглушка подтверждения: для демо выдаём пакет напрямую (реальная вебхук-обработка опущена)."""
-    return web.json_response({"ok": True, "status": "demo-ok"})
+async def proxy_payment_result(request):
+    payload, status = await _cloud_request("GET", "/api/payment_result", query=dict(request.query))
+    return web.json_response(payload, status=status)
 
 
-def _grant_package(user_key, pkg):
-    conn = _db_conn()
-    _ensure_user(conn, user_key)
-    if pkg.get("days"):
-        until = (date.today() + timedelta(days=pkg["days"])).isoformat()
-        conn.execute("UPDATE users SET unlimited_until=? WHERE user_key=?", (until, user_key))
-    elif pkg.get("quota"):
-        conn.execute(
-            "UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?",
-            (pkg["quota"], user_key),
-        )
-    conn.commit()
-    conn.close()
+async def proxy_set_owner_key(request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    payload, status = await _cloud_request("POST", "/api/set_owner_key", body)
+    return web.json_response(payload, status=status)
 
 
 async def api_index(request):  # noqa: ARG001
-    path = _resource_path("index.html")
+    # UI приложения — app/index.html (тот же файл, что публикуется на gh-pages в /app/).
+    path = _resource_path("app", "index.html")
+    if not os.path.exists(path):
+        path = _resource_path("index.html")
     with open(path, "r", encoding="utf-8") as f:
-        return web.Response(text=f.read(), content_type="text/html", charset="utf-8")
+        html = f.read()
+    # Десктопный клиент: весь /api/* идёт через ЛОКАЛЬНЫЙ сервер (прокси на облако для
+    # сетевых операций, локально — операции с папкой). Подставляем десктопный конфиг,
+    # не изменяя опубликованный PWA-файл index.html в репозитории.
+    desktop_cfg = (
+        "window.PULSEALT_DESKTOP=true;"
+        "window.PULSEALT_API_BASE='';"
+        "window.PULSEALT_CLOUD_BASE='"
+        + CLOUD_API_BASE
+        + "';"
+    )
+    marker = "window.PULSEALT_API_BASE="
+    if marker in html:
+        html = html.replace(marker, desktop_cfg + marker, 1)
+    return web.Response(text=html, content_type="text/html; charset=utf-8")
 
 
 async def api_ping(request):  # noqa: ARG001
-    return web.json_response({"ok": True, "status": "alive"})
-
-
-async def api_set_owner_key(request):
-    """Приём мастер-ключа владельца: после ввода пользователь получает безлимит"""
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    key = (body.get("key") or "").strip()
-    if not OWNER_KEY or not key or key != OWNER_KEY:
-        return web.json_response({"ok": False, "error": "Неверный мастер-ключ"}, status=403)
-    _set_owner_flag(True)
-    return web.json_response({"ok": True, "owner": True})
-
-
-def _set_owner_flag(value):
-    try:
-        sys._pulsealt_owner_key = OWNER_KEY if value else ""
-    except Exception:  # noqa: BLE001
-        pass
+    return web.json_response({"ok": True, "status": "alive", "mode": "desktop-cloud"})
 
 
 def _find_free_port():
@@ -1271,18 +855,25 @@ def _make_app():
     app.router.add_get("/", api_index)
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/index", api_index)
-    app.router.add_post("/api/set_owner_key", api_set_owner_key)
-    app.router.add_post("/api/chat", api_chat)
-    app.router.add_get("/api/models", api_models)
+    # Локальные операции с проектом
     app.router.add_post("/api/select_folder", api_select_folder)
-    app.router.add_post("/api/build_project", api_build_project)
+    app.router.add_get("/api/local_project", api_local_project)
+    app.router.add_post("/api/list_files", api_list_files)
+    app.router.add_post("/api/read_file", api_read_file)
+    app.router.add_post("/api/write_file", api_write_file)
+    app.router.add_post("/api/local_build", api_local_build)
     app.router.add_post("/api/open_browser", api_open_browser)
     app.router.add_post("/api/open_file", api_open_file)
     app.router.add_post("/api/export_zip", api_export_zip)
-    app.router.add_get("/api/limits", api_limits)
-    app.router.add_post("/api/redeem_referral", api_redeem_referral)
-    app.router.add_post("/api/pay", api_pay)
-    app.router.add_get("/api/confirm", api_confirm)
+    # Прокси на облачный бэкенд
+    app.router.add_post("/api/chat", proxy_chat)
+    app.router.add_get("/api/models", proxy_models)
+    app.router.add_post("/api/build", proxy_build)
+    app.router.add_get("/api/limits", proxy_limits)
+    app.router.add_post("/api/redeem_referral", proxy_redeem_referral)
+    app.router.add_post("/api/pay", proxy_pay)
+    app.router.add_get("/api/payment_result", proxy_payment_result)
+    app.router.add_post("/api/set_owner_key", proxy_set_owner_key)
     return app
 
 
@@ -1290,38 +881,31 @@ _heavy_import_done = threading.Event()
 
 
 def _import_heavy_once():
-    """Тяжёлые импорты (aiohttp, sqlite3, json, uuid, asyncio, ...) выполняем
-    в фоновом потоке сервера, а не при старте процесса — так окно появляется мгновенно."""
-    global asyncio, aiohttp, web, sqlite3, json, uuid  # noqa: PLW0603
-    global re, subprocess, zipfile, datetime, date, timedelta  # noqa: PLW0603
-    global _GIGACHAT_SEMAPHORE  # noqa: PLW0603
+    global asyncio, aiohttp, web, json  # noqa: PLW0603
     if _heavy_import_done.is_set():
         return
     import asyncio
-    import sqlite3
     import json
-    import uuid
-    import re
-    import subprocess
-    import zipfile
-    from datetime import datetime, date, timedelta
     import aiohttp
     from aiohttp import web
-    _GIGACHAT_SEMAPHORE = asyncio.Semaphore(1)
     _heavy_import_done.set()
 
 
 def main():
+    import asyncio
+    from aiohttp import web as _web
+    global web  # noqa: PLW0603
+    web = _web
+
     port = _find_free_port()
     url = f"http://127.0.0.1:{port}"
 
     def _start_server():
-        # Поток сервера: сначала подгружаем тяжёлые модули, затем строим и запускаем aiohttp.
         _import_heavy_once()
         ready = threading.Event()
 
         def _run_server():
-            global asyncio, web  # noqa: PLW0603
+            global web  # noqa: PLW0603
             app = _make_app()
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -1337,8 +921,6 @@ def main():
 
     threading.Thread(target=_start_server, daemon=True).start()
 
-    # Не ждём готовности сервера: окно должно появляться за ~0.1 c.
-    # pywebview сам перезагрузит страницу, когда сервер поднимется.
     window = webview.create_window(
         "Пульс Альт",
         url,

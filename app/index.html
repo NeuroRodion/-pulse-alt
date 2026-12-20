@@ -702,12 +702,22 @@ function createOrGetConv(title,mode){
   conversations.unshift(c);activeConv=c.id;chatHistory=c.history;saveConvs();renderHistory();return c.id;
 }
 
-/* ============ Folder (облачная сборка, без выбора локальной папки) ============ */
+/* ============ Folder (локальная для десктопа / облачная для PWA) ============ */
 function setFolder(f){
   selectedFolder=f;
   const el=$('folderPath');
-  if(el){el.textContent=f||'Облачная сборка';el.title=f||'';}
+  if(el){el.textContent=f||(window.PULSEALT_DESKTOP?'Папка не выбрана':'Облачная сборка');el.title=f||'';}
   if(el&&f){el.style.maxWidth='';}
+}
+if(window.PULSEALT_DESKTOP&&$('folderBtn')){
+  const fb=$('folderBtn');fb.style.display='flex';
+  fb.addEventListener('click',async function(){
+    try{
+      const d=await apiJSON('/api/select_folder',{});
+      if(d&&d.folder){setFolder(d.folder);showToast('Папка проекта: '+d.folder);}
+      else showToast('Выбор папки отменён');
+    }catch(e){showToast('Ошибка выбора папки: '+e.message);}
+  });
 }
 
 /* ============ Mode ============ */
@@ -754,8 +764,10 @@ async function sendBuild(desc){
   chatHistory.push({role:'user',content:desc});saveProgress();
   showTyping();
   try{
-    // Сборка выполняется в облачном sandbox-каталоге на стороне бэкенда.
-    const data=await apiJSON('/api/build',{description:desc,model:model});hideTyping();
+    // Десктоп: сборка локально в выбранную папку (модели — облако). PWA: сборка в облачном sandbox.
+    const buildApi=window.PULSEALT_DESKTOP?'/api/local_build':'/api/build';
+    const buildBody=window.PULSEALT_DESKTOP?{description:desc,model:model,folder:selectedFolder}:{description:desc,model:model};
+    const data=await apiJSON(buildApi,buildBody);hideTyping();
     if(data.ok){
       if(data.steps&&data.steps.length){
         for(let i=0;i<data.steps.length;i++){
@@ -785,12 +797,29 @@ async function sendBuild(desc){
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
 
 async function openBrowser(){
+  if(window.PULSEALT_DESKTOP){
+    if(!selectedFolder){showToast('Сначала выберите папку проекта');return;}
+    try{const d=await apiJSON('/api/open_browser',{folder:selectedFolder});if(!d.ok)showToast(d.error||'index.html не найден');}
+    catch(e){showToast('Ошибка: '+e.message);}
+    return;
+  }
   showToast('Просмотр результатов — откройте сборку по ссылке из сообщения');
 }
 async function openCard(folder,file){
+  if(window.PULSEALT_DESKTOP){
+    try{const d=await apiJSON('/api/open_file',{folder:folder||selectedFolder,file:file});if(!d.ok)showToast(d.error||'Файл не найден');}
+    catch(e){showToast('Ошибка: '+e.message);}
+    return;
+  }
   showToast('Откройте результат по ссылке из сообщения о сборке');
 }
 async function exportZip(){
+  if(window.PULSEALT_DESKTOP){
+    if(!selectedFolder){showToast('Сначала выберите папку проекта');return;}
+    try{const d=await apiJSON('/api/export_zip',{folder:selectedFolder});if(d&&d.path)showToast('Архив сохранён: '+d.path);else showToast(d.error||'Не удалось создать архив');}
+    catch(e){showToast('Ошибка: '+e.message);}
+    return;
+  }
   showToast('Скачайте ZIP по ссылке из сообщения о сборке');
 }
 
