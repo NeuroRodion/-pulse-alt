@@ -617,6 +617,38 @@ def _db_conn():
     return conn
 
 
+# Стартовая автомиграция: гарантированно выполняем _run_migrations() при
+# импорте модуля (запуске server.py / bot.py), чтобы любая точка входа
+# сразу работала со свежей схемой, даже если ни один обработчик ещё не
+# создал соединение через _db_conn().
+def _run_startup_migrations():
+    try:
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            _run_migrations(conn)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_run_startup_migrations()
+
+
+def _db_execute_with_migration_retry(conn, fn):
+    """Выполняет fn() и, если схема устарела ('no such column'), принудительно
+    прогоняет _run_migrations(conn) и повторяет запрос. Защита для точек входа,
+    работающих со старыми базами, где колонки (например, username) ещё не созданы."""
+    try:
+        return fn()
+    except sqlite3.OperationalError as e:
+        if "no such column" not in str(e):
+            raise
+        _run_migrations(conn)
+        return fn()
+
+
 def _ensure_user(conn, user_key, nickname=None):
     today = date.today().isoformat()
     now = datetime.now().isoformat()
@@ -737,19 +769,21 @@ def _spend_rub(weight: int):
 # Никнеймы и профили чата
 # ---------------------------------------------------------------------------
 def _ensure_profile(conn, user_key):
-    row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
-    if row is None:
-        with _DB_LOCK:
-            # Повторная проверка под блокировкой: параллельный поток мог успеть создать профиль.
-            row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
-            if row is None:
-                conn.execute(
-                    "INSERT INTO chat_profiles(user_key,nickname,friend_code,created) VALUES(?,?,?,?)",
-                    (user_key, _default_nick(user_key), _unique_friend_code(conn, user_key),
-                     datetime.now().isoformat()),
-                )
-                conn.commit()
-    return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+    def _do():
+        row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        if row is None:
+            with _DB_LOCK:
+                # Повторная проверка под блокировкой: параллельный поток мог успеть создать профиль.
+                row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO chat_profiles(user_key,nickname,friend_code,created) VALUES(?,?,?,?)",
+                        (user_key, _default_nick(user_key), _unique_friend_code(conn, user_key),
+                         datetime.now().isoformat()),
+                    )
+                    conn.commit()
+        return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+    return _db_execute_with_migration_retry(conn, _do)
 
 
 # ---------------------------------------------------------------------------
@@ -781,9 +815,15 @@ def _username_valid(username):
 
 def _username_taken(username):
     conn = _db_conn()
-    row = conn.execute("SELECT 1 FROM chat_profiles WHERE username=?", (username,)).fetchone()
-    conn.close()
-    return bool(row)
+    try:
+        row = _db_execute_with_migration_retry(
+            conn, lambda: conn.execute(
+                "SELECT 1 FROM chat_profiles WHERE username=?", (username,)
+            ).fetchone()
+        )
+        return bool(row)
+    finally:
+        conn.close()
 
 
 def _set_profile_identity(user_key, username, display_name):
@@ -798,13 +838,19 @@ def _set_profile_identity(user_key, username, display_name):
     with _DB_LOCK:
         # Гарантируем существование профиля перед обновлением
         _ensure_profile(conn, user_key)
-        row = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        row = _db_execute_with_migration_retry(
+            conn, lambda: conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+        )
         if row and row["username"] and row["username"] != username:
             conn.close()
             return False, "Username уже установлен и не подлежит изменению"
-        conn.execute(
-            "UPDATE chat_profiles SET username=?, display_name=? WHERE user_key=?",
-            (username, display_name or username, user_key),
+        _db_execute_with_migration_retry(
+            conn, lambda: conn.execute(
+                "UPDATE chat_profiles SET username=?, display_name=? WHERE user_key=?",
+                (username, display_name or username, user_key),
+            )
         )
         conn.commit()
         conn.close()
