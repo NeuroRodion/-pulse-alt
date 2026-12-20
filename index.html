@@ -2,7 +2,15 @@
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#07090F">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Пульс Альт">
+<link rel="manifest" href="/-pulse-alt/manifest.json">
+<link rel="apple-touch-icon" href="/-pulse-alt/app_icon_v2_256.png">
+<link rel="icon" type="image/png" href="/-pulse-alt/app_icon_v2_256.png">
 <title>Пульс Альт</title>
 <style>
   html,body{background:#07090F;}
@@ -313,8 +321,8 @@
     </div>
 
     <div class="side-label reveal d160">Проекты</div>
-    <button class="open-project reveal d160" id="folderBtn" title="Открыть папку проекта">
-      <span class="proj-fold">📁</span><span>Открыть проект</span>
+    <button class="open-project reveal d160" id="folderBtn" title="Облачная сборка" style="display:none">
+      <span class="proj-fold">📁</span><span>Облачная сборка</span>
       <span class="proj-path" id="folderPath"></span>
     </button>
 
@@ -345,7 +353,7 @@
       <div class="capsule">
         <textarea id="chatInput" rows="1" placeholder="Напишите сообщение здесь…"></textarea>
         <div class="capsule-row">
-          <button class="c-tool" id="miniFolderBtn" title="Выбрать папку проекта">📁</button>
+          <button class="c-tool" id="miniFolderBtn" title="Облачная сборка" style="display:none">📁</button>
           <div class="ct-wrap">
             <button class="c-tool" id="modeBtn">Разговор <span class="arrow">▾</span></button>
             <div class="ct-menu" id="modeMenu" style="display:none">
@@ -418,6 +426,19 @@
 </div>
 
 <script>
+/* Публичный адрес API-бэкенда «Пульс Альт» (server.py).
+   Оставьте пустым, если бэкенд развёрнут на том же origin, что и это приложение
+   (например, лендинг+api за одним доменом). Для отдельного сервера укажите,
+   например: window.PULSEALT_API_BASE='https://api.pulsealt.example';  */
+window.PULSEALT_API_BASE='';
+/* Регистрация service worker (PWA). Только при HTTPS/gihub-pages. */
+if('serviceWorker' in navigator){
+  window.addEventListener('load',function(){
+    navigator.serviceWorker.register('/-pulse-alt/sw.js').catch(function(e){
+      console.warn('SW registration failed', e);
+    });
+  });
+}
 window.onerror = function(msg, src, line, col, err){
   try{
     var el=document.createElement('div');
@@ -438,6 +459,26 @@ let activeConv=null;
 let recognition=null;
 let recording=false;
 function $(id){return document.getElementById(id);}
+
+/* ============ Публичный бэкенд (облако) ============ */
+/* API_BASE можно задать через window.PULSEALT_API_BASE (см. <script> перед этим)
+   или переопределить ниже на адрес вашего бэкенда. Пусто = тот же origin. */
+const API_BASE=(window.PULSEALT_API_BASE||'').replace(/\/+$/,'');
+function apiUrl(p){return API_BASE+p;}
+function apiHeaders(extra){
+  var h=extra||{};
+  if(!h['Content-Type'])h['Content-Type']='application/json';
+  if(!h['X-User-Key']){
+    var k='pulsealt_user_key';
+    var u=localStorage.getItem(k);
+    if(!u){u='u'+Math.random().toString(36).slice(2,9)+Date.now().toString(36);try{localStorage.setItem(k,u);}catch(e){}}
+    h['X-User-Key']=u;
+  }
+  return h;
+}
+function apiJSON(url,body){
+  return fetch(apiUrl(url),{method:body?'POST':'GET',headers:apiHeaders(),body:body?JSON.stringify(body):undefined}).then(function(r){return r.json();});
+}
 
 /* ============ Splash Intro ============ */
 function dismissSplash(){
@@ -587,14 +628,14 @@ function setModel(id){
   if(mod&&mod.reason){showToast(mod.reason,'gold');}
 }
 function loadModels(){
-  fetch('/api/models').then(function(r){return r.json();}).then(function(d){
+  apiJSON('/api/models').then(function(d){
     if(!d.ok)return;
     modelsData=d.models||[];
     renderModelMenu();
     setModel(model);
   }).catch(function(){
-    // Сервер мог не успеть подняться — пробуем ещё раз через 200 мс.
-    setTimeout(loadModels,200);
+    // Бэкенд мог не успеть — пробуем ещё раз через 400 мс.
+    setTimeout(loadModels,400);
   });
 }
 $('modelBtn').addEventListener('click',function(e){
@@ -661,19 +702,12 @@ function createOrGetConv(title,mode){
   conversations.unshift(c);activeConv=c.id;chatHistory=c.history;saveConvs();renderHistory();return c.id;
 }
 
-/* ============ Folder ============ */
+/* ============ Folder (облачная сборка, без выбора локальной папки) ============ */
 function setFolder(f){
   selectedFolder=f;
-  const el=$('folderPath');el.textContent=f;el.title=f;
-  if(f){el.style.maxWidth='';}
-}
-$('folderBtn').addEventListener('click',function(){pickFolder();});
-$('miniFolderBtn').addEventListener('click',function(){pickFolder();});
-function pickFolder(cb){
-  fetch('/api/select_folder',{method:'POST'}).then(function(r){return r.json();}).then(function(data){
-    if(data.ok&&data.folder){setFolder(data.folder);if(cb)cb(true);showToast('Папка проекта выбрана');}
-    else if(cb)cb(false);
-  }).catch(function(){if(cb)cb(false);});
+  const el=$('folderPath');
+  if(el){el.textContent=f||'Облачная сборка';el.title=f||'';}
+  if(el&&f){el.style.maxWidth='';}
 }
 
 /* ============ Mode ============ */
@@ -705,8 +739,7 @@ async function sendChat(text){
   chatHistory.push({role:'user',content:text});saveProgress();
   showTyping();
   try{
-    const res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,history:chatHistory.slice(-16,-1),model:model})});
-    const data=await res.json();hideTyping();
+    const data=await apiJSON('/api/chat',{message:text,history:chatHistory.slice(-16,-1),model:model});hideTyping();
     if(data.ok){addMsgWithModel('assistant',data.reply,data.model);chatHistory.push({role:'assistant',content:data.reply});}
     else addMessage('assistant','Не удалось получить ответ: '+(data.error||'неизвестная ошибка'));
     saveProgress();
@@ -714,12 +747,6 @@ async function sendChat(text){
   finally{busy=false;$('sendBtn').disabled=false;$('chatInput').focus();}
 }
 async function sendBuild(desc){
-  if(!selectedFolder){
-    addMessage('user',desc);
-    createOrGetConv(desc,'build');
-    addMessage('assistant','Сначала выберите папку проекта 📁, куда я соберу проект.');
-    return;
-  }
   busy=true;$('sendBtn').disabled=true;
   const title=(desc.length>34?desc.slice(0,34)+'…':desc)+' · сборка';
   createOrGetConv(title,'build');
@@ -727,8 +754,8 @@ async function sendBuild(desc){
   chatHistory.push({role:'user',content:desc});saveProgress();
   showTyping();
   try{
-    const res=await fetch('/api/build_project',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:selectedFolder,description:desc,model:model})});
-    const data=await res.json();hideTyping();
+    // Сборка выполняется в облачном sandbox-каталоге на стороне бэкенда.
+    const data=await apiJSON('/api/build',{description:desc,model:model});hideTyping();
     if(data.ok){
       if(data.steps&&data.steps.length){
         for(let i=0;i<data.steps.length;i++){
@@ -736,21 +763,18 @@ async function sendBuild(desc){
           await sleep(70);
         }
       }
-      const wrap=addMsgWithModel('assistant','Сборка завершена. Создано файлов: '+data.files.length+'\n'+data.files.map(function(f){return '· '+f;}).join('\n'));
-      if(data.folder&&(data.hasIndex||data.main)){
-        const actions=document.createElement('div');actions.className='actions';
-        if(data.hasIndex){
-          const ob=document.createElement('button');ob.className='act-link';ob.textContent='Открыть сайт в браузере';
-          ob.addEventListener('click',openBrowser);actions.appendChild(ob);
-        }
-        if(!data.hasIndex&&/\.html$/i.test(data.main||'')){
-          const oc=document.createElement('button');oc.className='act-link amber';oc.textContent='Открыть карточку';
-          oc.addEventListener('click',function(){openCard(data.folder,data.main);});actions.appendChild(oc);
-        }
-        const dz=document.createElement('button');dz.className='act-link amber';dz.textContent='Скачать ZIP';
-        dz.addEventListener('click',exportZip);actions.appendChild(dz);
-        wrap.querySelector('.bubble').appendChild(actions);
+      const files=(data.files||[]).map(function(f){return '· '+f;}).join('\n');
+      const wrap=addMsgWithModel('assistant','Сборка завершена. Создано файлов: '+(data.files||[]).length+(files?('\n'+files):''));
+      const actions=document.createElement('div');actions.className='actions';
+      if(data.url){
+        const dl=document.createElement('a');dl.className='act-link amber';dl.href=data.url;dl.target='_blank';dl.rel='noopener';dl.textContent='📂 Результат (файлы)';
+        actions.appendChild(dl);
       }
+      if(data.downloads&&data.downloads.zip){
+        const dz=document.createElement('a');dz.className='act-link amber';dz.href=data.downloads.zip;dz.textContent='📦 Скачать ZIP';
+        actions.appendChild(dz);
+      }
+      if(actions.childNodes.length){wrap.querySelector('.bubble').appendChild(actions);}
       chatHistory.push({role:'assistant',content:'Сборка завершена'});saveProgress();
     } else {
       addMessage('assistant','Сборка не удалась: '+(data.error||'неизвестная ошибка'));
@@ -761,25 +785,13 @@ async function sendBuild(desc){
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
 
 async function openBrowser(){
-  if(!selectedFolder)return;
-  const res=await fetch('/api/open_browser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:selectedFolder})});
-  const data=await res.json();
-  if(data.ok)showToast('Проект открыт в браузере');
-  else showToast(data.error||'Не удалось открыть',true);
+  showToast('Просмотр результатов — откройте сборку по ссылке из сообщения');
 }
 async function openCard(folder,file){
-  if(!folder||!file)return;
-  const res=await fetch('/api/open_file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:folder,file:file})});
-  const data=await res.json();
-  if(data.ok)showToast('Карточка открыта в браузере');
-  else showToast(data.error||'Не удалось открыть',true);
+  showToast('Откройте результат по ссылке из сообщения о сборке');
 }
 async function exportZip(){
-  if(!selectedFolder)return;
-  const res=await fetch('/api/export_zip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:selectedFolder})});
-  const data=await res.json();
-  if(data.ok)showToast('Архив сохранён: '+data.path);
-  else showToast(data.error||'Не удалось собрать ZIP',true);
+  showToast('Скачайте ZIP по ссылке из сообщения о сборке');
 }
 
 /* ============ Voice ============ */
@@ -848,7 +860,7 @@ function budMeterHtml(label,spent,daily){
   return '<div class="meter-row"><div class="meter-top"><span>'+label+'</span><b>'+spent+' ₽ / '+daily+' ₽</b></div><div class="meter amber"><div style="width:'+pct+'%"></div></div></div>';
 }
 function fetchLimits(){
-  fetch('/api/limits').then(function(r){return r.json();}).then(function(d){
+  apiJSON('/api/limits').then(function(d){
     if(!d.ok){$('limitsSub').textContent='Не удалось загрузить лимиты';return;}
     ownerStatus=d.owner;
     const body=$('limitsBody');
@@ -882,8 +894,8 @@ function fetchLimits(){
   });
 }
 function payPackage(id){
-  fetch('/api/pay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({package:id})})
-    .then(function(r){return r.json();}).then(function(d){
+  apiJSON('/api/pay',{package:id})
+    .then(function(d){
       if(d.ok&&d.url){window.open(d.url,'_blank');showToast('Открываем страницу оплаты ЮKassa…','gold');}
       else showToast(d.error||'Не удалось начать оплату',true);
     }).catch(function(){showToast('Сеть недоступна',true);});
@@ -902,8 +914,8 @@ $('settingsBtn').addEventListener('click',function(){
   const apply=$('ckApply');
   apply.addEventListener('click',function(){
     const msg=$('ckMsg');msg.textContent='Проверка…';
-    fetch('/api/set_owner_key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('ckKey').value})})
-      .then(function(r){return r.json();}).then(function(d){
+    apiJSON('/api/set_owner_key',{key:$('ckKey').value})
+      .then(function(d){
         if(d.ok){msg.textContent='✅ Статус владельца активирован · Безлимит';msg.style.color='#FBBF24';ownerStatus=true;}
         else{msg.textContent='✕ '+(d.error||'Неверный ключ');msg.style.color='#FB7185';}
       }).catch(function(){msg.textContent='Сеть недоступна';msg.style.color='#FB7185';});

@@ -1,0 +1,10 @@
+# Игнорировать при сборке Docker-образа (не тащим лишнее внутрь)
+.git
+data
+sandbox
+build
+dist
+__pycache__
+*.pyc
+.env
+server-dev.py

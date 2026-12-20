@@ -1,0 +1,19 @@
+{
+  "name": "Пульс Альт",
+  "short_name": "Пульс Альт",
+  "description": "Умный ИИ-напарник для кода, сайтов, ботов и карточек маркетплейсов.",
+  "start_url": "/-pulse-alt/app/",
+  "scope": "/-pulse-alt/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07090F",
+  "theme_color": "#07090F",
+  "lang": "ru",
+  "icons": [
+    {
+      "src": "/-pulse-alt/app_icon_v2_256.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}

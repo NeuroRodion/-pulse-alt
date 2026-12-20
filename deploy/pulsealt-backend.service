@@ -1,0 +1,26 @@
+[Unit]
+Description=Pulse Alt public backend (aiohttp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Путь к папке, куда склонирован репозиторий (содержит server.py).
+WorkingDirectory=/opt/pulsealt
+ExecStart=/usr/bin/python3 /opt/pulsealt/server.py --port 8080
+Restart=always
+RestartSec=3
+# Данные храним вне кода, чтобы обновления кода их не трогали.
+Environment=PULSEALT_DB=/var/lib/pulsealt/pulsealt.db
+Environment=PULSEALT_SANDBOX=/var/lib/pulsealt/sandbox
+Environment=PORT=8080
+EnvironmentFile=/etc/pulsealt.env
+# Нельзя писать в Test-юнит реальные секреты — они в /etc/pulsealt.env.
+User=www-data
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pulsealt /tmp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
