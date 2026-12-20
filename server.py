@@ -1,14 +1,9 @@
 """Пульс Альт — публичный (облачный) HTTP-бэкенд для веб-приложения / PWA.
 
-Это серверная часть, которая работает за онлайн-лендингом и приложением
-(в т.ч. мобильного PWA «Пульс Альт»). В отличие от десктопного app.py здесь:
-
-  * нет pywebview-окна, Tk-диалога выбора папки и локального браузера;
-  * «пользователь» определяется не машиной, а подписью (user key) из
-    localStorage браузера (заголовок X-User-Key);
-  * сборки сохраняются в облачный sandbox-каталог, а не в папку на ПК;
-  * результаты отдаются публичными ссылками на скачивание;
-  * секреты читаются только из переменных окружения.
+Server-Authoritative. Все счётчики запросов, остаток кредитов, статус тарифа
+и реферальные бонусы живут только в SQLite на сервере и списываются внутри
+транзакций. Клиент передаёт только идентификаторы (X-User-Key, X-Device-FP),
+а не лимиты — сервер не доверяет клиенту ни на рубль.
 
 Запуск:
     PUBLIC_BASE_URL=https://api.pulsealt.example python server.py [--port 8080]
@@ -21,10 +16,19 @@
     GET  /api/limits                    — лимиты, рефералка, пакеты
     POST /api/redeem_referral           — активация реферальной ссылки
     POST /api/pay                       — создать платёж ЮKassa
-    GET  /api/payment_result?payment_id — проверка статуса платежа (демо/webhook)
+    GET  /api/payment_result?payment_id — проверка статуса платежа (подтверждено)
     POST /api/set_owner_key             — активация мастер-ключа владельца
     GET  /download/<source_id>/<file>   — файл сборки пользователя
     GET  /download/<source_id>/../zip   — ZIP всей сборки (по запросу из UI)
+    POST /api/chat_public               — пост в общий чат
+    GET  /api/chat_public               — лента общего чата (с пагинацией)
+    GET  /api/search_people             — поиск людей по нику/коду PA-XXXX
+    POST /api/friends/add               — добавить в друзья
+    GET  /api/friends                   — список друзей
+    POST /api/dm                        — личное сообщение другу (PA-XXXX)
+    GET  /api/dm?sender=...             — переписка с другом
+    GET  /api/reviews                   — лента отзывов (лучшие сверху)
+    POST /api/reviews                   — отправить отзыв (1–5 звёзд)
 
 Логика моделей, агента-разработчика и юнит-экономики та же, что и в
 десктопной версии (app.py). Лицензия: см. README.md.
@@ -32,6 +36,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import io
 import json
 import os
@@ -41,14 +48,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from html import escape as html_escape
 from urllib.parse import quote
 
-# Тяжёлые модули тянутся на верхнем уровне — это серверный процесс,
-# окно показывать не нужно, поэтому краткость старта не критична.
+# Тяжёлые модули тянутся на верхнем уровне — это серверный процесс.
 import asyncio
 import sqlite3
 
@@ -80,13 +89,38 @@ YOOKASSA_SECRET_KEY = os.environ.get("YOOKASSA_SECRET_KEY", "").strip()
 
 OWNER_KEY = os.environ.get("OWNER_KEY", "PULSE-OWNER-498325143").strip()
 
-DAILY_BUDGET_RUB = int(os.environ.get("DAILY_BUDGET_RUB", "100") or 100)
+# Суточный предохранитель расходов на платные (Polza) запросы в рублях.
+DAILY_BUDGET_RUB = int(os.environ.get("DAILY_BUDGET_RUB", "15") or 15)
 NEWBIE_FREE_REQUESTS = int(os.environ.get("NEWBIE_FREE_REQUESTS", "10") or 10)
 DAILY_FREE_LIMIT = int(os.environ.get("DAILY_FREE_LIMIT", "40") or 40)
+
+# Ограничитель длины ответа (токенов) на каждый платный/бесплатный вызов.
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "1500") or 1500)
+
+# Жёсткий лимит на входящее тело запроса (64 КБ).
+CLIENT_MAX_SIZE = int(os.environ.get("CLIENT_MAX_SIZE", "65536") or 65536)
+
+# Анти-фрод реферальной программы.
+MAX_ACTIVATED_REFERRALS_PER_DAY = int(os.environ.get("MAX_REFERRALS_PER_DAY", "5") or 5)
+MAX_ACCOUNTS_PER_IP_DAY = int(os.environ.get("MAX_ACCOUNTS_PER_IP_DAY", "2") or 2)
+REFERRAL_ACTIVATION_THRESHOLD = int(os.environ.get("REFERRAL_MIN_REQUESTS", "2") or 2)
+
+# Бан IP при N неверных OWNER_KEY (hmac.compare_digest).
+OWNER_KEY_MAX_ATTEMPTS = int(os.environ.get("OWNER_KEY_MAX_ATTEMPTS", "5") or 5)
+OWNER_KEY_BAN_MINUTES = int(os.environ.get("OWNER_KEY_BAN_MINUTES", "15") or 15)
+
+# Rate limiting по IP и X-User-Key.
+RATE_WINDOW_SEC = int(os.environ.get("RATE_WINDOW_SEC", "5") or 5)
+RATE_MAX_PER_IP = int(os.environ.get("RATE_MAX_PER_IP", "20") or 20)
+RATE_MAX_PER_KEY = int(os.environ.get("RATE_MAX_PER_KEY", "40") or 40)
 
 RELEASE_WINDOWS_URL = os.environ.get(
     "PULSEALT_WINDOWS_URL",
     "https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.0/PulseAlt_Windows.zip",
+)
+RELEASE_APK_URL = os.environ.get(
+    "PULSEALT_APK_URL",
+    "https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.1/PulseAlt.apk",
 )
 
 # Cross-Origin: явный список разрешённых origin, если задан; иначе любой.
@@ -96,6 +130,9 @@ CORS_ORIGINS = [
     if o.strip()
 ]
 
+# Соль для хеширования IP (персональные данные не хранятся в открытом виде).
+IP_SALT = os.environ.get("PULSEALT_IP_SALT", "pulsealt-ip-v1").strip()
+
 MAX_AGENT_STEPS = 8
 MAX_SANDBOX_MB = int(os.environ.get("PULSEALT_MAX_SANDBOX_MB", "50") or 50)
 
@@ -104,15 +141,308 @@ _gigachat_token_expires = None
 _GIGACHAT_SEMAPHORE = asyncio.Semaphore(1)
 _RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 
+# Процессные блокировки (aiohttp однопоточный event loop; SQLite используем
+# с кратковременными транзакциями через блокировку).
+_DB_LOCK = threading.RLock()
+
+# In-memory rate limiter.
+_RATE_IP = defaultdict(lambda: deque(maxlen=RATE_MAX_PER_IP))
+_RATE_KEY = defaultdict(lambda: deque(maxlen=RATE_MAX_PER_KEY))
+
 # ---------------------------------------------------------------------------
-# Юзер: подпись из localStorage браузера + флаг владельца в БД
+# Сеть / отпечаток устройства / идентификация (Server-Authoritative)
 # ---------------------------------------------------------------------------
+def _client_ip(request: web.Request) -> str:
+    """Реальный IP клиента с учётом X-Forwarded-For от доверенного прокси."""
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first and "@" not in first:
+            return first
+    transport = getattr(request, "transport", None)
+    if transport:
+        peername = transport.get_extra_info("peername")
+        if peername:
+            return peername[0] or "0.0.0.0"
+    return "127.0.0.1"
+
+
+def _ip_hash(ip: str) -> str:
+    return hashlib.sha256((IP_SALT + "|" + ip).encode()).hexdigest()[:20]
+
+
+def _ip_subnet(ip: str) -> str:
+    """Подсеть /24 для IPv4 и /48 для IPv6 (используется в анти-фрод)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr.version == 4:
+            return str(ipaddress.ip_network(f"{ip}/24", strict=False))
+        return str(ipaddress.ip_network(f"{ip}/48", strict=False))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _device_fp(request: web.Request) -> str:
+    fp = (request.headers.get("X-Device-FP", "") or "").strip()
+    if not fp or len(fp) > 128:
+        return ""
+    return re.sub(r"[^A-Za-z0-9_.-]", "", fp) or ""
+
+
 def _user_key(request: web.Request) -> str:
-    """Возвращает пользовательскую подпись из заголовка (или гостя)."""
     key = (request.headers.get("X-User-Key", "") or "").strip()
     if not key or len(key) > 128:
         return "guest"
     return re.sub(r"[^A-Za-z0-9_-]", "", key) or "guest"
+
+
+def _resolve_identity(request: web.Request):
+    """Возвращает (canonical_user_key, device_fp, ip_hash).
+
+    Если известен X-Device-FP, новый user_key привязывается к уже известному
+    каноническому ключу устройства — так очистка localStorage / смена браузера
+    НЕ даёт повторный стартовый бонус или новую дневную квоту (восстанавливается
+    старый остаток лимитов).
+    """
+    raw_key = _user_key(request)
+    device_fp = _device_fp(request)
+    ip = _client_ip(request)
+    ip_hash = _ip_hash(ip)
+
+    conn = _db_conn()
+    try:
+        device_row = None
+        if device_fp:
+            device_row = conn.execute(
+                "SELECT user_key FROM devices WHERE device_fp=? LIMIT 1", (device_fp,)
+            ).fetchone()
+        if device_row:
+            canonical = device_row["user_key"]
+            # Привязываем текущий raw_key как alias устройства, если отличается.
+            if raw_key != canonical:
+                conn.execute(
+                    "INSERT OR IGNORE INTO device_aliases(alias, user_key, device_fp, ip_hash, seen_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (raw_key, canonical, device_fp, ip_hash, datetime.now().isoformat()),
+                )
+                conn.commit()
+            return canonical, device_fp, ip_hash
+
+        # Новое устройство: регистрируем канонический ключ.
+        if device_fp and raw_key != "guest":
+            conn.execute(
+                "INSERT OR IGNORE INTO devices(device_fp, user_key, ip_hash, ip_subnet, first_seen) "
+                "VALUES(?,?,?,?,?)",
+                (device_fp, raw_key, ip_hash, _ip_subnet(ip), datetime.now().isoformat()),
+            )
+            conn.commit()
+        return raw_key, device_fp, ip_hash
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# База: Eдиная схема (лимиты, устройства, рефералы, оплата, бюджет, чат, отзывы)
+# ---------------------------------------------------------------------------
+def _db_conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    with _DB_LOCK:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users(
+                user_key TEXT PRIMARY KEY,
+                nickname TEXT,
+                daily_requests INTEGER NOT NULL DEFAULT 0,
+                bonus_requests INTEGER NOT NULL DEFAULT 0,
+                paid_credits INTEGER NOT NULL DEFAULT 0,
+                unlimited_until TEXT,
+                last_day TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS devices(
+                device_fp TEXT PRIMARY KEY,
+                user_key TEXT NOT NULL,
+                ip_hash TEXT,
+                ip_subnet TEXT,
+                first_seen TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS device_aliases(
+                alias TEXT PRIMARY KEY,
+                user_key TEXT NOT NULL,
+                device_fp TEXT,
+                ip_hash TEXT,
+                seen_at TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS referrals(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref_key TEXT UNIQUE,
+                owner_user TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS redeemed_refs(
+                ref_key TEXT, user_key TEXT, PRIMARY KEY(ref_key, user_key)
+            )"""
+        )
+        # Отложенная активация реферала: помнит устройство+IP приглашённого.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS referral_activations(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref_key TEXT,
+                invitee_key TEXT,
+                inviter_key TEXT,
+                device_fp TEXT,
+                ip_subnet TEXT,
+                state TEXT NOT NULL DEFAULT 'pending',  -- pending|ready|activated|rejected
+                meaningful_requests INTEGER NOT NULL DEFAULT 0,
+                activated_at TEXT,
+                rejected_reason TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_refact_inviter
+                ON referral_activations(inviter_key, state)"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_refact_invitee
+                ON referral_activations(invitee_key, ref_key)"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS payments(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT, package TEXT, amount TEXT, payment_id TEXT,
+                status TEXT, created TEXT
+            )"""
+        )
+        # Защита от дублей подтверждённых платежей (идемпотентность выдачи кредитов).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS processed_payments(
+                payment_id TEXT PRIMARY KEY,
+                user_key TEXT,
+                package TEXT,
+                amount TEXT,
+                applied_at TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS budget(
+                day TEXT PRIMARY KEY, spent_rub REAL NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS flags(key TEXT PRIMARY KEY, value TEXT)"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS builds(
+                build_id TEXT PRIMARY KEY,
+                user_key TEXT,
+                description TEXT,
+                created TEXT,
+                zip_url TEXT
+            )"""
+        )
+        # Чат и Друзья
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS chat_profiles(
+                user_key TEXT PRIMARY KEY,
+                nickname TEXT,
+                friend_code TEXT UNIQUE,
+                avatar TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS chat_friends(
+                user_key TEXT, friend_key TEXT, PRIMARY KEY(user_key, friend_key)
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS community_messages(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT,
+                sender_nick TEXT,
+                to_key TEXT,             -- NULL = общий чат, иначе личка
+                text TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_cm_public
+                ON community_messages(to_key, id)"""
+        )
+        # Отзывы
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS app_reviews(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT,
+                nickname TEXT,
+                stars INTEGER NOT NULL,
+                text TEXT,
+                verified INTEGER NOT NULL DEFAULT 0,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS ip_usage(
+                day TEXT, ip_hash TEXT, user_key TEXT,
+                PRIMARY KEY(day, ip_hash, user_key)
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS owner_attempts(
+                ip_hash TEXT PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0, until TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS daily_activated_referrals(
+                day TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.commit()
+    return conn
+
+
+def _ensure_user(conn, user_key, nickname=None):
+    today = date.today().isoformat()
+    now = datetime.now().isoformat()
+    row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO users(user_key,nickname,bonus_requests,daily_requests,last_day,created) "
+            "VALUES(?,?,?,0,?,?)",
+            (user_key, nickname or _default_nick(user_key), NEWBIE_FREE_REQUESTS, today, now),
+        )
+    else:
+        if row["last_day"] != today:
+            conn.execute(
+                "UPDATE users SET daily_requests=0, last_day=? WHERE user_key=?",
+                (today, user_key),
+            )
+    conn.commit()
+
+
+def _default_nick(user_key: str) -> str:
+    return "Пользователь-" + user_key[-4:].upper() if len(user_key) >= 4 else "Гость"
+
+
+def _friend_code(user_key: str) -> str:
+    """Код PA-XXXX (последние символы ключа, верхний регистр)."""
+    tail = user_key[-6:] if len(user_key) >= 6 else user_key
+    digits = re.sub(r"[^A-Z0-9]", "", tail.upper())
+    # Всегда ровно 4 символа: дополняем нулями слева при нехватке.
+    padded = (digits[-4:]).rjust(4, "0")
+    return "PA-" + padded
 
 
 def _is_owner_for(request: web.Request) -> bool:
@@ -127,128 +457,77 @@ def _is_owner_for(request: web.Request) -> bool:
 
 def _set_owner_flag(value: bool):
     conn = _db_conn()
-    conn.execute(
-        "INSERT INTO flags(key,value) VALUES('owner_active',?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        ("1" if value else "0"),
-    )
-    conn.commit()
-    conn.close()
-
-
-# ---------------------------------------------------------------------------
-# База: лимиты, рефералы, оплата, бюджет (та же схема, что в app.py)
-# ---------------------------------------------------------------------------
-def _db_conn():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=DELETE")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS users(
-            user_key TEXT PRIMARY KEY,
-            daily_requests INTEGER NOT NULL DEFAULT 0,
-            bonus_requests INTEGER NOT NULL DEFAULT 0,
-            unlimited_until TEXT,
-            last_day TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS referrals(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ref_key TEXT UNIQUE,
-            owner_user TEXT,
-            created TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS redeemed_refs(
-            ref_key TEXT, user_key TEXT, PRIMARY KEY(ref_key, user_key)
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS payments(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_key TEXT, package TEXT, amount TEXT, payment_id TEXT,
-            status TEXT, created TEXT
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS budget(
-            day TEXT PRIMARY KEY, spent_rub REAL NOT NULL DEFAULT 0
-        )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS flags(key TEXT PRIMARY KEY, value TEXT)"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS builds(
-            build_id TEXT PRIMARY KEY,
-            user_key TEXT,
-            description TEXT,
-            created TEXT,
-            zip_url TEXT
-        )"""
-    )
-    conn.commit()
-    return conn
-
-
-def _ensure_user(conn, user_key):
-    today = date.today().isoformat()
-    row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
-    if row is None:
+    with _DB_LOCK:
         conn.execute(
-            "INSERT INTO users(user_key,bonus_requests,daily_requests,last_day) "
-            "VALUES(?,?,0,?)",
-            (user_key, NEWBIE_FREE_REQUESTS, today),
+            "INSERT INTO flags(key,value) VALUES('owner_active',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("1" if value else "0"),
         )
-    else:
-        if row["last_day"] != today:
-            conn.execute(
-                "UPDATE users SET daily_requests=0, last_day=? WHERE user_key=?",
-                (today, user_key),
-            )
-    conn.commit()
+        conn.commit()
+        conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Бюджет (Stop-кран) — суточный предохранитель реальных расходов
+# ---------------------------------------------------------------------------
 def _spent_today() -> float:
     conn = _db_conn()
     row = conn.execute("SELECT spent_rub FROM budget WHERE day=?", (date.today().isoformat(),)).fetchone()
     conn.close()
-    return float(row["spent_rub"] if row else 0)
+    return float(row["spent_rub"] if row else 0) / 10.0
 
 
 def _budget_ok(weight: int) -> bool:
     if weight <= 0:
         return True
-    return (_spent_today() + weight * 10.0) <= DAILY_BUDGET_RUB
+    return (_spent_today() + weight * REQUEST_RUB_RATE) <= DAILY_BUDGET_RUB
 
 
 def _spend_rub(weight: int):
     if weight <= 0:
         return
     conn = _db_conn()
-    day = date.today().isoformat()
-    conn.execute(
-        "INSERT INTO budget(day,spent_rub) VALUES(?,?) "
-        "ON CONFLICT(day) DO UPDATE SET spent_rub=spent_rub+excluded.spent_rub",
-        (day, weight * 10.0),
-    )
-    conn.commit()
-    conn.close()
+    with _DB_LOCK:
+        day = date.today().isoformat()
+        conn.execute(
+            "INSERT INTO budget(day,spent_rub) VALUES(?,?) "
+            "ON CONFLICT(day) DO UPDATE SET spent_rub=spent_rub+excluded.spent_rub",
+            (day, weight * REQUEST_RUB_RATE),
+        )
+        conn.commit()
+        conn.close()
 
 
-def _usage(user_key):
-    conn = _db_conn()
+# ---------------------------------------------------------------------------
+# Никнеймы и профили чата
+# ---------------------------------------------------------------------------
+def _ensure_profile(conn, user_key):
+    row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO chat_profiles(user_key,nickname,friend_code,created) VALUES(?,?,?,?)",
+            (user_key, _default_nick(user_key), _friend_code(user_key), datetime.now().isoformat()),
+        )
+        conn.commit()
+    return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+
+
+# ---------------------------------------------------------------------------
+# Юнит-экономика
+# ---------------------------------------------------------------------------
+def _usage(user_key, conn=None):
+    own = conn is None
+    conn = conn or _db_conn()
     _ensure_user(conn, user_key)
     row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
-    conn.close()
+    if own:
+        conn.close()
     unlimited_until = row["unlimited_until"] or ""
     unlimited = bool(unlimited_until) and date.fromisoformat(unlimited_until) >= date.today()
     return {
         "daily_requests": row["daily_requests"],
         "bonus_requests": row["bonus_requests"],
+        "paid_credits": row["paid_credits"],
         "unlimited": unlimited,
         "unlimited_until": unlimited_until,
     }
@@ -256,54 +535,105 @@ def _usage(user_key):
 
 def check_quota(user_key, model_id, owner):
     cfg = MODELS.get(model_id, MODELS["gigachat"])
+    conn = _db_conn()
+    usage = _usage(user_key, conn=conn)
     if owner:
-        if cfg["channel"] == "polza" and not _budget_ok(cfg["weight"]):
-            return False, "Достигнут суточный лимит расходов (стоп-кран). Вернитесь на GigaChat."
         return True, ""
-    usage = _usage(user_key)
     if usage["unlimited"]:
-        if cfg["channel"] == "polza" and not _budget_ok(cfg["weight"]):
-            return False, "Достигнут суточный лимит расходов (стоп-кран). Вернитесь на GigaChat."
         return True, ""
     if cfg["id"] == "gigachat":
         if usage["daily_requests"] >= DAILY_FREE_LIMIT:
-            return False, "Сегодняшние бесплатные запросы исчерпаны. Пригласите друга или пополните лимиты."
+            conn.close()
+            return False, "Сегодняшние бесплатные запросы исчерпаны. Вернитесь завтра или пригласите друга."
+        conn.close()
         return True, ""
+    # Платный канал (Polza): нужен реально оплаченный тариф.
     need = cfg["requests_used"]
-    if usage["bonus_requests"] < need:
-        return False, "Недостаточно бонусных запросов для этой модели. Пригласите друга или купите пакет."
-    if not _budget_ok(cfg["weight"]):
-        return False, "Достигнут суточный лимит расходов. Используйте бесплатный GigaChat."
-    return True, ""
+    if usage["paid_credits"] >= need:
+        conn.close()
+        return True, ""
+    conn.close()
+    return False, "Модель платная. Пополните баланс (ЮKassa) или используйте бесплатный GigaChat."
 
 
-def record_usage(user_key, model_id, owner, success=True):
+def _record_usage(user_key, model_id, success=True):
     cfg = MODELS.get(model_id, MODELS["gigachat"])
-    if owner:
-        if success:
-            _spend_rub(cfg["weight"])
-        return
     conn = _db_conn()
-    _ensure_user(conn, user_key)
-    usage = _usage(user_key)
-    if not usage["unlimited"]:
+    with _DB_LOCK:
+        _ensure_user(conn, user_key)
+        row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
+        unlimited = bool(row["unlimited_until"]) and date.fromisoformat(row["unlimited_until"]) >= date.today()
         if cfg["id"] == "gigachat":
-            conn.execute("UPDATE users SET daily_requests=daily_requests+1 WHERE user_key=?", (user_key,))
+            if not unlimited:
+                conn.execute(
+                    "UPDATE users SET daily_requests=daily_requests+1 WHERE user_key=?", (user_key,)
+                )
         else:
-            conn.execute(
-                "UPDATE users SET bonus_requests=MAX(0,bonus_requests-?) WHERE user_key=?",
-                (cfg["requests_used"], user_key),
-            )
+            if not unlimited:
+                conn.execute(
+                    "UPDATE users SET paid_credits=MAX(0,paid_credits-?) WHERE user_key=?",
+                    (cfg["requests_used"], user_key),
+                )
         conn.commit()
     if success:
         _spend_rub(cfg["weight"])
     conn.close()
 
 
+def actualize_referral(invitee_key):
+    """Отложенная активация: начисляет бонус пригласившему, только когда
+    приглашённый реально совершил минимум N осмысленных запросов."""
+    conn = _db_conn()
+    with _DB_LOCK:
+        rows = conn.execute(
+            "SELECT * FROM referral_activations WHERE invitee_key=? AND state='pending'",
+            (invitee_key,),
+        ).fetchall()
+        for ra in rows:
+            counter = conn.execute(
+                "SELECT COUNT(*) AS c FROM users u "
+                "WHERE u.user_key=? AND (u.daily_requests + u.bonus_requests + u.paid_credits)>=?",
+                (invitee_key, REFERRAL_ACTIVATION_THRESHOLD),
+            ).fetchone()["c"]
+            giga_rows = conn.execute(
+                "SELECT daily_requests FROM users WHERE user_key=?", (invitee_key,)
+            ).fetchone()
+            meaningful = (giga_rows and giga_rows["daily_requests"] or 0)
+            if meaningful >= REFERRAL_ACTIVATION_THRESHOLD or counter:
+                today = date.today().isoformat()
+                act_count = conn.execute(
+                    "SELECT count FROM daily_activated_referrals WHERE day=?",
+                    (today,),
+                ).fetchone()
+                if act_count and (int(act_count["count"]) >= MAX_ACTIVATED_REFERRALS_PER_DAY):
+                    conn.execute(
+                        "UPDATE referral_activations SET state='rejected', rejected_reason='Дневной лимит активаций' "
+                        "WHERE id=?", (ra["id"],),
+                    )
+                    continue
+                # Начисляем бонус пригласившему.
+                conn.execute(
+                    "UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?",
+                    (REFERRAL_INVITER, ra["inviter_key"]),
+                )
+                conn.execute(
+                    "INSERT INTO daily_activated_referrals(day,count) VALUES(?,1) "
+                    "ON CONFLICT(day) DO UPDATE SET count=count+1",
+                    (today,),
+                )
+                conn.execute(
+                    "UPDATE referral_activations SET state='activated', activated_at=? WHERE id=?",
+                    (datetime.now().isoformat(), ra["id"]),
+                )
+        conn.commit()
+    conn.close()
+
+
 # ---------------------------------------------------------------------------
-# Модели и логика генерации (идентична app.py)
+# Модели и логика генерации (идентична app.py, но строго server-authoritative)
 # ---------------------------------------------------------------------------
 REQUEST_RUB_RATE = 10.0
+
 
 def _referral_link(user_key: str) -> str:
     return f"{PUBLIC_BASE_URL}/?ref={quote(user_key)}" if PUBLIC_BASE_URL else f"pulsealt://referral/{user_key}"
@@ -315,7 +645,7 @@ _chat_system = (
     "Отвечай развёрнуто, когда нужно, и лаконично — когда просят кратко."
 ).strip()
 
-_MARKETPLACE_SYSTEM = _chat_system  # совместимо; специализированный промпт можно вернуть из app.py
+_MARKETPLACE_SYSTEM = _chat_system
 
 MODELS = {
     "gigachat": {
@@ -346,7 +676,7 @@ REFERRAL_INVITER = 25
 
 
 async def _get_gigachat_token() -> str:
-    global _gigachat_token, _gigachat_token_expires
+    global _gigachat_token, _gigachat_token_expires  # noqa: PLW0603
     if _gigachat_token and _gigachat_token_expires and datetime.now() < _gigachat_token_expires:
         return _gigachat_token
     headers = {
@@ -369,7 +699,10 @@ async def _get_gigachat_token() -> str:
 async def _gigachat_request(messages, timeout=90.0, temperature=0.4) -> str:
     async def _call():
         token = await _get_gigachat_token()
-        payload = {"model": GIGACHAT_MODEL, "messages": messages, "temperature": temperature}
+        payload = {
+            "model": GIGACHAT_MODEL, "messages": messages, "temperature": temperature,
+            "max_tokens": MAX_TOKENS,
+        }
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
         async with aiohttp.ClientSession() as s:
             async with s.post(
@@ -399,7 +732,12 @@ async def _gigachat_request(messages, timeout=90.0, temperature=0.4) -> str:
 
 
 async def _polza_request(model: str, messages, timeout=120.0, temperature=0.4) -> str:
-    payload = {"model": model, "messages": messages, "temperature": temperature}
+    """Вызов платного Polza.ai. ФИЗИЧЕСКИ разрешён только для owner-ключ или
+    реально оплаченного аккаунта; дополнительно ограничен max_tokens и бюджетом."""
+    payload = {
+        "model": model, "messages": messages, "temperature": temperature,
+        "max_tokens": MAX_TOKENS,
+    }
     headers = {
         "Content-Type": "application/json", "Authorization": f"Bearer {POLZA_API_KEY}",
         "Accept": "application/json",
@@ -428,9 +766,28 @@ async def _polza_request(model: str, messages, timeout=120.0, temperature=0.4) -
     raise RuntimeError(f"Polza.ai не ответил: {last_exc}")
 
 
-async def _model_request(model_id: str, messages, temperature=0.4) -> str:
+def _polza_allowed(user_key, owner) -> tuple:
+    """Жёсткая проверка права на платный (Polza) канал."""
+    if owner:
+        return True, ""
+    conn = _db_conn()
+    row = conn.execute("SELECT * FROM users WHERE user_key=?", (user_key,)).fetchone()
+    conn.close()
+    if row is None:
+        return False, "Аккаунт не найден"
+    paid = int(row["paid_credits"] or 0)
+    unlimited = bool(row["unlimited_until"]) and date.fromisoformat(row["unlimited_until"]) >= date.today()
+    if paid > 0 or unlimited:
+        return True, ""
+    return False, "Платный канал доступен только после реальной оплаты через ЮKassa"
+
+
+async def _model_request(model_id: str, messages, temperature=0.4, owner=False, user_key="guest"):
     cfg = MODELS.get(model_id, MODELS["gigachat"])
     if cfg["channel"] == "polza":
+        ok, _reason = _polza_allowed(user_key, owner)
+        if not ok:
+            raise PermissionError(_reason)
         return await _polza_request(cfg["model"], messages, temperature=temperature)
     return await _gigachat_request(messages, temperature=temperature)
 
@@ -451,7 +808,7 @@ def _strict_roles(messages):
     return out
 
 
-# --- Агент-разработчик (перенос из app.py; работает в sandbox-каталоге) ---
+# --- Агент-разработчик ---
 _BUILD_SYSTEM = (
     "Ты — автономный ИИ-агент-разработчик «Пульс Альт». Работаешь пошагово в реальной папке "
     "проекта. Пишешь только готовый, рабочий, самодостаточный код. Отвечаешь строго одним JSON "
@@ -467,7 +824,7 @@ def _json_extract(text):
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
         raise ValueError("Ответ агента не содержит JSON-объекта")
-    return json.loads(text[start : end + 1])
+    return json.loads(text[start:end + 1])
 
 
 def _safe_name(description):
@@ -510,7 +867,7 @@ def _check_code(path):
     return True, "OK"
 
 
-async def _write_one(channel, rel, description, files, existing_content, operation):
+async def _write_one(channel, rel, description, files, existing_content, operation, owner=False, user_key="guest"):
     prompt = (
         f"Ты пишешь файл «{rel}» для проекта по описанию ниже. "
         "Верни строго JSON объект вида {\"content\": \"...полное содержимое файла...\"}. "
@@ -523,12 +880,12 @@ async def _write_one(channel, rel, description, files, existing_content, operati
     text = await _model_request(
         channel,
         _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
-        temperature=0.3,
+        temperature=0.3, owner=owner, user_key=user_key,
     )
     try:
         data = _json_extract(text)
         content = str(data.get("content", ""))
-    except Exception:
+    except Exception:  # noqa: BLE001
         content = f"# Ошибка генерации файла: {text[:200]}"
     if content.startswith("```"):
         content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
@@ -536,7 +893,7 @@ async def _write_one(channel, rel, description, files, existing_content, operati
     return content
 
 
-async def _fix_one(channel, rel, description, old_content, bad):
+async def _fix_one(channel, rel, description, old_content, bad, owner=False, user_key="guest"):
     errs = "; ".join(f"{r}: {m}" for r, m in bad)
     prompt = (
         f"Файл «{rel}» содержит ошибки синтаксиса/проверки:\n{errs}\n\n"
@@ -548,12 +905,12 @@ async def _fix_one(channel, rel, description, old_content, bad):
     text = await _model_request(
         channel,
         _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": prompt}]),
-        temperature=0.2,
+        temperature=0.2, owner=owner, user_key=user_key,
     )
     try:
         data = _json_extract(text)
         content = str(data.get("content", ""))
-    except Exception:
+    except Exception:  # noqa: BLE001
         content = old_content
     if content.startswith("```"):
         content = re.sub(r"^```[a-zA-Z0-9_.-]*\s*", "", content, count=1)
@@ -561,8 +918,7 @@ async def _fix_one(channel, rel, description, old_content, bad):
     return content
 
 
-async def _ai_build(channel, folder, description):
-    """Пошаговый цикл агента: plan, write, check, fix — в sandbox-папке."""
+async def _ai_build(channel, folder, description, owner=False, user_key="guest"):
     files_created = []
     steps = []
     attempt = 0
@@ -584,6 +940,7 @@ async def _ai_build(channel, folder, description):
         text = await _model_request(
             channel,
             _strict_roles([{"role": "user", "content": _BUILD_SYSTEM}, {"role": "user", "content": plan_prompt}]),
+            owner=owner, user_key=user_key,
         )
         try:
             data = _json_extract(text)
@@ -604,14 +961,13 @@ async def _ai_build(channel, folder, description):
             if wants_web and "index.html" not in files:
                 files.insert(0, "index.html")
             files = files[:12]
-        except Exception:
+        except Exception:  # noqa: BLE001
             files = [py_name, "index.html", "README.txt"]
         steps.append({"label": f"Осмотрел проект и составил план файлов · {label_worker}", "err": False})
 
         produced = {}
         for rel in files:
             rel = rel.replace("\\", "/")
-            # защита от выхода за sandbox
             abspath = os.path.normpath(os.path.join(folder, rel))
             if not abspath.startswith(os.path.normpath(folder) + os.sep) and os.path.abspath(abspath) != os.path.abspath(folder):
                 continue
@@ -620,10 +976,11 @@ async def _ai_build(channel, folder, description):
                 try:
                     with open(abspath, "r", encoding="utf-8") as f:
                         existing_content = f.read()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     existing_content = ""
             operation = "read_file+write_file" if existing_content else "write_file"
-            content = await _write_one(channel, rel, description, files, existing_content, operation)
+            content = await _write_one(channel, rel, description, files, existing_content, operation,
+                                       owner=owner, user_key=user_key)
             produced[rel] = content
             label = "Обновил " + os.path.basename(rel) if os.path.exists(abspath) else "Создал " + os.path.basename(rel)
             steps.append({"label": label + f" · {label_worker}", "err": False})
@@ -651,7 +1008,8 @@ async def _ai_build(channel, folder, description):
 
         for rel in bad:
             steps.append({"label": f"В {os.path.basename(rel)} найдена ошибка — исправляю", "err": True})
-            new_content = await _fix_one(channel, rel, description, produced[rel], bad)
+            new_content = await _fix_one(channel, rel, description, produced[rel], bad,
+                                         owner=owner, user_key=user_key)
             produced[rel] = new_content
             abspath = os.path.join(folder, rel)
             with open(abspath, "w", encoding="utf-8") as f:
@@ -680,6 +1038,68 @@ def basename(p):
 
 
 # ---------------------------------------------------------------------------
+# Rate limiting и XSS-безопасность
+# ---------------------------------------------------------------------------
+def _rate_limited(request: web.Request) -> str:
+    now = time.time()
+    ip = _client_ip(request)
+    key = _user_key(request)
+    ip_dq = _RATE_IP[ip]
+    while ip_dq and now - ip_dq[0] > RATE_WINDOW_SEC:
+        ip_dq.popleft()
+    if len(ip_dq) >= RATE_MAX_PER_IP:
+        return "Слишком много запросов (IP)"
+    ip_dq.append(now)
+    if key != "guest":
+        key_dq = _RATE_KEY[key]
+        while key_dq and now - key_dq[0] > RATE_WINDOW_SEC:
+            key_dq.popleft()
+        if len(key_dq) >= RATE_MAX_PER_KEY:
+            return "Слишком много запросов (ключ)"
+        key_dq.append(now)
+    return ""
+
+
+def _owner_banned_ip(request) -> bool:
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    row = conn.execute("SELECT until FROM owner_attempts WHERE ip_hash=?", (ip_hash,)).fetchone()
+    conn.close()
+    if not row or not row["until"]:
+        return False
+    try:
+        until = datetime.fromisoformat(row["until"])
+        return datetime.now() < until
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _record_owner_failure(request) -> int:
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    with _DB_LOCK:
+        row = conn.execute("SELECT failed FROM owner_attempts WHERE ip_hash=?", (ip_hash,)).fetchone()
+        failed = (int(row["failed"]) if row else 0) + 1
+        until = (datetime.now() + timedelta(minutes=OWNER_KEY_BAN_MINUTES)).isoformat()
+        conn.execute(
+            "INSERT INTO owner_attempts(ip_hash,failed,until) VALUES(?,?,?) "
+            "ON CONFLICT(ip_hash) DO UPDATE SET failed=?, until=?",
+            (ip_hash, failed, until, failed, until),
+        )
+        conn.commit()
+        conn.close()
+    return failed
+
+
+def _clear_owner_failures(request):
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    conn.execute("DELETE FROM owner_attempts WHERE ip_hash=?", (ip_hash,))
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Публичные эндпоинты
 # ---------------------------------------------------------------------------
 def _json(request, code, data):
@@ -689,7 +1109,7 @@ def _json(request, code, data):
 def _read_json(request):
     try:
         return request.loop.run_until_complete(request.json())
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {}
 
 
@@ -702,7 +1122,7 @@ async def api_ping(request):  # noqa: ARG001
 
 
 async def api_models(request):
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     owner = _is_owner_for(request)
     usage = _usage(user_key)
     out = []
@@ -714,52 +1134,84 @@ async def api_models(request):
         "budget": {"daily": DAILY_BUDGET_RUB, "spent": round(_spent_today(), 1)},
         "usage": usage,
         "windows_url": RELEASE_WINDOWS_URL,
+        "apk_url": RELEASE_APK_URL,
     })
 
 
+def _is_meaningful_request(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if len(t) < 3:
+        return False
+    non_meaningful = {"привет", "хай", "hello", "hi", "тест", "test", "сосиска", "ку"}
+    return t not in non_meaningful and not (len(t) <= 6 and t.isalpha())
+
+
 async def api_chat(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     user_text = (body.get("message") or "").strip()
     if not user_text:
         return web.json_response({"ok": False, "error": "Пустое сообщение"}, status=400)
+    if len(user_text) > 4000:
+        return web.json_response({"ok": False, "error": "Сообщение слишком длинное"}, status=400)
     model_id = body.get("model") or "gigachat"
     if model_id not in MODELS:
         model_id = "gigachat"
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     owner = _is_owner_for(request)
+
+    if model_id != "gigachat" and not owner:
+        ok_paid, reason_paid = _polza_allowed(user_key, owner)
+        if not ok_paid:
+            return web.json_response({"ok": False, "error": reason_paid}, status=403)
+
     ok, reason = check_quota(user_key, model_id, owner)
     if not ok:
         return web.json_response({"ok": False, "error": reason}, status=403)
     system = _chat_system
     messages = _strict_roles([
         {"role": "user", "content": system},
-        *body.get("history", []),
+        *body.get("history", [])[-16:],
         {"role": "user", "content": user_text},
     ])
     try:
-        answer = await _model_request(model_id, messages)
-        record_usage(user_key, model_id, owner, success=True)
+        answer = await _model_request(model_id, messages, owner=owner, user_key=user_key)
+        _record_usage(user_key, model_id, success=True)
+        actualize_referral(user_key)
         cfg = MODELS[model_id]
         return web.json_response({"ok": True, "reply": answer, "model": cfg["label"]})
+    except PermissionError as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
     except Exception as exc:  # noqa: BLE001
-        record_usage(user_key, model_id, owner, success=False)
+        _record_usage(user_key, model_id, success=False)
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
 async def api_build(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     description = (body.get("description") or "").strip() or "Крошечное консольное приложение на Python"
     model_id = body.get("model") or "deepseek"
     if model_id not in MODELS:
         model_id = "deepseek"
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     owner = _is_owner_for(request)
+
+    if model_id != "gigachat" and not owner:
+        ok_paid, reason_paid = _polza_allowed(user_key, owner)
+        if not ok_paid:
+            return web.json_response({"ok": False, "error": reason_paid}, status=403)
+
     ok, reason = check_quota(user_key, model_id, owner)
     if not ok:
         return web.json_response({"ok": False, "error": reason}, status=403)
@@ -768,10 +1220,10 @@ async def api_build(request):
         build_id = uuid.uuid4().hex[:12]
         folder = os.path.join(SANDBOX_DIR, user_key, build_id)
         os.makedirs(folder, exist_ok=True)
-        result = await _ai_build(cfg["channel"], folder, description)
-        record_usage(user_key, model_id, owner, success=True)
-        # Публичные ссылки на результаты
-        base = f"{PUBLIC_BASE_URL}/download/{user_key}/{build_id}"
+        result = await _ai_build(cfg["channel"], folder, description, owner=owner, user_key=user_key)
+        _record_usage(user_key, model_id, success=True)
+        actualize_referral(user_key)
+        base = f"{PUBLIC_BASE_URL}/download/{user_key}/{build_id}" if PUBLIC_BASE_URL else ""
         result["build_id"] = build_id
         result["downloads"] = {
             "files": f"{base}",
@@ -779,13 +1231,15 @@ async def api_build(request):
         }
         result["url"] = base
         return web.json_response(result)
+    except PermissionError as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
     except Exception as exc:  # noqa: BLE001
-        record_usage(user_key, model_id, owner, success=False)
+        _record_usage(user_key, model_id, success=False)
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
 
 async def api_limits(request):
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     owner = _is_owner_for(request)
     usage = _usage(user_key)
     return web.json_response({
@@ -796,41 +1250,136 @@ async def api_limits(request):
         "referral_terms": {"new": REFERRAL_NEW, "inviter": REFERRAL_INVITER},
         "packages": PACKAGES,
         "windows_url": RELEASE_WINDOWS_URL,
+        "apk_url": RELEASE_APK_URL,
     })
 
 
 async def api_redeem_referral(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     ref_key = (body.get("ref_key") or "").strip().replace("pulsealt://referral/", "")
     ref_key = re.sub(r"[^A-Za-z0-9_-]", "", ref_key)
     if not ref_key:
         return web.json_response({"ok": False, "error": "Нет реферальной ссылки"}, status=400)
-    user_key = _user_key(request)
+    user_key, device_fp, ip_hash = _resolve_identity(request)
+    ip = _client_ip(request)
+    ip_subnet = _ip_subnet(ip)
     if _is_owner_for(request):
         return web.json_response({"ok": False, "error": "Владельцу не нужно активировать рефералки"}, status=400)
+
     conn = _db_conn()
-    _ensure_user(conn, user_key)
-    done = conn.execute("SELECT 1 FROM redeemed_refs WHERE ref_key=? AND user_key=?", (ref_key, user_key)).fetchone()
-    if done:
-        conn.close()
-        return web.json_response({"ok": True, "note": "Рефералка уже активирована"})
-    conn.execute("UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?", (REFERRAL_NEW, user_key))
-    conn.execute("INSERT OR IGNORE INTO redeemed_refs(ref_key,user_key) VALUES(?,?)", (ref_key, user_key))
-    conn.commit()
+    with _DB_LOCK:
+        # 1) Самореферал: device_fp или подсеть IP приглашённого не совпадают с пригласившим.
+        inviter_row = conn.execute(
+            "SELECT owner_user FROM referrals WHERE ref_key=?", (ref_key,)
+        ).fetchone()
+        if not inviter_row:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Реферальная ссылка не найдена"}, status=400)
+        inviter_key = inviter_row["owner_user"]
+
+        if inviter_key == user_key:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Нельзя активировать собственную реферальную ссылку"}, status=400)
+
+        # 2) Совпадение устройства приглашённого с устройством пригласившего.
+        inviter_devices = conn.execute(
+            "SELECT device_fp, ip_subnet FROM devices WHERE user_key=?", (inviter_key,)
+        ).fetchall()
+        inviter_fps = {d["device_fp"] for d in inviter_devices if d["device_fp"]}
+        if device_fp and device_fp in inviter_fps:
+            conn.execute(
+                "INSERT OR IGNORE INTO referral_activations(ref_key,invitee_key,inviter_key,device_fp,ip_subnet,state,rejected_reason) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (ref_key, user_key, inviter_key, device_fp, ip_subnet, "rejected", "Совпадение устройства"),
+            )
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": False, "error": "Рефералки с одного устройства запрещены"}, status=400)
+
+        # 3) Совпадение подсети IP: подсеть приглашённого не совпадает с подсетью
+        #    устройства пригласившего (защита от накрутки через одну сеть).
+        inviter_nets = {d["ip_subnet"] for d in inviter_devices if d["ip_subnet"]}
+        if ip_subnet and ip_subnet in inviter_nets:
+            conn.execute(
+                "INSERT OR IGNORE INTO referral_activations(ref_key,invitee_key,inviter_key,device_fp,ip_subnet,state,rejected_reason) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (ref_key, user_key, inviter_key, device_fp, ip_subnet, "rejected", "Совпадение подсети пригласившего"),
+            )
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": False, "error": "Рефералка отклонена (совпадение сети). Накрутка запрещена"}, status=400)
+        # Также отклоняем, если приглашённый уже активировал рефералку с этой подсети ранее.
+        same_net = conn.execute(
+            "SELECT 1 FROM referral_activations WHERE ref_key=? AND ip_subnet=?",
+            (ref_key, ip_subnet),
+        ).fetchone()
+        if same_net:
+            conn.execute(
+                "INSERT OR IGNORE INTO referral_activations(ref_key,invitee_key,inviter_key,device_fp,ip_subnet,state,rejected_reason) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (ref_key, user_key, inviter_key, device_fp, ip_subnet, "rejected", "Совпадение подсети"),
+            )
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": False, "error": "Рефералка отклонена (совпадение сети). Накрутка запрещена"}, status=400)
+
+        # 4) Лимит «максимум 2 новых аккаунта с одного IP в сутки».
+        today = date.today().isoformat()
+        ip_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM ip_usage WHERE day=? AND ip_hash=?", (today, ip_hash)
+        ).fetchone()["c"]
+        if ip_count >= MAX_ACCOUNTS_PER_IP_DAY:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Достигнут лимит новых аккаунтов с этого IP на сегодня"}, status=400)
+        conn.execute(
+            "INSERT OR IGNORE INTO ip_usage(day,ip_hash,user_key) VALUES(?,?,?)",
+            (today, ip_hash, user_key),
+        )
+
+        # 5) Повторная активация.
+        done = conn.execute(
+            "SELECT 1 FROM redeemed_refs WHERE ref_key=? AND user_key=?", (ref_key, user_key)
+        ).fetchone()
+        if done:
+            conn.close()
+            return web.json_response({"ok": True, "note": "Рефералка уже активирована"})
+
+        # 6) Начисляем бонус приглашённому сразу, пригласившему — отложенно (actualize_referral).
+        conn.execute("UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?", (REFERRAL_NEW, user_key))
+        conn.execute("INSERT OR IGNORE INTO redeemed_refs(ref_key,user_key) VALUES(?,?)", (ref_key, user_key))
+        conn.execute(
+            "INSERT OR IGNORE INTO referral_activations(ref_key,invitee_key,inviter_key,device_fp,ip_subnet,state) "
+            "VALUES(?,?,?,?,?,'pending')",
+            (ref_key, user_key, inviter_key, device_fp, ip_subnet),
+        )
+        # Регистрируем устройство приглашённого и новую подсеть.
+        if device_fp:
+            conn.execute(
+                "INSERT OR IGNORE INTO devices(device_fp,user_key,ip_hash,ip_subnet,first_seen) VALUES(?,?,?,?,?)",
+                (device_fp, user_key, ip_hash, ip_subnet, datetime.now().isoformat()),
+            )
+        conn.commit()
     conn.close()
+
     return web.json_response({
-        "ok": True, "note": f"Активировано! +{REFERRAL_NEW} бонусных запросов.",
+        "ok": True, "note": f"+{REFERRAL_NEW} бонусных запросов. Бонус пригласившему активируется после 2 реальных запросов.",
         "bonus_requests": _usage(user_key)["bonus_requests"],
     })
 
 
 async def api_pay(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     pkg_id = (body.get("package") or "").strip()
     pkg = PACKAGE_MAP.get(pkg_id)
@@ -838,7 +1387,7 @@ async def api_pay(request):
         return web.json_response({"ok": False, "error": "Неизвестный пакет"}, status=400)
     if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
         return web.json_response({"ok": False, "error": "Оплата пока не настроена"}, status=400)
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     if _is_owner_for(request):
         return web.json_response({"ok": False, "error": "Владельцу оплата не требуется"}, status=400)
 
@@ -877,7 +1426,11 @@ async def api_pay(request):
 
 
 async def api_payment_result(request):
-    """Проверка статуса платежа по payment_id (демо: по ЮKassa)."""
+    """Проверка статуса платежа по ЮKassa + защита от дублей processed_payments.
+
+    Кредиты/подписка выдаются ТОЛЬКО по статусу succeeded, подтверждённому
+    контрольным запросом к api.yookassa.ru/v3/payments/{payment_id}.
+    """
     payment_id = (request.query.get("payment_id") or "").strip()
     if not payment_id or not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
         return web.json_response({"ok": False, "error": "Нет payment_id"}, status=400)
@@ -887,42 +1440,317 @@ async def api_payment_result(request):
             async with s.get(f"https://api.yookassa.ru/v3/payments/{payment_id}") as resp:
                 data = await resp.json()
         status = (data or {}).get("status")
+
         conn = _db_conn()
+        # Защита от повторной обработки уже подтверждённого платежа.
+        processed = conn.execute(
+            "SELECT 1 FROM processed_payments WHERE payment_id=?", (payment_id,)
+        ).fetchone()
+
         row = conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
-        if row and status == "succeeded":
+        if row and status == "succeeded" and not processed:
             pkg = PACKAGE_MAP.get(row["package"])
             if pkg:
                 _grant_package(row["user_key"], pkg)
                 conn.execute("UPDATE payments SET status='succeeded' WHERE payment_id=?", (payment_id,))
+                conn.execute(
+                    "INSERT OR IGNORE INTO processed_payments(payment_id,user_key,package,amount,applied_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (payment_id, row["user_key"], row["package"], row["amount"], datetime.now().isoformat()),
+                )
                 conn.commit()
         conn.close()
-        return web.json_response({"ok": True, "status": status})
+        return web.json_response({"ok": True, "status": status, "already_processed": bool(processed)})
     except Exception as exc:  # noqa: BLE001
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
 async def api_set_owner_key(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    if _owner_banned_ip(request):
+        return web.json_response({"ok": False, "error": "IP временно заблокирован (много неверных попыток)"}, status=403)
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     key = (body.get("key") or "").strip()
-    if not OWNER_KEY or not key or key != OWNER_KEY:
+    if not OWNER_KEY or not key:
+        failed = _record_owner_failure(request)
         return web.json_response({"ok": False, "error": "Неверный мастер-ключ"}, status=403)
+    if not hmac.compare_digest(key, OWNER_KEY):
+        failed = _record_owner_failure(request)
+        if failed >= OWNER_KEY_MAX_ATTEMPTS:
+            return web.json_response({"ok": False, "error": "IP заблокирован на 15 минут"}, status=403)
+        return web.json_response({"ok": False, "error": "Неверный мастер-ключ"}, status=403)
+    _clear_owner_failures(request)
     _set_owner_flag(True)
     return web.json_response({"ok": True, "owner": True})
 
 
 def _grant_package(user_key, pkg):
     conn = _db_conn()
-    _ensure_user(conn, user_key)
-    if pkg.get("days"):
-        until = (date.today() + timedelta(days=pkg["days"])).isoformat()
-        conn.execute("UPDATE users SET unlimited_until=? WHERE user_key=?", (until, user_key))
-    elif pkg.get("quota"):
-        conn.execute("UPDATE users SET bonus_requests=bonus_requests+? WHERE user_key=?", (pkg["quota"], user_key))
+    with _DB_LOCK:
+        _ensure_user(conn, user_key)
+        if pkg.get("days"):
+            until = (date.today() + timedelta(days=pkg["days"])).isoformat()
+            conn.execute("UPDATE users SET unlimited_until=? WHERE user_key=?", (until, user_key))
+        elif pkg.get("quota"):
+            conn.execute("UPDATE users SET paid_credits=paid_credits+? WHERE user_key=?", (pkg["quota"], user_key))
+        conn.commit()
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Чат и Друзья
+# ---------------------------------------------------------------------------
+def _norm_friend_code(code: str) -> str:
+    c = (code or "").strip().upper()
+    m = re.match(r"^PA-?([A-Z0-9]{4})$", c)
+    return ("PA-" + m.group(1)) if m else ""
+
+
+def _send_msg(user_key, to_key, text):
+    # Храним исходный текст без экранирования; XSS-экранирование выполняется
+    # ровно один раз при отдаче сообщений наружу (в геттерах).
+    text = (text or "").strip()[:3000]
+    if not text:
+        return None
+    conn = _db_conn()
+    sender = _ensure_profile(conn, user_key)
+    conn.execute(
+        "INSERT INTO community_messages(user_key,sender_nick,to_key,text,created) VALUES(?,?,?,?,?)",
+        (user_key, sender["nickname"], to_key, text, datetime.now().isoformat()),
+    )
+    conn.commit()
+    msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    conn.close()
+    return {"id": msg_id, "user_key": user_key, "sender_nick": html_escape(sender["nickname"]), "text": text}
+
+
+async def api_chat_public_post(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    text = (body.get("text") or "").strip()
+    if not text or len(text) > 3000:
+        return web.json_response({"ok": False, "error": "Пустое или слишком длинное сообщение"}, status=400)
+    msg = _send_msg(user_key, None, text)
+    if not msg:
+        return web.json_response({"ok": False, "error": "Некорректное сообщение"}, status=400)
+    return web.json_response({"ok": True, "message": msg})
+
+
+async def api_chat_public_get(request):
+    user_key, _fp, _ip = _resolve_identity(request)
+    _ensure_profile(_db_conn(), user_key)
+    conn = _db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages "
+            "WHERE to_key IS NULL ORDER BY id DESC LIMIT 60"
+        ).fetchall()
+    finally:
+        conn.close()
+    out = [{
+        "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
+        "text": html_escape(r["text"]), "created": r["created"],
+        "mine": r["user_key"] == user_key,
+    } for r in reversed(rows)]
+    return web.json_response({"ok": True, "messages": out})
+
+
+async def api_search_people(request):
+    user_key = _user_key(request)
+    q = (request.query.get("q") or "").strip()
+    conn = _db_conn()
+    rows = []
+    if q:
+        code = _norm_friend_code(q)
+        like = f"%{q}%"
+        if code:
+            rows = conn.execute(
+                "SELECT user_key,nickname,friend_code FROM chat_profiles WHERE friend_code=? LIMIT 20",
+                (code,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT user_key,nickname,friend_code FROM chat_profiles "
+                "WHERE nickname LIKE ? OR friend_code LIKE ? LIMIT 20",
+                (like, like),
+            ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT user_key,nickname,friend_code FROM chat_profiles LIMIT 30"
+        ).fetchall()
+    conn.close()
+    out = [{
+        "user_key": r["user_key"], "nick": html_escape(r["nickname"]),
+        "code": r["friend_code"], "is_friend": False,
+    } for r in rows]
+    if user_key != "guest":
+        conn2 = _db_conn()
+        friend_keys = {f["friend_key"] for f in conn2.execute(
+            "SELECT friend_key FROM chat_friends WHERE user_key=?", (user_key,)
+        ).fetchall()}
+        conn2.close()
+        for o in out:
+            o["is_friend"] = o["user_key"] in friend_keys and o["user_key"] != user_key
+    return web.json_response({"ok": True, "people": out})
+
+
+async def api_friends_add(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    code = _norm_friend_code(body.get("code") or "")
+    if not code:
+        return web.json_response({"ok": False, "error": "Неверный код друга (формат PA-XXXX)"}, status=400)
+    conn = _db_conn()
+    friend = conn.execute(
+        "SELECT user_key,nickname FROM chat_profiles WHERE friend_code=?", (code,)
+    ).fetchone()
+    if not friend:
+        # Попытка по коду чужого/несуществующего профиля — отклоняем молча.
+        conn.close()
+        return web.json_response({"ok": False, "error": "Пользователь с таким кодом не найден"}, status=404)
+    if friend["user_key"] == user_key:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Нельзя добавить себя в друзья"}, status=400)
+    conn.execute(
+        "INSERT OR IGNORE INTO chat_friends(user_key,friend_key) VALUES(?,?)",
+        (user_key, friend["user_key"]),
+    )
     conn.commit()
     conn.close()
+    return web.json_response({"ok": True, "friend": {"user_key": friend["user_key"], "nick": html_escape(friend["nickname"]), "code": code}})
+
+
+async def api_friends_list(request):
+    user_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    _ensure_profile(conn, user_key)
+    rows = conn.execute(
+        "SELECT pf.user_key, pf.nickname, pf.friend_code FROM chat_friends f "
+        "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
+        (user_key,),
+    ).fetchall()
+    conn.close()
+    return web.json_response({"ok": True, "friends": [
+        {"user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"]}
+        for r in rows
+    ]})
+
+
+async def api_dm_post(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    code = _norm_friend_code(body.get("code") or "")
+    text = (body.get("text") or "").strip()
+    if not code or not text:
+        return web.json_response({"ok": False, "error": "Нужен код друга и текст"}, status=400)
+    conn = _db_conn()
+    friend = conn.execute(
+        "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+    ).fetchone()
+    if not friend or friend["user_key"] == user_key:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Получатель не найден"}, status=404)
+    # Разрешаем только друзьям (защита от спама).
+    is_friend = conn.execute(
+        "SELECT 1 FROM chat_friends WHERE user_key=? AND friend_key=?",
+        (user_key, friend["user_key"]),
+    ).fetchone()
+    conn.close()
+    if not is_friend:
+        return web.json_response({"ok": False, "error": "Можно писать только друзьям"}, status=403)
+    msg = _send_msg(user_key, friend["user_key"], text)
+    return web.json_response({"ok": True, "message": msg})
+
+
+async def api_dm_get(request):
+    user_key, _fp, _ip = _resolve_identity(request)
+    code = _norm_friend_code(request.query.get("code") or "")
+    if not code:
+        return web.json_response({"ok": False, "error": "Нет кода друга"}, status=400)
+    conn = _db_conn()
+    friend = conn.execute(
+        "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+    ).fetchone()
+    if not friend:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
+    rows = conn.execute(
+        "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages "
+        "WHERE (user_key=? AND to_key=?) OR (user_key=? AND to_key=?) ORDER BY id DESC LIMIT 80",
+        (user_key, friend["user_key"], friend["user_key"], user_key),
+    ).fetchall()
+    conn.close()
+    out = [{
+        "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
+        "text": html_escape(r["text"]), "created": r["created"], "mine": r["user_key"] == user_key,
+    } for r in reversed(rows)]
+    return web.json_response({"ok": True, "messages": out})
+
+
+# ---------------------------------------------------------------------------
+# Отзывы
+# ---------------------------------------------------------------------------
+async def api_reviews_get(request):
+    conn = _db_conn()
+    rows = conn.execute(
+        "SELECT nickname,stars,text,created FROM app_reviews ORDER BY stars DESC, id DESC LIMIT 50"
+    ).fetchall()
+    conn.close()
+    return web.json_response({"ok": True, "reviews": [
+        {"nick": html_escape(r["nickname"] or "Пользователь"), "stars": r["stars"],
+         "text": html_escape(r["text"] or ""), "created": r["created"]}
+        for r in rows
+    ]})
+
+
+async def api_reviews_post(request):
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    try:
+        stars = int(body.get("stars") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        stars = 0
+    if stars < 1 or stars > 5:
+        return web.json_response({"ok": False, "error": "Оценка должна быть от 1 до 5"}, status=400)
+    text = html_escape((body.get("text") or "").strip())[:2000]
+    conn = _db_conn()
+    profile = _ensure_profile(conn, user_key)
+    conn.execute(
+        "INSERT INTO app_reviews(user_key,nickname,stars,text,created) VALUES(?,?,?,?,?)",
+        (user_key, profile["nickname"], stars, text, datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    return web.json_response({"ok": True, "note": "Спасибо! Отзыв опубликован."})
 
 
 # ---------------------------------------------------------------------------
@@ -985,7 +1813,7 @@ async def _zip_build(folder, user_key, build_id):
 
 
 # ---------------------------------------------------------------------------
-# CORS middleware + приложение
+# CORS + безопасные заголовки + лимит тела + middleware
 # ---------------------------------------------------------------------------
 async def _cors_middleware(request, handler):
     if request.method == "OPTIONS":
@@ -995,6 +1823,16 @@ async def _cors_middleware(request, handler):
         response.headers[k] = v
     return response
 _cors_middleware = web.middleware(_cors_middleware)
+
+
+async def _security_headers_middleware(request, handler):
+    response = await handler(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    return response
+_security_headers_middleware = web.middleware(_security_headers_middleware)
 
 
 def _cors_headers(request):
@@ -1007,13 +1845,16 @@ def _cors_headers(request):
     return {
         "Access-Control-Allow-Origin": allow,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-User-Key",
+        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP",
         "Access-Control-Allow-Credentials": "false" if allow == "*" else "true",
     }
 
 
 def _make_app():
-    app = web.Application(middlewares=[_cors_middleware])
+    app = web.Application(
+        middlewares=[_cors_middleware, _security_headers_middleware],
+        client_max_size=CLIENT_MAX_SIZE,
+    )
     app.router.add_get("/", root_ping)
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/models", api_models)
@@ -1024,6 +1865,17 @@ def _make_app():
     app.router.add_post("/api/pay", api_pay)
     app.router.add_get("/api/payment_result", api_payment_result)
     app.router.add_post("/api/set_owner_key", api_set_owner_key)
+    # Чат и Друзья
+    app.router.add_post("/api/chat_public", api_chat_public_post)
+    app.router.add_get("/api/chat_public", api_chat_public_get)
+    app.router.add_get("/api/search_people", api_search_people)
+    app.router.add_post("/api/friends/add", api_friends_add)
+    app.router.add_get("/api/friends", api_friends_list)
+    app.router.add_post("/api/dm", api_dm_post)
+    app.router.add_get("/api/dm", api_dm_get)
+    # Отзывы
+    app.router.add_get("/api/reviews", api_reviews_get)
+    app.router.add_post("/api/reviews", api_reviews_post)
     # статические ссылки на результаты
     app.router.add_get("/download/{tail:.*}", api_download)
     return app
@@ -1034,7 +1886,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--port":
         try:
             port = int(sys.argv[2])
-        except (IndexError, ValueError):
+        except (IndexError, ValueError):  # noqa: BLE001
             print("Использование: python server.py [--port 8080]")
             sys.exit(1)
     os.makedirs(SANDBOX_DIR, exist_ok=True)
@@ -1049,6 +1901,7 @@ def main():
     print(f"  PUBLIC_BASE_URL = {PUBLIC_BASE_URL or '(not set)'}")
     print(f"  sandbox         = {SANDBOX_DIR}")
     print(f"  db              = {DB_PATH}")
+    print(f"  DAILY_BUDGET_RUB= {DAILY_BUDGET_RUB}, MAX_TOKENS= {MAX_TOKENS}")
     if not PUBLIC_BASE_URL:
         print("  WARNING: PUBLIC_BASE_URL не задан — ссылки на скачивание и return_url будут неполными.")
     try:

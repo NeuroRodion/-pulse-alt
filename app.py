@@ -168,6 +168,20 @@ def _client_key() -> str:
         return "guest"
 
 
+def _client_device_fp() -> str:
+    """Устойчивый отпечаток устройства для X-Device-FP (сервер привязывает к нему квоту).
+
+    Использует идентификатор клиента + имя машины, чтобы очистка localStorage
+    или смена браузера не давали повторного стартового бонуса/дневной квоты.
+    """
+    try:
+        import hashlib
+        base = _client_key() + "|" + (socket.gethostname() or "unknown")
+        return "f" + hashlib.sha256(base.encode()).hexdigest()[:20]
+    except Exception:  # noqa: BLE001
+        return "f0"
+
+
 # ---------------------------------------------------------------------------
 # Облачный прокси — ЕДИНСТВЕННЫЙ путь ко всем AI-запросам, лимитам, оплате.
 # Секреты живут только на сервере; сюда попадает только идентификатор клиента.
@@ -180,6 +194,7 @@ async def _cloud_request(method: str, path: str, body=None, query=None):
     headers = {
         "Content-Type": "application/json",
         "X-User-Key": _client_key(),
+        "X-Device-FP": _client_device_fp(),
         "Accept": "application/json",
     }
     timeout = aiohttp.ClientTimeout(total=300)
