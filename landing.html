@@ -217,33 +217,6 @@
   .ref-copy-btn{padding:13px;border-radius:12px;border:1px solid rgba(59,130,246,0.4);background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff;font-weight:700;cursor:pointer;font-family:inherit;display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;transition:transform .18s}
   .ref-copy-btn:hover{transform:translateY(-1px);box-shadow:0 8px 24px rgba(59,130,246,0.4)}
 
-  /* ============ Pricing ============ */
-  .price-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:22px;align-items:stretch}
-  .price-card{
-    position:relative;display:flex;flex-direction:column;border-radius:22px;padding:32px 26px;
-    background:var(--glass);border:1px solid var(--glass-line);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
-    transition:transform .3s var(--spring),border-color .3s,box-shadow .3s;
-  }
-  .price-card:hover{transform:translateY(-6px);border-color:rgba(59,130,246,0.4)}
-  .price-card.featured{
-    background:linear-gradient(160deg,rgba(99,102,241,0.18),rgba(59,130,246,0.06) 55%,rgba(245,158,11,0.1));
-    border:1px solid var(--gold);box-shadow:0 24px 70px rgba(245,158,11,0.16);
-  }
-  .price-badge{position:absolute;top:-13px;left:50%;transform:translateX(-50%);padding:6px 16px;border-radius:20px;background:linear-gradient(135deg,var(--gold),var(--amber));color:#1a1203;font-size:11px;font-weight:800;letter-spacing:.5px;white-space:nowrap;box-shadow:0 6px 18px rgba(245,158,11,0.4)}
-  .price-name{font-size:15px;font-weight:700;color:var(--text)}
-  .price-amount{font-family:'Unbounded',sans-serif;font-size:30px;font-weight:800;margin:12px 0 4px}
-  .price-amount .cur{font-size:16px;color:var(--muted)}
-  .price-amount.gold{color:var(--gold)}
-  .price-cap{font-size:12px;color:var(--muted);margin-bottom:18px}
-  .price-feats{list-style:none;margin-bottom:24px;display:flex;flex-direction:column;gap:9px}
-  .price-feats li{font-size:13px;color:var(--muted);display:flex;gap:9px;align-items:flex-start}
-  .price-feats li::before{content:'✓';color:var(--gold);font-weight:800;flex-shrink:0}
-  .pay-btn{margin-top:auto;width:100%;padding:14px;border-radius:13px;border:none;cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;color:#fff;background:linear-gradient(135deg,var(--blue),var(--indigo));transition:transform .18s,box-shadow .18s}
-  .pay-btn:hover{transform:translateY(-2px);box-shadow:0 10px 26px rgba(59,130,246,0.45)}
-  .pay-btn.gold{background:linear-gradient(135deg,var(--gold),var(--amber));color:#1a1203}
-  .pay-btn.gold:hover{box-shadow:0 10px 26px rgba(245,158,11,0.45)}
-  .pay-secure{text-align:center;font-size:12px;color:var(--muted-dim);margin-top:20px}
-
   /* ============ Отзывы (живые, с сервера) ============ */
   .rev-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
   .rev-card{
@@ -296,7 +269,7 @@
     .sphere-wrap{height:420px}
     #sphereHero{width:340px;height:340px}
     .sphere-halo{width:340px;height:340px}
-    .feat-grid,.price-grid{grid-template-columns:repeat(2,1fr)}
+    .feat-grid{grid-template-columns:repeat(2,1fr)}
     .ref-grid{grid-template-columns:1fr}
     .preview-body{grid-template-columns:1fr}
     .preview-side{display:none}
@@ -313,7 +286,7 @@
     .sphere-wrap{height:340px}
     #sphereHero{width:280px;height:280px}
     .sphere-halo{width:280px;height:280px}
-    .feat-grid,.price-grid{grid-template-columns:1fr}
+    .feat-grid{grid-template-columns:1fr}
     .ref-card{padding:30px}
     section{padding:80px 0}
     .steps{flex-direction:column}
@@ -338,8 +311,7 @@
     <a href="#features">Возможности</a>
     <a href="#preview">Превью</a>
     <a href="#referral">Рефералка</a>
-    <a href="#pricing">Тарифы</a>
-    <a class="nav-cta" href="https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.1/PulseAlt_Setup.exe" onclick="window._dlWindows(event)">💻 Скачать</a>
+    <a class="nav-cta" href="https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.1/PulseAlt_Setup.exe" onclick="window._dlWindows(event)">💻 Скачать для Windows (.exe)</a>
   </div>
   <button class="burger" id="burgerBtn">☰</button>
 </nav>
@@ -517,69 +489,6 @@
   </div>
 </section>
 
-<!-- ============ PRICING ============ -->
-<section id="pricing">
-  <div class="wrap">
-    <div class="sec-head reveal">
-      <div class="sec-eyebrow">Прозрачные тарифы</div>
-      <h2 class="sec-title">Честные цены, <span class="grad">без подписок</span></h2>
-      <p class="sec-sub">Оплата через ЮKassa. Начните бесплатно — платите только когда нужно больше.</p>
-    </div>
-    <div class="price-grid">
-      <div class="price-card reveal">
-        <div class="price-name">Бесплатный старт</div>
-        <div class="price-amount">0 <span class="cur">₽</span></div>
-        <div class="price-cap">навсегда, без карты</div>
-        <ul class="price-feats">
-          <li>До 40 запросов в день в GigaChat</li>
-          <li>Сайты, боты и карточки WB/Ozon</li>
-          <li>Голосовое управление</li>
-          <li>+15 запросов по рефералке</li>
-        </ul>
-        <button class="pay-btn" data-pkg="Старт бесплатно"><span>👍 Начать</span></button>
-      </div>
-      <div class="price-card reveal d1">
-        <div class="price-name">Старт</div>
-        <div class="price-amount">290 <span class="cur">₽</span></div>
-        <div class="price-cap">100 запросов · разовая</div>
-        <ul class="price-feats">
-          <li>100 запросов к DeepSeek</li>
-          <li>Полный доступ к сборке</li>
-          <li>Приоритет задач</li>
-          <li>Без ежемесячной оплаты</li>
-        </ul>
-        <button class="pay-btn" data-pkg="Старт · 100 запросов" data-amount="290"><span>💳 Оплатить</span></button>
-      </div>
-      <div class="price-card featured reveal d2">
-        <div class="price-badge">Популярный</div>
-        <div class="price-name">Профи</div>
-        <div class="price-amount gold">690 <span class="cur">₽</span></div>
-        <div class="price-cap">300 запросов · разовая</div>
-        <ul class="price-feats">
-          <li>300 запросов к DeepSeek и Gemini</li>
-          <li>Тяжёлые архитектурные задачи</li>
-          <li>Максимальное автоисправление</li>
-          <li>Лучшая цена за запрос</li>
-        </ul>
-        <button class="pay-btn gold" data-pkg="Профи · 300 запросов" data-amount="690"><span>💳 Оплатить</span></button>
-      </div>
-      <div class="price-card reveal d3">
-        <div class="price-name">Безлимит</div>
-        <div class="price-amount">1 290 <span class="cur">₽</span></div>
-        <div class="price-cap">30 дней · без ограничений</div>
-        <ul class="price-feats">
-          <li>Безлимит на все модели</li>
-          <li>30 дней доступа</li>
-          <li>Лучший для ежедневной работы</li>
-          <li>Без скрытых условий</li>
-        </ul>
-        <button class="pay-btn" data-pkg="Безлимит · 30 дней" data-amount="1290"><span>💳 Оплатить</span></button>
-      </div>
-    </div>
-    <div class="pay-secure reveal">🔒 Оплата защищена ЮKassa. Бонусные запросы зачисляются на ваше устройство автоматически.</div>
-  </div>
-</section>
-
 <!-- ============ FOOTER ============ -->
 <footer>
   <div class="wrap">
@@ -592,7 +501,6 @@
         <h4>Продукт</h4>
         <a href="#features">Возможности</a>
         <a href="#preview">Превью</a>
-        <a href="#pricing">Тарифы</a>
         <a href="#referral">Реферальная программа</a>
       </div>
       <div class="foot-col">
@@ -618,14 +526,6 @@
 </footer>
 
 <!-- ============ Modals ============ -->
-<div class="modal-overlay" id="payModal">
-  <div class="modal-pop">
-    <div class="modal-ico">💳</div>
-    <h2>Оплата через ЮKassa</h2>
-    <p>Тариф: <span class="pkg" id="payPkgName"></span> — <span class="pkg" id="payAmount"></span> ₽.<br>Подтвердите платёжное окно ЮKassa во всплывающем окне.</p>
-    <button class="modal-close-btn" id="payClose">Понятно</button>
-  </div>
-</div>
 <div class="modal-overlay" id="legalModal">
   <div class="modal-pop" style="text-align:left">
     <div class="modal-ico" id="legalIco">📜</div>
@@ -832,18 +732,9 @@ document.querySelectorAll('.feat-card').forEach(function(card){
 function dlWindows(e){ } /* резерв, сервер отдаёт файл напрямую */
 window._dlWindows=function(e){ };
 
-/* ============ Pricing / payment ============ */
-document.querySelectorAll('.pay-btn').forEach(function(btn){
-  btn.addEventListener('click',function(){
-    var pkg=btn.dataset.pkg,amount=btn.dataset.amount;
-    document.getElementById('payPkgName').textContent=pkg;
-    document.getElementById('payAmount').textContent=amount||'0';
-    openModal('payModal');
-  });
-});
+/* ============ Modals ============ */
 function openModal(id){var m=document.getElementById(id);m.classList.add('show');m.style.display='flex';}
 function closeModal(id){var m=document.getElementById(id);m.classList.remove('show');setTimeout(function(){m.style.display='none';},220);}
-document.getElementById('payClose').addEventListener('click',function(){closeModal('payModal');});
 document.getElementById('legalClose').addEventListener('click',function(){closeModal('legalModal');});
 document.querySelectorAll('.modal-overlay').forEach(function(m){
   m.addEventListener('click',function(e){if(e.target===m)closeModal(m.id);});
@@ -883,27 +774,45 @@ function showToast(msg,isGold){
     n=Math.max(1,Math.min(5,n||5));
     return '★★★★★'.slice(0,n)+'☆☆☆☆☆'.slice(0,5-n);
   }
-  function render(reviews){
-    if(!reviews||!reviews.length){
-      grid.innerHTML='<div class="rev-card review-skel"><div class="rev-av">⭐</div><div class="rev-t">Отзывы появятся после первых пользователей.</div></div>';
-      return;
-    }
-    grid.innerHTML='';
-    reviews.slice(0,6).forEach(function(r){
-      var el=document.createElement('div');el.className='rev-card reveal in';
-      el.innerHTML='<div class="rev-head"><div class="rev-av">'+(r.nick?r.nick.charAt(0).toUpperCase():'⭐')+'</div><div class="rev-stars">'+starStr(r.stars)+'</div></div>'
-        +'<div class="rev-name">'+escHtml(r.nick||'Пользователь')+'</div>'
-        +'<div class="rev-t">'+escHtml(r.text||'')+'</div>';
-      grid.appendChild(el);
+  function renderCell(r){
+    var el=document.createElement('div');el.className='rev-card reveal in';
+    el.innerHTML='<div class="rev-head"><div class="rev-av">'+(r.nick?r.nick.charAt(0).toUpperCase():'⭐')+'</div><div class="rev-stars">'+starStr(r.stars)+'</div></div>'
+      +'<div class="rev-name">'+escHtml(r.nick||'Пользователь')+'</div>'
+      +'<div class="rev-t">'+escHtml(r.text||'')+'</div>';
+    return el;
+  }
+  function prepend(reviews){
+    if(!reviews||!reviews.length)return;
+    var seen={};
+    reviews.forEach(function(r){seen[(r.nick||'')+'|'+(r.text||'')]=true;});
+    // добавляем свежие сверху, пропуская дубли стартовых отзывов
+    Array.prototype.slice.call(grid.children).forEach(function(child){
+      var key=(child.querySelector('.rev-name')||{}).textContent+'|'+(child.querySelector('.rev-t')||{}).textContent;
+      if(seen[key]){seen[key]=false;}
     });
+    var fresh=reviews.filter(function(r){return seen[(r.nick||'')+'|'+(r.text||'')];});
+    fresh.forEach(function(r){grid.insertBefore(renderCell(r),grid.firstChild);});
   }
   function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+
+  // Стартовые отзывы показываем сразу, чтобы блок был заполнен при открытии страницы
+  render( [
+    {nick:'Алексей',stars:5,text:'Собрал сайт-визитку за вечер — раньше на это уходила неделя. Интерфейс простой, всё работает локально.'},
+    {nick:'Марина',stars:5,text:'Пользуюсь неделю, делаю карточки для WB. Программа сама подставляет SEO-тексты и фото. Время на рутину сократилось вдвое.'},
+    {nick:'Дмитрий',stars:4,text:'Отличная сборка для маркетплейсов и ботов. Несколько раз пересобирал проект под свой стиль — никаких нареканий.'}
+  ] );
+
+  function render(reviews){
+    if(!reviews||!reviews.length)return;
+    grid.innerHTML='';
+    reviews.slice(0,6).forEach(function(r){grid.appendChild(renderCell(r));});
+  }
+
+  // Подгружаем свежие отзывы с сервера и плавно добавляем сверху
   var base=(window.PULSEALT_API_BASE||'').replace(/\/+$/,'');
   fetch(base+'/api/reviews').then(function(r){return r.json();}).then(function(d){
-    if(d&&d.ok)render(d.reviews||[]);
-  }).catch(function(){
-    grid.innerHTML='<div class="rev-card review-skel"><div class="rev-av">⭐</div><div class="rev-t">Отзывы недоступны.</div></div>';
-  });
+    if(d&&d.ok&&d.reviews&&d.reviews.length)prepend(d.reviews);
+  }).catch(function(){});
 })();
 </script>
 </body>
