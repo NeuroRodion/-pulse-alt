@@ -1751,6 +1751,25 @@ def _lookup_message(msg_id: int):
     return row
 
 
+async def api_chat_public_post(request):
+    """Пост в общий чат."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    text = (body.get("text") or "").strip()
+    if not text or len(text) > 3000:
+        return web.json_response({"ok": False, "error": "Пустое или слишком длинное сообщение"}, status=400)
+    msg = _send_msg(user_key, None, text)
+    if not msg:
+        return web.json_response({"ok": False, "error": "Некорректное сообщение"}, status=400)
+    return web.json_response({"ok": True, "message": msg})
+
+
 async def api_chat_report(request):
     """Долгое нажатие на чужое сообщение: «Пожаловаться / Заблокировать».
 
