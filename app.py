@@ -42,8 +42,6 @@ import socket
 import sys
 import threading
 
-import webview
-
 # ---- Пути и база дистрибутива ----
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -54,7 +52,7 @@ WINDOW_BG_COLOR = "#07090F"
 
 # Облачный бэкенд (единственное место, где указывается адрес; секретов здесь НЕТ).
 CLOUD_API_BASE = os.environ.get(
-    "PULSEALT_API_BASE", "https://bot-1797720534-3104-neurorodion-dev.bothost.tech"
+    "PULSEALT_API_BASE", "https://bot-1797772602-2575-neurorodion-dev.bothost.tech"
 ).rstrip("/")
 
 MAX_AGENT_STEPS = 8
@@ -170,6 +168,20 @@ def _client_key() -> str:
         return "guest"
 
 
+def _client_device_fp() -> str:
+    """Устойчивый отпечаток устройства для X-Device-FP (сервер привязывает к нему квоту).
+
+    Использует идентификатор клиента + имя машины, чтобы очистка localStorage
+    или смена браузера не давали повторного стартового бонуса/дневной квоты.
+    """
+    try:
+        import hashlib
+        base = _client_key() + "|" + (socket.gethostname() or "unknown")
+        return "f" + hashlib.sha256(base.encode()).hexdigest()[:20]
+    except Exception:  # noqa: BLE001
+        return "f0"
+
+
 # ---------------------------------------------------------------------------
 # Облачный прокси — ЕДИНСТВЕННЫЙ путь ко всем AI-запросам, лимитам, оплате.
 # Секреты живут только на сервере; сюда попадает только идентификатор клиента.
@@ -182,6 +194,7 @@ async def _cloud_request(method: str, path: str, body=None, query=None):
     headers = {
         "Content-Type": "application/json",
         "X-User-Key": _client_key(),
+        "X-Device-FP": _client_device_fp(),
         "Accept": "application/json",
     }
     timeout = aiohttp.ClientTimeout(total=300)
@@ -891,11 +904,44 @@ def _import_heavy_once():
     _heavy_import_done.set()
 
 
+def _cloud_mode() -> bool:
+    """Облачный режим: нет дисплея (нет DISPLAY) или pywebview не установлен."""
+    no_display = "DISPLAY" not in os.environ
+    if getattr(sys, "frozen", False):
+        return no_display
+    try:
+        import webview  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return True
+    return no_display
+
+
+def _run_cloud_server():
+    """Запускает облачный сервер из server.py на порту PORT (по умолчанию 8080)."""
+    port = os.environ.get("PORT", "8080")
+    server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+    print(f"Облачный режим: запускаю {server} на порту {port}")
+    if not os.path.exists(server):
+        print(f"Ошибка: {server} не найден")
+        sys.exit(1)
+    sys.argv = [server, "--port", str(port)]
+    try:
+        import runpy
+        runpy.run_path(server, run_name="__main__")
+    except SystemExit as exc:
+        sys.exit(exc.code)
+
+
 def main():
+    if _cloud_mode():
+        _run_cloud_server()
+        return
+
     import asyncio
     from aiohttp import web as _web
     global web  # noqa: PLW0603
     web = _web
+    import webview
 
     port = _find_free_port()
     url = f"http://127.0.0.1:{port}"

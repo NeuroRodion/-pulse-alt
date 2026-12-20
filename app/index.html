@@ -201,10 +201,10 @@
   /* ============ Composer capsule ============ */
   .composer-zone{flex-shrink:0;padding:4px 30px 22px;display:flex;flex-direction:column;align-items:center;position:relative;z-index:2;gap:12px}
   .capsule{
-    width:100%;max-width:720px;background:var(--glass);border:1px solid var(--glass-line);
+    width:100%;max-width:720px;background:rgba(6,10,22,0.9);border:1px solid var(--glass-line);
     border-radius:18px;padding:13px 16px 11px;
-    backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-    box-shadow:0 16px 48px rgba(0,0,0,0.5);transition:border-color .2s ease;
+    box-shadow:0 16px 48px rgba(0,0,0,0.5);transition:border-color .18s ease,transform .18s var(--spring),box-shadow .18s ease;
+    will-change:transform,opacity;
   }
   .capsule:focus-within{border-color:rgba(59,130,246,0.32)}
   textarea#chatInput{
@@ -234,6 +234,18 @@
   .ct-menu button:hover,.ct-menu button.active{background:rgba(59,130,246,0.12);color:var(--text)}
   .ct-menu button.active{color:var(--text)}
 
+  /* Trust-mode pill (кобальтово-золотистый) */
+  .trust-pill{
+    display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:650;
+    color:var(--gold);background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.28);
+    padding:5px 11px;border-radius:20px;cursor:pointer;font-family:var(--font);
+    transition:all .18s ease;will-change:transform,opacity;white-space:nowrap;
+  }
+  .trust-pill:hover{background:rgba(245,158,11,0.17);box-shadow:0 0 0 3px rgba(245,158,11,0.10)}
+  .trust-pill .t-icon{font-size:12px}
+  .trust-menu-item{display:flex;align-items:flex-start;gap:9px}
+  .trust-menu-item .tic{font-size:15px;flex-shrink:0}
+
   /* ============ Direction buttons (под капсулой) ============ */
   .direct-row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
   .dir-btn{
@@ -254,7 +266,7 @@
   .toast.gold{border-color:rgba(245,158,11,0.4)}
 
   /* ============ Modal ============ */
-  .modal-overlay{position:fixed;inset:0;background:rgba(4,6,10,0.62);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:100;opacity:0;transition:opacity .2s}
+  .modal-overlay{position:fixed;inset:0;background:rgba(4,6,10,0.80);display:none;align-items:center;justify-content:center;z-index:100;opacity:0;transition:opacity .18s ease;will-change:opacity}
   .modal-overlay.show{display:flex;opacity:1}
   .modal{width:560px;max-width:92vw;max-height:86vh;overflow-y:auto;background:#0C101A;border:1px solid var(--glass-line);border-radius:18px;padding:24px 26px;box-shadow:0 30px 90px rgba(0,0,0,.6)}
   .modal h2{font-size:17px;font-weight:750;margin-bottom:4px;display:flex;align-items:center;gap:10px}
@@ -288,6 +300,51 @@
   .umeter{display:flex;align-items:center;justify-content:center;gap:10px;padding:20px;border-radius:14px;background:rgba(255,255,255,0.02);border:1px dashed rgba(138,148,171,0.2);color:var(--muted);font-size:13px;text-align:center}
   .mt-section{font-size:11px;color:var(--muted-dim);font-weight:700;letter-spacing:.8px;text-transform:uppercase;margin:20px 0 10px}
 
+  /* ============ Чат и Друзья ============ */
+  .chat-tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+  .chat-tab{
+    flex:1;min-width:120px;text-align:center;padding:9px 12px;border-radius:11px;border:1px solid var(--glass-line);
+    background:rgba(255,255,255,0.025);color:var(--muted);font-family:var(--font);font-size:12.5px;font-weight:650;
+    cursor:pointer;transition:all .18s ease;
+  }
+  .chat-tab:hover{background:rgba(59,130,246,0.08);color:var(--text)}
+  .chat-tab.active{background:linear-gradient(135deg,rgba(59,130,246,0.18),rgba(99,102,241,0.08));border-color:rgba(59,130,246,0.4);color:var(--text)}
+  .chat-tab.owner-tab{border-color:rgba(245,158,11,0.32);color:var(--gold)}
+  .chat-tab.owner-tab.active{background:linear-gradient(135deg,rgba(245,158,11,0.16),rgba(99,102,241,0.06));border-color:rgba(245,158,11,0.5)}
+  .chat-tabpane{display:flex;flex-direction:column;gap:10px}
+  .chat-compose{display:flex;gap:8px;align-items:center}
+  .chat-input{
+    flex:1;padding:11px 13px;border-radius:11px;border:1px solid var(--glass-line);background:rgba(255,255,255,0.03);
+    color:var(--text);font-size:13px;font-family:var(--font);outline:none;resize:vertical;min-height:40px;
+  }
+  .chat-input:focus{border-color:rgba(59,130,246,0.4)}
+  .chat-list{display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto}
+  .chat-msg{
+    display:flex;gap:9px;align-items:flex-start;padding:10px 12px;border-radius:12px;
+    background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.05);
+  }
+  .chat-msg.mine{background:rgba(59,130,246,0.07);border-color:rgba(59,130,246,0.15)}
+  .chat-msg .cn{font-size:11.5px;font-weight:800;color:var(--sky);margin-bottom:2px}
+  .chat-msg .cn .code{color:var(--muted-dim);font-weight:600}
+  .chat-msg .ct{font-size:13px;line-height:1.5;word-break:break-word;color:var(--text)}
+  .chat-msg .ctime{font-size:10px;color:var(--muted-dim);margin-left:auto;flex-shrink:0}
+  .chat-empty{color:var(--muted-dim);font-size:12.5px;padding:14px;text-align:center}
+  .person-row{display:flex;align-items:center;gap:11px;padding:11px 13px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.05)}
+  .person-row .pn{font-weight:750;font-size:13.5px}
+  .person-row .pc{font-size:12px;color:var(--gold);font-weight:700}
+  .person-row .add{width:auto}
+  .person-badge{width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,rgba(59,130,246,.2),rgba(99,102,241,.08));border:1px solid rgba(59,130,246,.25);font-size:14px;flex-shrink:0}
+
+  /* ============ Отзывы ============ */
+  .review-write{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+  .star-row{display:flex;gap:4px}
+  .star-row .star{font-size:24px;color:rgba(138,148,171,0.35);cursor:pointer;transition:all .15s ease;background:none;border:none;padding:0;line-height:1}
+  .star-row .star:hover,.star-row .star.active{color:var(--gold);transform:scale(1.15)}
+  .review-item{display:flex;flex-direction:column;gap:5px;padding:12px 14px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.05)}
+  .review-item .rn{font-size:12.5px;font-weight:750;color:var(--text);display:flex;align-items:center;gap:8px}
+  .review-item .rst{color:var(--gold);font-size:12px;letter-spacing:1px}
+  .review-item .rt{font-size:13px;color:var(--muted);line-height:1.5}
+
   @media(max-width:760px){.sidebar{width:220px}.msg{max-width:94%}.composer-zone{padding:6px 16px 16px}.messages{padding:18px 16px 8px}.pills{gap:8px}.hero h1{font-size:29px}}
 
   /* ============ Mobile topbar & menu (≤768px) ============ */
@@ -296,21 +353,19 @@
   @media (max-width:768px){
     .sidebar{
       position:fixed;left:0;top:0;bottom:0;z-index:100;
-      transform:translateX(-100%);transition:transform 0.25s ease;
+      transform:translate3d(-100%,0,0);transition:transform .18s ease;will-change:transform;
       width:82%;max-width:300px;box-shadow:0 0 40px rgba(0,0,0,.5);
     }
-    .sidebar.open{transform:translateX(0)}
+    .sidebar.open{transform:translate3d(0,0,0)}
     .sidebar-backdrop{
-      position:fixed;inset:0;z-index:95;background:rgba(4,6,10,0.62);
-      backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);
-      opacity:0;pointer-events:none;transition:opacity .25s ease;
+      position:fixed;inset:0;z-index:95;background:rgba(4,6,10,0.80);
+      opacity:0;pointer-events:none;transition:opacity .18s ease;will-change:opacity;
     }
     .sidebar-backdrop.show{opacity:1;pointer-events:auto}
 
     .mob-topbar{
       display:flex;align-items:center;gap:10px;flex-shrink:0;
-      padding:10px 12px;background:rgba(6,8,15,0.85);
-      backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+      padding:10px 12px;background:rgba(6,8,15,0.92);
       border-bottom:1px solid var(--glass-line);position:relative;z-index:60;
     }
     .menu-btn{
@@ -384,6 +439,8 @@
 
     <div class="side-foot reveal d160">
       <div class="foot-item" id="limitsBtn"><span class="fi">⚡</span>Лимиты и рефералка</div>
+      <div class="foot-item" id="chatBtn"><span class="fi">💬</span>Чат и Друзья</div>
+      <div class="foot-item" id="reviewsBtn"><span class="fi">⭐</span>Отзывы</div>
       <div class="foot-item" id="settingsBtn"><span class="fi">⚙️</span>Настройки</div>
       <div class="foot-item" id="creditsBtn"><span class="fi">📜</span>Авторские права</div>
     </div>
@@ -425,6 +482,14 @@
           <div class="ct-wrap">
             <button class="c-tool" id="modelBtn">🇷🇺 GigaChat <span class="arrow">▾</span></button>
             <div class="ct-menu" id="modelMenu" style="display:none"></div>
+          </div>
+          <div class="ct-wrap" id="trustWrap">
+            <button class="trust-pill" id="trustBtn" title="Режим доверия агенту">🛡️ Разрешать выборочно</button>
+            <div class="ct-menu" id="trustMenu" style="display:none;min-width:280px">
+              <button class="trust-menu-item" data-trust="ask"><span class="tic">🛡️</span><span>Всегда спрашивать<small>Подтверждать каждое действие перед созданием/правкой/удалением файла и запуском команды</small></span></button>
+              <button class="trust-menu-item active" data-trust="selective"><span class="tic">⚖️</span><span>Разрешать выборочно<small>Автосоздание файлов и проверка; перезапись/удаление/команды — по подтверждению</small></span></button>
+              <button class="trust-menu-item" data-trust="all"><span class="tic">⚡</span><span>Разрешить все<small>Полностью автономная сборка без подтверждений</small></span></button>
+            </div>
           </div>
           <div class="c-spacer"></div>
           <button class="icon-btn" id="voiceBtn" title="Голосовой ввод">🎙️</button>
@@ -468,6 +533,51 @@
     <h2><span class="bmi">📜</span>Авторские права</h2>
     <div class="m-sub">Пульс Альт — локальный десктопный ИИ-ассистент.</div>
     <div id="creditsBody" style="color:var(--muted);font-size:13px;line-height:1.7"></div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="chatModal">
+  <div class="modal" style="width:640px">
+    <button class="modal-close" data-close>&times;</button>
+    <h2><span class="bmi">💬</span>Чат и Друзья</h2>
+    <div class="m-sub">Общий чат, друзья по коду PA-XXXX и личные сообщения.</div>
+    <div id="chatTabs" class="chat-tabs">
+      <button class="chat-tab active" data-chattab="public">🌐 Общий чат</button>
+      <button class="chat-tab" data-chattab="friends">👥 Друзья и Личка</button>
+      <button class="chat-tab owner-tab" data-chattab="creator">👑 Создателю</button>
+    </div>
+    <div id="chatPublic" class="chat-tabpane">
+      <div id="communityList" class="chat-list"></div>
+      <div class="chat-compose"><input id="communityInput" class="chat-input" maxlength="3000" placeholder="Всем: написать в общий чат…"><button class="ref-btn" id="communitySend">➤</button></div>
+    </div>
+    <div id="chatFriends" class="chat-tabpane" style="display:none">
+      <div class="chat-compose" style="flex-wrap:wrap">
+        <input id="friendSearch" class="chat-input" style="flex:1;min-width:160px" placeholder="Найти по нику или коду PA-XXXX…">
+        <button class="ref-btn" id="friendSearchBtn">🔍</button>
+      </div>
+      <div id="peopleList" class="chat-list"></div>
+      <div class="mt-section">Мои друзья</div>
+      <div id="friendsList" class="chat-list"></div>
+    </div>
+    <div id="chatCreator" class="chat-tabpane" style="display:none">
+      <div class="status-owner"><span class="crown">👑</span><div><div class="t">Автору «Пульс Альт»</div><div class="d">Напишите напрямую создателю (золотой бейдж владельца)</div></div></div>
+      <div id="ownerDmList" class="chat-list"></div>
+      <div class="chat-compose"><input id="creatorInput" class="chat-input" maxlength="3000" placeholder="Написать создателю…"><button class="ref-btn" id="creatorSend">➤</button></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="reviewsModal">
+  <div class="modal" style="width:600px">
+    <button class="modal-close" data-close>&times;</button>
+    <h2><span class="bmi">⭐</span>Отзывы о «Пульс Альт»</h2>
+    <div class="m-sub">Оставьте отзыв — лучшие публикуются на сайте.</div>
+    <div class="review-write">
+      <div class="star-row" id="starPicker"></div>
+      <textarea id="reviewText" class="chat-input" rows="2" maxlength="2000" placeholder="Поделитесь впечатлением…"></textarea>
+      <button class="ref-btn" id="reviewSend" style="align-self:flex-end">Отправить отзыв</button>
+    </div>
+    <div id="reviewsList" class="chat-list"></div>
   </div>
 </div>
 
@@ -527,6 +637,40 @@ function $(id){return document.getElementById(id);}
    или переопределить ниже на адрес вашего бэкенда. Пусто = тот же origin. */
 const API_BASE=(window.PULSEALT_API_BASE||'').replace(/\/+$/,'');
 function apiUrl(p){return API_BASE+p;}
+/* Устойчивый отпечаток устройства (X-Device-FP): сервер привязывает к нему квоту,
+   чтобы очистка localStorage/смена браузера не давали повторного бонуса. */
+function computeDeviceFP(){
+  try{
+    var parts=[];
+    parts.push((window.screen&&screen.width)+'x'+(window.screen&&screen.height));
+    parts.push((navigator.platform||''));
+    parts.push((new Date().getTimezoneOffset()));
+    parts.push((navigator.language||''));
+    // Лёгкий canvas-отпечаток (должен быть медленным/стабильным в одной среде).
+    var cv=document.createElement('canvas');cv.width=160;cv.height=28;
+    var ctx=cv.getContext('2d');ctx.textBaseline='top';
+    ctx.font='14px Arial';ctx.fillStyle='#f60';ctx.fillRect(0,0,160,28);
+    ctx.fillStyle='#fee';ctx.fillText('PulseAlt'+navigator.userAgent.length,2,3);
+    parts.push(cv.toDataURL().length);
+    var ua=(navigator.userAgent||'');
+    parts.push(ua.split(' ').slice(0,3).join(' '));
+    var raw=parts.join('|');
+    // Простой устойчивый хэш (FNV-1a 32-bit) + base36.
+    var h=2166136261>>>0;
+    for(var i=0;i<raw.length;i++){h^=raw.charCodeAt(i);h=Math.imul(h,16777619)>>>0;}
+    return 'f'+ (h>>>0).toString(36)+'_'+ua.length.toString(36);
+  }catch(e){return 'f0';}
+}
+function ensureDeviceFP(){
+  var k='pulsealt_device_fp';
+  try{
+    var v=localStorage.getItem(k);
+    if(v)return v;
+    v=computeDeviceFP();
+    localStorage.setItem(k,v);
+    return v;
+  }catch(e){return computeDeviceFP();}
+}
 function apiHeaders(extra){
   var h=extra||{};
   if(!h['Content-Type'])h['Content-Type']='application/json';
@@ -536,6 +680,7 @@ function apiHeaders(extra){
     if(!u){u='u'+Math.random().toString(36).slice(2,9)+Date.now().toString(36);try{localStorage.setItem(k,u);}catch(e){}}
     h['X-User-Key']=u;
   }
+  if(!h['X-Device-FP'])h['X-Device-FP']=ensureDeviceFP();
   return h;
 }
 function apiJSON(url,body){
@@ -1019,6 +1164,218 @@ $('creditsBtn').addEventListener('click',function(){
 
 loadConvs();renderHistory();
 
+/* ============ Trust-mode (режим доверия агенту) ============ */
+const TRUST_META={
+  ask:      {icon:'🛡️', label:'Всегда спрашивать'},
+  selective:{icon:'⚖️', label:'Разрешать выборочно'},
+  all:      {icon:'⚡', label:'Разрешить все'}
+};
+let trustMode='selective';
+(function initTrust(){
+  try{var v=localStorage.getItem('pulsealt_trust_mode');if(v&&TRUST_META[v])trustMode=v;}catch(e){}
+  applyTrustUI();
+})();
+function applyTrustUI(){
+  const b=$('trustBtn');if(!b)return;
+  const m=TRUST_META[trustMode]||TRUST_META.selective;
+  b.innerHTML='<span class="t-icon">'+m.icon+'</span> '+esc(m.label);
+  document.querySelectorAll('#trustMenu button[data-trust]').forEach(function(x){x.classList.toggle('active',x.dataset.trust===trustMode);});
+}
+$('trustBtn').addEventListener('click',function(e){
+  e.stopPropagation();
+  $('trustMenu').style.display=$('trustMenu').style.display==='none'?'flex':'none';
+});
+$('trustMenu').addEventListener('click',function(e){
+  const b=e.target.closest('button[data-trust]');if(!b)return;
+  trustMode=b.dataset.trust;
+  try{localStorage.setItem('pulsealt_trust_mode',trustMode);}catch(err){}
+  applyTrustUI();$('trustMenu').style.display='none';
+  showToast(TRUST_META[trustMode].icon+' Режим доверия: '+TRUST_META[trustMode].label);
+});
+function needsTrustConfirm(action){
+  // Возвращает true, если по текущему режиму нужно подтверждение перед действием.
+  if(trustMode==='ask')return true;
+  if(trustMode==='all')return false;
+  // selective: спрашивать перед перезаписью/удалением/запуском команд
+  return action==='overwrite'||action==='delete'||action==='command';
+}
+function trustConfirm(message){
+  return new Promise(function(resolve){
+    if(!needsTrustConfirm('command'))return resolve(true);
+    const ok=window.confirm('⚖️ '+message+'\n\nРазрешить?');
+    resolve(ok);
+  });
+}
+document.addEventListener('click',function(e){
+  if(!e.target.closest('.ct-wrap')){
+    if($('trustMenu'))$('trustMenu').style.display='none';
+  }
+});
+
+/* ============ Чат и Друзья ============ */
+const ME_CODE=(function(){try{var u=localStorage.getItem('pulsealt_user_key')||'u';return 'PA-'+u.slice(-4).toUpperCase().replace(/[^A-Z0-9]/g,'0');}catch(e){return 'PA-0000';}})();
+let chatTab='public';
+let dmFriendCode=null;
+function chatMsgHtml(m){
+  const isMine=m.mine?' mine':'';
+  const nick=esc(m.nick||'Пользователь');
+  const t=(m.text||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const time=esc((m.created||'').slice(11,16));
+  return '<div class="chat-msg'+isMine+'"><div class="person-badge">'+(isMine?'👤':'👥')+'</div><div style="flex:1;min-width:0"><div class="cn">'+nick+' <span class="code">'+(m.mine?'(вы)':'')+'</span></div><div class="ct">'+t+'</div></div><div class="ctime">'+time+'</div></div>';
+}
+function syncChatTabs(){
+  ['public','friends','creator'].forEach(function(t){
+    const pane=$('chat'+t[0].toUpperCase()+t.slice(1));
+    const tab=document.querySelector('#chatTabs button[data-chattab="'+t+'"]');
+    if(pane)pane.style.display=t===chatTab?'': 'none';
+    if(tab)tab.classList.toggle('active',t===chatTab);
+  });
+}
+function setChatTab(t){
+  chatTab=t;
+  if(t==='public')loadPublicChat();
+  if(t==='friends'){loadPeople('');loadFriends();}
+  if(t==='creator')loadOwnerDm();
+  syncChatTabs();
+}
+document.querySelectorAll('#chatTabs button').forEach(function(b){
+  b.addEventListener('click',function(){setChatTab(b.dataset.chattab);});
+});
+function loadPublicChat(){
+  const list=$('communityList');list.innerHTML='<div class="chat-empty">Загрузка…</div>';
+  apiJSON('/api/chat_public').then(function(d){
+    list.innerHTML=d.ok&&d.messages&&d.messages.length?'': '<div class="chat-empty">Пока пусто — напишите первым!</div>';
+    (d.messages||[]).forEach(function(m){list.appendChild(htmlToEl(chatMsgHtml(m)));});
+    list.scrollTop=list.scrollHeight;
+  }).catch(function(){list.innerHTML='<div class="chat-empty">Чат недоступен</div>';});
+}
+function htmlToEl(html){const t=document.createElement('template');t.innerHTML=html;return t.content.firstChild;}
+$('communitySend').addEventListener('click',function(){
+  const text=$('communityInput').value.trim();if(!text)return;
+  apiJSON('/api/chat_public',{text:text}).then(function(d){
+    if(d.ok){$('communityInput').value='';loadPublicChat();}
+    else showToast(d.error||'Не удалось отправить',true);
+  });
+});
+$('communityInput').addEventListener('keydown',function(e){if(e.key==='Enter'){$('communitySend').click();}});
+
+function loadPeople(q){
+  const list=$('peopleList');
+  list.innerHTML='<div class="chat-empty">Поиск…</div>';
+  apiJSON('/api/search_people?q='+encodeURIComponent(q||'')).then(function(d){
+    list.innerHTML=d.ok&&d.people&&d.people.length?'':'<div class="chat-empty">Никого не найдено</div>';
+    (d.people||[]).forEach(function(p){
+      const row=document.createElement('div');row.className='person-row';
+      row.innerHTML='<div class="person-badge">👤</div><div style="flex:1;min-width:0"><div class="pn">'+esc(p.nick)+'</div><div class="pc">'+esc(p.code)+'</div></div>';
+      if(p.user_key!==localStorage.getItem('pulsealt_user_key')){
+        const add=document.createElement('button');add.className='ref-btn add';add.textContent=p.is_friend?'💬':'➕';
+        add.addEventListener('click',function(){
+          if(p.is_friend){openDm(p.code);return;}
+          apiJSON('/api/friends/add',{code:p.code}).then(function(d){
+            if(d.ok){showToast('Добавлено в друзья');loadPeople(q||'');}
+            else showToast(d.error||'Не удалось добавить',true);
+          });
+        });
+        row.appendChild(add);
+      }
+      list.appendChild(row);
+    });
+  }).catch(function(){list.innerHTML='<div class="chat-empty">Поиск недоступен</div>';});
+}
+$('friendSearchBtn').addEventListener('click',function(){loadPeople($('friendSearch').value);});
+$('friendSearch').addEventListener('keydown',function(e){if(e.key==='Enter')loadPeople(this.value);});
+function loadFriends(){
+  const list=$('friendsList');
+  apiJSON('/api/friends').then(function(d){
+    if(!d.ok||!d.friends||!d.friends.length){list.innerHTML='<div class="chat-empty">Друзей пока нет</div>';return;}
+    list.innerHTML='';
+    d.friends.forEach(function(f){
+      const row=document.createElement('div');row.className='person-row';
+      row.innerHTML='<div class="person-badge">👥</div><div style="flex:1;min-width:0"><div class="pn">'+esc(f.nick)+'</div><div class="pc">'+esc(f.code)+'</div></div>';
+      const dm=document.createElement('button');dm.className='ref-btn add';dm.textContent='💬';
+      dm.addEventListener('click',function(){openDm(f.code);});
+      row.appendChild(dm);
+      list.appendChild(row);
+    });
+  }).catch(function(){list.innerHTML='<div class="chat-empty">Не удалось загрузить друзей</div>';});
+}
+function openDm(code){
+  dmFriendCode=code;
+  setChatTab('friends');
+  const list=$('peopleList');
+  apiJSON('/api/dm?code='+encodeURIComponent(code)).then(function(d){
+    if(!d.ok){list.innerHTML='<div class="chat-empty">'+esc(d.error||'Личка недоступна')+'</div>';return;}
+    list.innerHTML='';
+    (d.messages||[]).forEach(function(m){list.appendChild(htmlToEl(chatMsgHtml(m)));});
+    list.scrollTop=list.scrollHeight;
+    const note=document.createElement('div');note.className='mt-section';note.textContent='Переписка с '+code+' (ваш код '+ME_CODE+')';
+    list.prepend(note);
+  });
+}
+function loadOwnerDm(){
+  const list=$('ownerDmList');
+  apiJSON('/api/dm?code=PA-OWNER').then(function(d){
+    list.innerHTML='';
+    if(d.ok){if(!d.messages||!d.messages.length)list.innerHTML='<div class="chat-empty">Канал к создателю пуст</div>';
+    (d.messages||[]).forEach(function(m){list.appendChild(htmlToEl(chatMsgHtml(m)));});list.scrollTop=list.scrollHeight;}
+    else list.innerHTML='<div class="chat-empty">Ошибка: '+esc(d.error||'')+'</div>';
+  });
+}
+$('creatorSend').addEventListener('click',function(){
+  const text=$('creatorInput').value.trim();if(!text)return;
+  apiJSON('/api/dm',{code:'PA-OWNER',text:text}).then(function(d){
+    if(d.ok){$('creatorInput').value='';loadOwnerDm();}
+    else showToast(d.error||'Не удалось отправить',true);
+  });
+});
+$('creatorInput').addEventListener('keydown',function(e){if(e.key==='Enter')$('creatorSend').click();});
+
+/* ============ Отзывы ============ */
+let reviewStars=5;
+function renderStars(){
+  const row=$('starPicker');row.innerHTML='';
+  for(let i=1;i<=5;i++){
+    const s=document.createElement('button');s.className='star'+(i<=reviewStars?' active':'');s.textContent='★';
+    s.addEventListener('click',function(){reviewStars=i;renderStars();});
+    row.appendChild(s);
+  }
+}
+function renderStarsPreview(max){
+  const row=$('starPicker');row.innerHTML='';
+  for(let i=1;i<=5;i++){
+    const s=document.createElement('button');s.className='star'+(i<=max?' active':'');s.textContent='★';
+    s.addEventListener('click',function(){reviewStars=i;renderStarsPreview(i);});
+    row.appendChild(s);
+  }
+}
+function loadReviews(){
+  const list=$('reviewsList');list.innerHTML='<div class="chat-empty">Загрузка…</div>';
+  apiJSON('/api/reviews').then(function(d){
+    list.innerHTML=d.ok&&d.reviews&&d.reviews.length?'':'<div class="chat-empty">Отзывов пока нет — станьте первым!</div>';
+    (d.reviews||[]).forEach(function(r){
+      const el=document.createElement('div');el.className='review-item';
+      const stars='★'.repeat(Math.max(0,Math.min(5,r.stars||0)));
+      el.innerHTML='<div class="rn">'+esc(r.nick)+'<span class="rst">'+stars+'</span></div><div class="rt">'+esc(r.text)+'</div>';
+      list.appendChild(el);
+    });
+  }).catch(function(){list.innerHTML='<div class="chat-empty">Отзывы недоступны</div>';});
+}
+renderStarsPreview(reviewStars);
+$('reviewSend').addEventListener('click',function(){
+  const text=$('reviewText').value.trim();
+  apiJSON('/api/reviews',{stars:reviewStars,text:text}).then(function(d){
+    if(d.ok){showToast('⭐ Спасибо за отзыв!');$('reviewText').value='';loadReviews();renderStarsPreview(5);reviewStars=5;}
+    else showToast(d.error||'Не удалось отправить',true);
+  });
+});
+$('chatBtn').addEventListener('click',function(){
+  openModal('chatModal');setChatTab('public');
+  // Обработка ссылки ?friend=PA-XXXX
+  const m=(location.search||'').match(/[?&]friend=(PA-?\d+)/i);
+  if(m){setChatTab('friends');openDm(m[1].toUpperCase());}
+});
+$('reviewsBtn').addEventListener('click',function(){openModal('reviewsModal');loadReviews();});
+
 /* ============ Mobile sidebar menu (≤768px) ============ */
 const mMenuBtn=$('menuBtn');
 const mBackdrop=$('sidebarBackdrop');
@@ -1041,7 +1398,7 @@ document.addEventListener('click',function(e){
     closeMobileMenu();
   }
 });
-['newChatBtn','folderBtn','limitsBtn','settingsBtn','creditsBtn'].forEach(function(id){
+['newChatBtn','folderBtn','limitsBtn','chatBtn','reviewsBtn','settingsBtn','creditsBtn'].forEach(function(id){
   const el=$(id);
   if(el)el.addEventListener('click',closeMobileMenu);
 });

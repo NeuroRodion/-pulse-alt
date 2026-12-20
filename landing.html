@@ -244,6 +244,32 @@
   .pay-btn.gold:hover{box-shadow:0 10px 26px rgba(245,158,11,0.45)}
   .pay-secure{text-align:center;font-size:12px;color:var(--muted-dim);margin-top:20px}
 
+  /* ============ Отзывы (живые, с сервера) ============ */
+  .rev-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+  .rev-card{
+    display:flex;flex-direction:column;gap:12px;border-radius:20px;padding:24px;background:var(--glass);
+    border:1px solid var(--glass-line);transition:transform .3s var(--spring),border-color .3s;
+  }
+  .rev-card:hover{transform:translateY(-4px);border-color:rgba(245,158,11,0.35)}
+  .rev-head{display:flex;align-items:center;justify-content:space-between}
+  .rev-av{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,rgba(245,158,11,.22),rgba(99,102,241,.08));border:1px solid rgba(245,158,11,.3);display:flex;align-items:center;justify-content:center;font-size:18px}
+  .rev-stars{color:var(--gold);letter-spacing:2px;font-size:13px}
+  .rev-name{font-weight:750;font-size:13.5px;color:var(--text)}
+  .rev-t{font-size:13px;color:var(--muted);line-height:1.6}
+  .rev-skel{justify-content:center;align-items:center;min-height:120px;color:var(--muted-dim)}
+
+  /* ============ iOS card (пошаговая установка на Домой) ============ */
+  .ios-card{max-width:520px}
+  .ios-steps{display:flex;flex-direction:column;gap:14px;margin:18px 0}
+  .ios-step{display:flex;gap:14px;align-items:flex-start}
+  .ios-num{width:30px;height:30px;flex-shrink:0;border-radius:10px;background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px}
+  .ios-step b{color:var(--text);font-size:13.5px;display:block;margin-bottom:3px}
+  .ios-step p{color:var(--muted);font-size:12.5px;line-height:1.5}
+  .ios-kbd{background:rgba(255,255,255,0.06);border:1px solid var(--glass-line);border-radius:6px;padding:1px 7px;font-weight:700;color:var(--text)}
+
+  @media(max-width:900px){.rev-grid{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:560px){.rev-grid{grid-template-columns:1fr}}
+
   /* ============ Footer ============ */
   footer{border-top:1px solid var(--glass-line);padding:56px 0 40px;position:relative;z-index:2}
   .foot-grid{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:40px}
@@ -337,16 +363,16 @@
       <div class="cta-row">
         <a class="btn btn-windows" href="https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.1/PulseAlt_Setup.exe" id="btnWin">
           <span class="ico">💻</span>
-          <span class="btn-text"><big>Скачать для Windows</big><small>PulseAlt_Setup.exe · ~19 МБ</small></span>
+          <span class="btn-text"><big>Скачать для Windows (.exe)</big><small>PulseAlt_Setup.exe · ~19 МБ</small></span>
         </a>
         <a class="btn btn-android" href="https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.1/PulseAlt.apk" id="btnAnd">
           <span class="ico">📱</span>
-          <span class="btn-text"><big>Скачать для Android</big><small>PulseAlt.apk · установить файл приложения</small></span>
+          <span class="btn-text"><big>Скачать для Android (.apk)</big><small>PulseAlt.apk · установить файл приложения</small></span>
         </a>
-        <a class="btn btn-ios" href="app/" id="btnIos">
+        <button class="btn btn-ios" id="btnIos" data-ios-card>
           <span class="ico">🍎</span>
-          <span class="btn-text"><big>Установить на iPhone</big><small>PWA · Safari: Поделиться → «На экран "Домой"»</small></span>
-        </a>
+          <span class="btn-text"><big>Установить приложение на iPhone</big><small>Пошаговая установка на экран «Домой»</small></span>
+        </button>
       </div>
       <div class="hero-note">Бесплатный старт · 3 модели · без карты · готов через 1 минуту</div>
     </div>
@@ -459,6 +485,20 @@
         <h3>Голосовое управление и 3 модели</h3>
         <p>GigaChat, DeepSeek и Gemini — переключайте в один клик. Диктуйте задачи голосом на русском языке.</p>
       </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ REVIEWS (живые отзывы с сервера) ============ -->
+<section id="reviews">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <div class="sec-eyebrow">Отзывы пользователей</div>
+      <h2 class="sec-title">Нам <span class="grad">доверяют</span></h2>
+      <p class="sec-sub">Живые отзывы от пользователей «Пульс Альт» — обновляются автоматически.</p>
+    </div>
+    <div class="rev-grid" id="reviewsGrid">
+      <div class="rev-card review-skel"><div class="rev-av">⭐</div><div class="rev-stars">★★★★★</div><div class="rev-t">Загрузка отзывов…</div></div>
     </div>
   </div>
 </section>
@@ -606,6 +646,23 @@
     <h2 id="legalTitle">Правила и оферта</h2>
     <p id="legalBody">Здесь будет юридический текст.</p>
     <button class="modal-close-btn" id="legalClose">Закрыть</button>
+  </div>
+</div>
+
+<div class="modal-overlay" id="iosModal">
+  <div class="modal-pop ios-card" style="text-align:left">
+    <div class="modal-ico">🍎</div>
+    <h2>Установка «Пульс Альт» на iPhone</h2>
+    <p>Обычное PWA-приложение: иконка добавляется на экран «Домой» из Safari. Это бесплатно и не требует App Store.</p>
+    <div class="ios-steps">
+      <div class="ios-step"><span class="ios-num">1</span><div><b>Откройте этот сайт в Safari</b><p>Введите адрес и дождитесь полной загрузки страницы.</p></div></div>
+      <div class="ios-step"><span class="ios-num">2</span><div><b>Нажмите «Поделиться»</b><p>Кнопка с квадратиком и стрелкой вверх внизу Safari.</p></div></div>
+      <div class="ios-step"><span class="ios-num">3</span><div><b>Выберите «На экран &laquo;Домой&raquo;»</b><p>Прокрутите меню вниз и коснитесь <span class="ios-kbd">На экран &laquo;Домой&raquo;</span>.</p></div></div>
+      <div class="ios-step"><span class="ios-num">4</span><div><b>Подтвердите добавление</b><p>Нажмите <span class="ios-kbd">Добавить</span> в правом верхнем углу.</p></div></div>
+      <div class="ios-step"><span class="ios-num">5</span><div><b>Готово ✓</b><p>Иконка «Пульс Альт» появится на Home Screen — запускайте как обычное приложение.</p></div></div>
+    </div>
+    <a class="ios-open" style="display:block;text-align:center;width:100%;padding:14px;border-radius:13px;background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff;text-decoration:none;font-weight:700;font-size:14px;margin-bottom:10px" href="app/" onclick="window._dlIos(event)">Открыть приложение в Safari →</a>
+    <button class="modal-close-btn" id="iosClose">Понятно</button>
   </div>
 </div>
 
@@ -821,6 +878,12 @@ function openModal(id){var m=document.getElementById(id);m.classList.add('show')
 function closeModal(id){var m=document.getElementById(id);m.classList.remove('show');setTimeout(function(){m.style.display='none';},220);}
 document.getElementById('payClose').addEventListener('click',function(){closeModal('payModal');});
 document.getElementById('legalClose').addEventListener('click',function(){closeModal('legalModal');});
+document.getElementById('iosClose').addEventListener('click',function(){closeModal('iosModal');});
+document.querySelectorAll('[data-ios-card]').forEach(function(el){
+  el.addEventListener('click',function(e){e.preventDefault();openModal('iosModal');});
+});
+function openIosCard(){openModal('iosModal');}
+window._dlIos=function(e){if(e)e.preventDefault();openModal('iosModal');};
 document.querySelectorAll('.modal-overlay').forEach(function(m){
   m.addEventListener('click',function(e){if(e.target===m)closeModal(m.id);});
 });
@@ -851,6 +914,36 @@ function showToast(msg,isGold){
   t.textContent=msg;t.className='toast show'+(isGold?' gold':'');
   clearTimeout(toastT);toastT=setTimeout(function(){t.className='toast';},2800);
 }
+
+/* ============ Живые отзывы (с сервера) ============ */
+(function(){
+  var grid=document.getElementById('reviewsGrid');
+  function starStr(n){
+    n=Math.max(1,Math.min(5,n||5));
+    return '★★★★★'.slice(0,n)+'☆☆☆☆☆'.slice(0,5-n);
+  }
+  function render(reviews){
+    if(!reviews||!reviews.length){
+      grid.innerHTML='<div class="rev-card review-skel"><div class="rev-av">⭐</div><div class="rev-t">Отзывы появятся после первых пользователей.</div></div>';
+      return;
+    }
+    grid.innerHTML='';
+    reviews.slice(0,6).forEach(function(r){
+      var el=document.createElement('div');el.className='rev-card reveal in';
+      el.innerHTML='<div class="rev-head"><div class="rev-av">'+(r.nick?r.nick.charAt(0).toUpperCase():'⭐')+'</div><div class="rev-stars">'+starStr(r.stars)+'</div></div>'
+        +'<div class="rev-name">'+escHtml(r.nick||'Пользователь')+'</div>'
+        +'<div class="rev-t">'+escHtml(r.text||'')+'</div>';
+      grid.appendChild(el);
+    });
+  }
+  function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+  var base=(window.PULSEALT_API_BASE||'').replace(/\/+$/,'');
+  fetch(base+'/api/reviews').then(function(r){return r.json();}).then(function(d){
+    if(d&&d.ok)render(d.reviews||[]);
+  }).catch(function(){
+    grid.innerHTML='<div class="rev-card review-skel"><div class="rev-av">⭐</div><div class="rev-t">Отзывы недоступны.</div></div>';
+  });
+})();
 </script>
 </body>
 </html>

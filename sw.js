@@ -1,6 +1,6 @@
 /* Пульс Альт — service worker (PWA). Кеширует оболочку приложения.
    Работает под GitHub Pages: scope = /-pulse-alt/.           */
-const CACHE = 'pulsealt-v1';
+const CACHE = 'pulsealt-v2';
 const SHELL = [
   '/-pulse-alt/',
   '/-pulse-alt/app/',
