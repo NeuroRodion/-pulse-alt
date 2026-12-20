@@ -1,0 +1,6 @@
+# Secrets — никогда не коммитить
+*.jks
+*.keystore
+
+# Артефакты сборки (раздаются через GitHub Releases)
+dist/
