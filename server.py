@@ -18,6 +18,13 @@ Server-Authoritative. Все счётчики запросов, остаток �
     POST /api/pay                       — создать платёж ЮKassa
     GET  /api/payment_result?payment_id — проверка статуса платежа (подтверждено)
     POST /api/set_owner_key             — активация мастер-ключа владельца
+    GET  /api/chat/profile/check?username — публичная проверка @username (факт + имя)
+    POST /api/chat/profile/set_username   — первый вход: задать @username и имя
+    GET  /api/pro/status                  — статус PRO по @username
+    POST /api/pro/pay                     — оформление PRO/пакета ЮKassa по @username
+    GET  /api/pro/payment_result?payment_id — проверка чека ЮKassa (is_pro после succeeded)
+    GET  /api/admin/activity              — Панель создателя: живая лента (X-Owner-Key)
+    POST /api/admin/moderate              — Панель создателя: модерация/удаление спама
     GET  /download/<source_id>/<file>   — файл сборки пользователя
     GET  /download/<source_id>/../zip   — ZIP всей сборки (по запросу из UI)
     POST /api/chat_public               — пост в общий чат
@@ -42,6 +49,7 @@ import ipaddress
 import io
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -88,6 +96,13 @@ YOOKASSA_SHOP_ID = os.environ.get("YOOKASSA_SHOP_ID", "").strip()
 YOOKASSA_SECRET_KEY = os.environ.get("YOOKASSA_SECRET_KEY", "").strip()
 
 OWNER_KEY = os.environ.get("OWNER_KEY", "PULSE-OWNER-498325143").strip()
+
+# Сервисный ключ для MAX-бота (бесплатное AUTH-подтверждение входа/регистрации).
+# MAX-бот и облачный сервер — разные процессы с раздельными БД, поэтому бот
+# обращается к серверу с этим секретом, чтобы получить 4-значный код и сообщить
+# max_user_id для безопасной привязки (защита от мультиаккаунтов).
+AUTH_BOT_KEY = os.environ.get("AUTH_BOT_KEY", "altsvyaz-max-auth-2026").strip()
+AUTH_CODE_TTL_MIN = int(os.environ.get("AUTH_CODE_TTL_MIN", "10") or 10)
 
 # Суточный предохранитель расходов на платные (Polza) запросы в рублях.
 DAILY_BUDGET_RUB = int(os.environ.get("DAILY_BUDGET_RUB", "15") or 15)
@@ -356,11 +371,41 @@ def _db_conn():
         conn.execute(
             """CREATE TABLE IF NOT EXISTS chat_profiles(
                 user_key TEXT PRIMARY KEY,
+                username TEXT UNIQUE,
+                display_name TEXT,
                 nickname TEXT,
                 friend_code TEXT UNIQUE,
                 avatar TEXT,
                 created TEXT
             )"""
+        )
+        # PRO-подписка: is_pro + paid_credits привязываются к @username профиля.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS pro_subscriptions(
+                username TEXT PRIMARY KEY,
+                user_key TEXT,
+                plan TEXT,
+                is_pro INTEGER NOT NULL DEFAULT 0,
+                unlimited_until TEXT,
+                created TEXT
+            )"""
+        )
+        # Лента активности для Панели создателя.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS activity_logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT,
+                username TEXT,
+                display_name TEXT,
+                detail TEXT,
+                ip_hash TEXT,
+                ref TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_activity_created
+                ON activity_logs(id)"""
         )
         conn.execute(
             """CREATE TABLE IF NOT EXISTS chat_friends(
@@ -402,6 +447,59 @@ def _db_conn():
         conn.execute(
             """CREATE TABLE IF NOT EXISTS owner_attempts(
                 ip_hash TEXT PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0, until TEXT
+            )"""
+        )
+        # Модерация: жалобы на сообщения (общий чат и личка) → Панель создателя.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS chat_reports(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reporter_key TEXT,
+                message_id INTEGER,
+                target_key TEXT,
+                target_nick TEXT,
+                channel TEXT,           -- public | dm
+                text TEXT,
+                reason TEXT,
+                status TEXT NOT NULL DEFAULT 'open',  -- open|resolved|dismissed
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_reports_status
+                ON chat_reports(status, id)"""
+        )
+        # Поддержка: обращения пользователей и ответы создателя.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS support_tickets(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT,
+                username TEXT,
+                display_name TEXT,
+                topic TEXT,
+                text TEXT,
+                answer TEXT,
+                answered_at TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_support_user
+                ON support_tickets(user_key, id)"""
+        )
+        # Бесплатное AUTH-подтверждение входа через MAX-бота.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS auth_codes(
+                code TEXT PRIMARY KEY,
+                user_key TEXT,
+                expires TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS max_bindings(
+                max_user_id INTEGER PRIMARY KEY,
+                user_key TEXT NOT NULL,
+                created TEXT
             )"""
         )
         conn.execute(
@@ -510,6 +608,100 @@ def _ensure_profile(conn, user_key):
         )
         conn.commit()
     return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+
+
+# ---------------------------------------------------------------------------
+# @username / отображаемое имя / PRO (АльтСвязь)
+# ---------------------------------------------------------------------------
+_USERNAME_RE = re.compile(r"^[a-z0-9_]{4,20}$")
+
+
+def _log_activity(event_type, username, display_name, detail, ip_hash="", ref=""):
+    """Живая лента для Панели создателя."""
+    try:
+        conn = _db_conn()
+        with _DB_LOCK:
+            conn.execute(
+                "INSERT INTO activity_logs(event_type,username,display_name,detail,ip_hash,ref,created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (event_type, username or "", display_name or "", detail or "", ip_hash,
+                 ref or "", datetime.now().isoformat()),
+            )
+            conn.commit()
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _username_valid(username):
+    return bool(username) and bool(_USERNAME_RE.match(username))
+
+
+def _username_taken(username):
+    conn = _db_conn()
+    row = conn.execute("SELECT 1 FROM chat_profiles WHERE username=?", (username,)).fetchone()
+    conn.close()
+    return bool(row)
+
+
+def _set_profile_identity(user_key, username, display_name):
+    """Привязывает уникальный @username и отображаемое имя к профилю."""
+    username = (username or "").strip().lower()
+    display_name = (display_name or "").strip()
+    if not _username_valid(username):
+        return False, "Username должен быть 4–20 символов: латиница a-z, цифры 0-9 или _"
+    if _username_taken(username):
+        return False, "Этот @username уже занят"
+    conn = _db_conn()
+    with _DB_LOCK:
+        # Гарантируем существование профиля перед обновлением
+        _ensure_profile(conn, user_key)
+        row = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        if row and row["username"] and row["username"] != username:
+            conn.close()
+            return False, "Username уже установлен и не подлежит изменению"
+        conn.execute(
+            "UPDATE chat_profiles SET username=?, display_name=? WHERE user_key=?",
+            (username, display_name or username, user_key),
+        )
+        conn.commit()
+        conn.close()
+    _log_activity("register", username, display_name or username, "Регистрация @username")
+    return True, "Профиль сохранён"
+
+
+def _grant_pro_by_username(username, plan):
+    """По @username включает is_pro=1 (+ при необходимости paid_credits)."""
+    username = (username or "").strip().lower()
+    if not username:
+        return False
+    conn = _db_conn()
+    with _DB_LOCK:
+        conn.execute(
+            "INSERT INTO pro_subscriptions(username,user_key,plan,is_pro,created) VALUES(?,?,?,1,?) "
+            "ON CONFLICT(username) DO UPDATE SET plan=excluded.plan, is_pro=1",
+            (username, "", plan, datetime.now().isoformat()),
+        )
+        rows = conn.execute(
+            "SELECT user_key FROM chat_profiles WHERE username=?", (username,)
+        ).fetchall()
+        if not rows:
+            conn.close()
+            return False
+        user_key = rows[0]["user_key"]
+        # дополнительно начисляем paid_credits на users (исходная логика ЮKassa)
+        if plan and plan.get("extra_credits"):
+            _ensure_user(conn, user_key)
+            conn.execute("UPDATE users SET paid_credits=paid_credits+? WHERE user_key=?",
+                         (plan["extra_credits"], user_key))
+        conn.commit()
+        profile = conn.execute(
+            "SELECT display_name,username FROM chat_profiles WHERE username=?", (username,)
+        ).fetchone()
+        conn.close()
+    _log_activity("pro_activate", username, (profile["display_name"] if profile else "") or username,
+                  f"Активация PRO · {plan.get('name') if plan else ''}")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +865,21 @@ PACKAGES = [
 PACKAGE_MAP = {p["id"]: p for p in PACKAGES}
 REFERRAL_NEW = 15
 REFERRAL_INVITER = 25
+
+# --- Тарифы PRO «АльтСвязь» (оформление по @username через ЮKassa) ---
+ALTSVYAZ_PRO_PACKAGES = {
+    # PRO 30 дней — базовая подписка (199 ₽)
+    "pro30": {
+        "id": "pro30", "label": "👑 PRO · 30 дней", "price": "199",
+        "days": 30, "extra_credits": 0, "desc": "Золотой бейдж, Невидимка, DeepSeek/Gemini",
+    },
+    # ИИ-Максимум — расширенный (490 ₽): PRO + большой пакет платных запросов
+    "promax": {
+        "id": "promax", "label": "🚀 ИИ-Максимум", "price": "490",
+        "days": 30, "extra_credits": 200, "desc": "Весь PRO + 200 платных ИИ-запросов",
+    },
+}
+ALTSVYAZ_PRO_MAP = ALTSVYAZ_PRO_PACKAGES
 
 
 async def _get_gigachat_token() -> str:
@@ -1184,6 +1391,7 @@ async def api_chat(request):
         _record_usage(user_key, model_id, success=True)
         actualize_referral(user_key)
         cfg = MODELS[model_id]
+        _log_activity("ai_request", "", "", f"ИИ-запрос · {cfg['label']}", ip_hash=_ip_hash(_client_ip(request)), ref="ai")
         return web.json_response({"ok": True, "reply": answer, "model": cfg["label"]})
     except PermissionError as exc:  # noqa: BLE001
         return web.json_response({"ok": False, "error": str(exc)}, status=403)
@@ -1529,7 +1737,300 @@ def _send_msg(user_key, to_key, text):
     return {"id": msg_id, "user_key": user_key, "sender_nick": html_escape(sender["nickname"]), "text": text}
 
 
-async def api_chat_public_post(request):
+# ---------------------------------------------------------------------------
+# Модерация (жалобы) и поддержка — АльтСвязь
+# ---------------------------------------------------------------------------
+def _lookup_message(msg_id: int):
+    """Возвращает строку community_messages по id + флаг канала."""
+    conn = _db_conn()
+    row = conn.execute(
+        "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages WHERE id=?",
+        (msg_id,),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+async def api_chat_report(request):
+    """Долгое нажатие на чужое сообщение: «Пожаловаться / Заблокировать».
+
+    Тело: {message_id, channel: 'public'|'dm', reason?: '🚫 Заблокировать сообщение'|...}
+    Записывает жалобу в chat_reports → видна в «Панели создателя».
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    try:
+        msg_id = int(body.get("message_id") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        msg_id = 0
+    if msg_id <= 0:
+        return web.json_response({"ok": False, "error": "Нет ID сообщения"}, status=400)
+    row = _lookup_message(msg_id)
+    if not row:
+        return web.json_response({"ok": False, "error": "Сообщение не найдено"}, status=404)
+    if row["user_key"] == user_key:
+        return web.json_response({"ok": False, "error": "Нельзя пожаловаться на своё сообщение"}, status=400)
+    channel = (body.get("channel") or "public").strip()
+    if channel != "dm":
+        channel = "public"
+    reason = (body.get("reason") or "🚫 Заблокировать сообщение").strip()[:200]
+    conn = _db_conn()
+    conn.execute(
+        "INSERT INTO chat_reports(reporter_key,message_id,target_key,target_nick,channel,text,reason,status,created) "
+        "VALUES(?,?,?,?,?,?,?,'open',?)",
+        (user_key, msg_id, row["user_key"], row["sender_nick"], channel, row["text"][:500], reason,
+         datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    _log_activity("report", row["sender_nick"], "", f"Жалоба на сообщение #{msg_id} ({channel}) · {reason}",
+                  ip_hash=_ip, ref="report")
+    return web.json_response({"ok": True, "note": "Жалоба отправлена создателю. Спасибо!"})
+
+
+async def api_support_send(request):
+    """Форма обращения в поддержку (из Профиля). Историю ответов даёт api_support_history."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    topic = (body.get("topic") or "").strip()[:60]
+    text = (body.get("text") or "").strip()
+    if not topic:
+        return web.json_response({"ok": False, "error": "Выберите тему обращения"}, status=400)
+    if not text or len(text) > 4000:
+        return web.json_response({"ok": False, "error": "Введите текст обращения"}, status=400)
+    conn = _db_conn()
+    profile = _ensure_profile(conn, user_key)
+    conn.execute(
+        "INSERT INTO support_tickets(user_key,username,display_name,topic,text,created) VALUES(?,?,?,?,?,?)",
+        (user_key, profile["username"] or "", profile["display_name"] or profile["nickname"], topic, text,
+         datetime.now().isoformat()),
+    )
+    ticket_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    conn.commit()
+    conn.close()
+    _log_activity("support", profile["username"] or "", profile["display_name"] or profile["nickname"],
+                  f"Новое обращение #{ticket_id} · {topic}", ip_hash=_ip, ref="support")
+    return web.json_response({"ok": True, "ticket_id": ticket_id, "note": "Обращение отправлено. Ответ появится здесь."})
+
+
+async def api_support_history(request):
+    """История обращений пользователя и ответы создателя."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    rows = conn.execute(
+        "SELECT id,topic,text,answer,answered_at,created FROM support_tickets "
+        "WHERE user_key=? ORDER BY id DESC LIMIT 50",
+        (user_key,),
+    ).fetchall()
+    conn.close()
+    return web.json_response({"ok": True, "tickets": [
+        {
+            "id": r["id"], "topic": r["topic"], "text": html_escape(r["text"]),
+            "answer": r["answer"] or "", "answered": bool(r["answer"]),
+            "answered_at": r["answered_at"] or "", "created": r["created"],
+        }
+        for r in rows
+    ]})
+
+
+# --- Панель создателя: обращения в поддержку ---
+async def api_admin_support_list(request):
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if not owner_key or not OWNER_KEY or not hmac.compare_digest(owner_key, OWNER_KEY):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    conn = _db_conn()
+    rows = conn.execute(
+        "SELECT id,user_key,username,display_name,topic,text,answer,answered_at,created "
+        "FROM support_tickets ORDER BY (answer IS NULL OR answer='') DESC, id DESC LIMIT 100"
+    ).fetchall()
+    conn.close()
+    return web.json_response({"ok": True, "tickets": [
+        {
+            "id": r["id"], "user_key": r["user_key"], "username": r["username"],
+            "display_name": r["display_name"], "topic": r["topic"],
+            "text": html_escape(r["text"]), "answer": r["answer"] or "",
+            "answered": bool(r["answer"]), "answered_at": r["answered_at"] or "", "created": r["created"],
+        }
+        for r in rows
+    ]})
+
+
+async def api_admin_support_answer(request):
+    """Создатель отвечает на обращение в 1 клик (телt: ticket_id, answer)."""
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if not owner_key or not OWNER_KEY or not hmac.compare_digest(owner_key, OWNER_KEY):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    try:
+        ticket_id = int(body.get("ticket_id") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        ticket_id = 0
+    answer = (body.get("answer") or "").strip()
+    if ticket_id <= 0 or not answer:
+        return web.json_response({"ok": False, "error": "Нужен ticket_id и текст ответа"}, status=400)
+    conn = _db_conn()
+    conn.execute(
+        "UPDATE support_tickets SET answer=?, answered_at=? WHERE id=?",
+        (answer, datetime.now().isoformat(), ticket_id),
+    )
+    conn.commit()
+    conn.close()
+    _log_activity("support_answer", "", "", f"Ответ создателя на обращение #{ticket_id}", ip_hash="", ref="support")
+    return web.json_response({"ok": True, "note": "Ответ сохранён"})
+
+
+# ---------------------------------------------------------------------------
+# Бесплатное AUTH-подтверждение входа/регистрации через MAX-бота (Альт ID)
+# ---------------------------------------------------------------------------
+def _auth_key_valid(key: str) -> bool:
+    return bool(key) and bool(AUTH_BOT_KEY) and hmac.compare_digest(key, AUTH_BOT_KEY)
+
+
+def _gen_auth_code(user_key: str) -> str:
+    code = f"{random.randint(0, 9999):04d}"
+    conn = _db_conn()
+    with _DB_LOCK:
+        conn.execute(
+            "INSERT INTO auth_codes(code,user_key,expires,created) VALUES(?,?,?,?)",
+            (code, user_key, (datetime.now() + timedelta(minutes=AUTH_CODE_TTL_MIN)).isoformat(),
+             datetime.now().isoformat()),
+        )
+        conn.execute("DELETE FROM auth_codes WHERE expires < ?", (datetime.now().isoformat(),))
+        conn.commit()
+    conn.close()
+    return code
+
+
+async def api_auth_request(request):
+    """Приложение просит новый AUTH-код и получает deep-ссылку на нашего MAX-бота
+    (0 ₽ вместо СМС). Код хранится на сервере и ждёт ввода пользователя."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    code = _gen_auth_code(user_key)
+    # MAX deep-link на нашего бота с префиксом AUTH-<code>. Имя бота в env/генераторе.
+    max_username = os.environ.get("MAX_BOT_USERNAME", "").strip() or "aicompanion_bot"
+    start = quote(f"AUTH-{user_key}-{code}")
+    max_link = f"https://max.ru/{max_username}?start={start}"
+    return web.json_response({"ok": True, "code": code, "max_link": max_link, "ttl_min": AUTH_CODE_TTL_MIN})
+
+
+async def api_auth_bot_fetch(request):
+    """MAX-бот запрашивает активный код по user_key (служебный, X-Auth-Key)."""
+    key = (request.headers.get("X-Auth-Key") or "").strip()
+    if not _auth_key_valid(key):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    user_key = (request.query.get("user_key") or "").strip()
+    if not user_key:
+        return web.json_response({"ok": False, "error": "Нет user_key"}, status=400)
+    conn = _db_conn()
+    row = conn.execute(
+        "SELECT code FROM auth_codes WHERE user_key=? AND expires>=? ORDER BY created DESC LIMIT 1",
+        (user_key, datetime.now().isoformat()),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return web.json_response({"ok": False, "error": "Нет активного кода"}, status=404)
+    return web.json_response({"ok": True, "code": row["code"]})
+
+
+async def api_auth_confirm(request):
+    """Пользователь вводит 4-значный код из MAX. Сервер проверяет и (опционально)
+    принимает привязку max_user_id от бота, затем выдаёт постоянную сессию."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    code = (body.get("code") or "").strip()
+    if not re.fullmatch(r"\d{4}", code):
+        return web.json_response({"ok": False, "error": "Код — ровно 4 цифры"}, status=400)
+    conn = _db_conn()
+    row = conn.execute(
+        "SELECT code,user_key,expires FROM auth_codes WHERE code=? AND expires>=?",
+        (code, datetime.now().isoformat()),
+    ).fetchone()
+    if not row or row["user_key"] != user_key:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Неверный или истёкший код"}, status=400)
+    # Привязка max_user_id (если бот уже сообщил его через /api/auth/bind).
+    max_user_id = (body.get("max_user_id") or "").strip()
+    bind = max_user_id if max_user_id.isdigit() else ""
+    if bind:
+        existing = conn.execute(
+            "SELECT user_key FROM max_bindings WHERE max_user_id=?", (int(bind),)
+        ).fetchone()
+        # Защита от мультиаккаунтов: один MAX-аккаунт = один аккаунт АльтСвязь.
+        if existing and existing["user_key"] != user_key:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Этот MAX-аккаунт уже привязан к другому профилю"}, status=403)
+        conn.execute(
+            "INSERT INTO max_bindings(max_user_id,user_key,created) VALUES(?,?,?) "
+            "ON CONFLICT(max_user_id) DO UPDATE SET user_key=excluded.user_key",
+            (int(bind), user_key, datetime.now().isoformat()),
+        )
+    conn.execute("DELETE FROM auth_codes WHERE code=? OR (user_key=? AND expires>=?)",
+                 (code, user_key, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    _ensure_user(_db_conn(), user_key)
+    _log_activity("auth_verify", "", "", "Вход подтверждён через MAX (0 ₽)", ip_hash=_ip, ref="auth")
+    return web.json_response({
+        "ok": True, "verified": True, "user_key": user_key,
+        "note": "Аккаунт подтверждён через Альт ID. Сессия постоянная.",
+    })
+
+
+async def api_auth_bind(request):
+    """MAX-бот после отправки кода привязывает max_user_id<->user_key (служебный)."""
+    key = (request.headers.get("X-Auth-Key") or "").strip()
+    if not _auth_key_valid(key):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key = (body.get("user_key") or "").strip()
+    max_user_id = int(body.get("max_user_id") or 0)
+    if not user_key or max_user_id <= 0:
+        return web.json_response({"ok": False, "error": "Нужны user_key и max_user_id"}, status=400)
+    conn = _db_conn()
+    existing = conn.execute(
+        "SELECT user_key FROM max_bindings WHERE max_user_id=?", (max_user_id,)
+    ).fetchone()
+    conn.close()
+    if existing and existing["user_key"] != user_key:
+        return web.json_response({"ok": False, "error": "MAX-аккаунт уже привязан к другому профилю"}, status=403)
+    conn = _db_conn()
+    conn.execute(
+        "INSERT INTO max_bindings(max_user_id,user_key,created) VALUES(?,?,?) "
+        "ON CONFLICT(max_user_id) DO UPDATE SET user_key=excluded.user_key",
+        (max_user_id, user_key, datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    return web.json_response({"ok": True, "note": "Привязка сохранена"})
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
@@ -1870,6 +2371,228 @@ def _cors_headers(request):
     }
 
 
+# ---------------------------------------------------------------------------
+# АльтСвязь: @username, профиль, PRO (ЮKassa) и Панель создателя
+# ---------------------------------------------------------------------------
+async def api_profile_check(request):
+    """Публичная проверка профиля: только факт существования @username и имя."""
+    username = (request.query.get("username") or "").strip().lower()
+    if not _username_valid(username):
+        return web.json_response({"ok": False, "error": "Некорректный @username"}, status=400)
+    conn = _db_conn()
+    row = conn.execute(
+        "SELECT username, display_name FROM chat_profiles WHERE username=?", (username,)
+    ).fetchone()
+    conn.close()
+    if not row:
+        return web.json_response({"ok": True, "exists": False})
+    return web.json_response({
+        "ok": True, "exists": True, "username": row["username"],
+        "display_name": row["display_name"] or row["username"],
+    })
+
+
+async def api_set_username(request):
+    """Первый вход: пользователь задаёт уникальный @username и отображаемое имя."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    username = (body.get("username") or "").strip()
+    display_name = (body.get("display_name") or "").strip()
+    ok, reason = _set_profile_identity(user_key, username, display_name)
+    if not ok:
+        return web.json_response({"ok": False, "error": reason}, status=400)
+    return web.json_response({"ok": True, "username": username.lower(), "display_name": display_name or username.lower()})
+
+
+async def api_pro_status(request):
+    """Текущий статус подписки PRO по @username пользователя."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    profile = _ensure_profile(conn, user_key)
+    username = profile["username"] or ""
+    pro = None
+    is_pro = False
+    if username:
+        row = conn.execute(
+            "SELECT * FROM pro_subscriptions WHERE username=?", (username,)
+        ).fetchone()
+        if row:
+            is_pro = bool(row["is_pro"])
+            until = row["unlimited_until"] or ""
+            active = is_pro and (not until or date.fromisoformat(until) >= date.today())
+            pro = {
+                "is_pro": active, "plan": row["plan"] or "pro30",
+                "until": until, "starting": not active,
+            }
+    conn.close()
+    return web.json_response({
+        "ok": True, "username": username,
+        "display_name": profile["display_name"] or profile["nickname"],
+        "pro": pro or {"is_pro": False, "plan": "", "until": "", "starting": True},
+        "packages": list(ALTSVYAZ_PRO_PACKAGES.values()),
+    })
+
+
+async def api_pro_pay(request):
+    """Оформление PRO по @username через ЮKassa (аналогично api_pay)."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    plan_id = (body.get("plan") or "").strip()
+    plan = ALTSVYAZ_PRO_MAP.get(plan_id)
+    if not plan:
+        return web.json_response({"ok": False, "error": "Неизвестный тариф PRO"}, status=400)
+    if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
+        return web.json_response({"ok": False, "error": "Оплата пока не настроена"}, status=400)
+    username = (body.get("username") or "").strip().lower()
+    if not _username_valid(username):
+        return web.json_response({"ok": False, "error": "Укажите корректный @username"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if _is_owner_for(request):
+        return web.json_response({"ok": False, "error": "Владельцу оплата не требуется"}, status=400)
+
+    conn = _db_conn()
+    exists = conn.execute("SELECT user_key FROM chat_profiles WHERE username=?", (username,)).fetchone()
+    conn.close()
+    if not exists:
+        return web.json_response({"ok": False, "error": "Профиль с таким @username не найден"}, status=404)
+
+    return_url = f"{PUBLIC_BASE_URL}/altsvyaz-payment.html?username={quote(username)}&plan={plan_id}" if PUBLIC_BASE_URL else "altsvyaz://payment"
+    idem = str(uuid.uuid4())
+    try:
+        auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
+        async with aiohttp.ClientSession(auth=auth) as s:
+            async with s.post(
+                "https://api.yookassa.ru/v3/payments",
+                headers={"Idempotence-Key": idem, "Content-Type": "application/json"},
+                json={
+                    "amount": {"value": plan["price"], "currency": "RUB"},
+                    "capture": True,
+                    "confirmation": {"type": "redirect", "return_url": return_url},
+                    "description": f"АльтСвязь · {plan['label']}",
+                    "metadata": {"altsvyaz_username": username, "plan": plan_id},
+                },
+            ) as resp:
+                if resp.status >= 400:
+                    tb = (await resp.text())[:300]
+                    return web.json_response({"ok": False, "error": f"ЮKassa: {resp.status}: {tb}"}, status=502)
+                data = await resp.json()
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": f"ЮKassa недоступна: {exc}"}, status=502)
+
+    conn = _db_conn()
+    conn.execute(
+        "INSERT INTO payments(user_key,package,amount,payment_id,status,created) VALUES(?,?,?,?,?,?)",
+        (user_key, plan_id, plan["price"], data.get("id"), data.get("status"), datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    url = (data.get("confirmation") or {}).get("confirmation_url", "")
+    return web.json_response({"ok": True, "url": url, "payment_id": data.get("id")})
+
+
+async def api_pro_payment_result(request):
+    """Проверка чека ЮKassa по payment_id. Только после status==succeeded
+    включает is_pro=1 / paid_credits для @username (защита от фальшивых оплат)."""
+    payment_id = (request.query.get("payment_id") or "").strip()
+    if not payment_id or not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
+        return web.json_response({"ok": False, "error": "Нет payment_id"}, status=400)
+    try:
+        auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
+        async with aiohttp.ClientSession(auth=auth) as s:
+            async with s.get(f"https://api.yookassa.ru/v3/payments/{payment_id}") as resp:
+                data = await resp.json()
+        status = (data or {}).get("status")
+        metadata = (data or {}).get("metadata") or {}
+
+        username = metadata.get("altsvyaz_username") or ""
+        plan_id = metadata.get("plan") or ""
+        plan = ALTSVYAZ_PRO_MAP.get(plan_id)
+
+        conn = _db_conn()
+        processed = conn.execute(
+            "SELECT 1 FROM processed_payments WHERE payment_id=?", (payment_id,)
+        ).fetchone()
+        row = conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
+        if row and status == "succeeded" and not processed and username and plan:
+            granted = _grant_pro_by_username(username, plan)
+            conn.execute("UPDATE payments SET status='succeeded' WHERE payment_id=?", (payment_id,))
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_payments(payment_id,user_key,package,amount,applied_at) "
+                "VALUES(?,?,?,?,?)",
+                (payment_id, row["user_key"], row["package"], row["amount"], datetime.now().isoformat()),
+            )
+            conn.commit()
+        conn.close()
+        return web.json_response({"ok": True, "status": status, "already_processed": bool(processed)})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+
+async def api_admin_activity(request):
+    """Панель создателя: живая лента активности (OWNER_KEY в заголовке X-Owner-Key)."""
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if not owner_key or not OWNER_KEY or not hmac.compare_digest(owner_key, OWNER_KEY):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    limit = int(request.query.get("limit") or "50")
+    limit = max(1, min(limit, 200))
+    conn = _db_conn()
+    rows = conn.execute(
+        "SELECT id,event_type,username,display_name,detail,ip_hash,ref,created "
+        "FROM activity_logs ORDER BY id DESC LIMIT ?", (limit,),
+    ).fetchall()
+    conn.close()
+    return web.json_response({"ok": True, "activity": [
+        dict(r) for r in rows
+    ]})
+
+
+async def api_admin_moderate(request):
+    """Панель создателя: удаление спама/сообщений (OWNER_KEY в заголовке X-Owner-Key)."""
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if not owner_key or not OWNER_KEY or not hmac.compare_digest(owner_key, OWNER_KEY):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    action = (body.get("action") or "").strip()
+    if action == "delete_message":
+        msg_id = body.get("message_id")
+        conn = _db_conn()
+        conn.execute("DELETE FROM community_messages WHERE id=?", (msg_id,))
+        conn.commit()
+        conn.close()
+        _log_activity("moderate", "", "", f"Удалено сообщение id={msg_id}", ip_hash="", ref="moderation")
+        return web.json_response({"ok": True, "note": "Сообщение удалено"})
+    if action == "delete_user":
+        username = (body.get("username") or "").strip().lower()
+        conn = _db_conn()
+        user_keys = conn.execute(
+            "SELECT user_key FROM chat_profiles WHERE username=?", (username,)
+        ).fetchall()
+        if user_keys:
+            for uk in user_keys:
+                conn.execute("DELETE FROM chat_profiles WHERE user_key=?", (uk["user_key"],))
+        conn.commit()
+        conn.close()
+        _log_activity("moderate", username, "", "Удалён пользователь/профиль", ip_hash="", ref="moderation")
+        return web.json_response({"ok": True, "note": "Пользователь удалён"})
+    return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
+
+
 def _make_app():
     app = web.Application(
         middlewares=[_cors_middleware, _security_headers_middleware],
@@ -1893,6 +2616,25 @@ def _make_app():
     app.router.add_get("/api/friends", api_friends_list)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
+    # Модерация и поддержка (АльтСвязь)
+    app.router.add_post("/api/chat/report", api_chat_report)
+    app.router.add_post("/api/support/send", api_support_send)
+    app.router.add_get("/api/support/history", api_support_history)
+    app.router.add_get("/api/admin/support/list", api_admin_support_list)
+    app.router.add_post("/api/admin/support/answer", api_admin_support_answer)
+    # Бесплатное AUTH-подтверждение через MAX-бота (Альт ID)
+    app.router.add_post("/api/auth/request", api_auth_request)
+    app.router.add_post("/api/auth/confirm", api_auth_confirm)
+    app.router.add_get("/api/auth/bot/fetch", api_auth_bot_fetch)
+    app.router.add_post("/api/auth/bind", api_auth_bind)
+    # АльтСвязь: @username / PRO / Панель создателя
+    app.router.add_get("/api/chat/profile/check", api_profile_check)
+    app.router.add_post("/api/chat/profile/set_username", api_set_username)
+    app.router.add_get("/api/pro/status", api_pro_status)
+    app.router.add_post("/api/pro/pay", api_pro_pay)
+    app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
+    app.router.add_get("/api/admin/activity", api_admin_activity)
+    app.router.add_post("/api/admin/moderate", api_admin_moderate)
     # Отзывы
     app.router.add_get("/api/reviews", api_reviews_get)
     app.router.add_post("/api/reviews", api_reviews_post)
