@@ -267,6 +267,16 @@ def _resolve_identity(request: web.Request):
 _MIGRATION_COLUMNS = {
     "chat_profiles": [
         ("username", "TEXT"),
+        ("display_name", "TEXT"),
+        ("nickname", "TEXT"),
+        ("friend_code", "TEXT"),
+        ("avatar", "TEXT"),
+        ("avatar_color", "TEXT"),
+        ("bio", "TEXT"),
+        ("created", "TEXT"),
+        ("last_seen", "INTEGER DEFAULT 0"),
+        ("created_at", "INTEGER DEFAULT 0"),
+        ("updated_at", "INTEGER DEFAULT 0"),
         ("is_pro", "INTEGER DEFAULT 0"),
         ("pro_until", "INTEGER DEFAULT 0"),
         ("stealth_mode", "INTEGER DEFAULT 0"),
@@ -328,6 +338,21 @@ _MIGRATION_COLUMNS = {
         ("text", "TEXT"),
         ("reason", "TEXT"),
         ("status", "TEXT"),
+        ("created", "TEXT"),
+    ],
+    "chat_friends": [
+        ("user_key", "TEXT NOT NULL"),
+        ("friend_key", "TEXT NOT NULL"),
+    ],
+    # Сообщения чата (общий чат и личка) хранятся в community_messages.
+    # Таблицы chat_messages в схеме нет; ниже все колонки этой таблицы,
+    # чтобы старая база (если такая создавалась под другим именем) дополнялась.
+    "community_messages": [
+        ("id", "INTEGER"),
+        ("user_key", "TEXT"),
+        ("sender_nick", "TEXT"),
+        ("to_key", "TEXT"),
+        ("text", "TEXT"),
         ("created", "TEXT"),
     ],
 }
