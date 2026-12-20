@@ -543,6 +543,37 @@ def _friend_code(user_key: str) -> str:
     return "PA-" + padded
 
 
+_FRIEND_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
+def _random_friend_code() -> str:
+    """Случайный friend_code вида PA-XXXX (A-Z0-9, равномерный)."""
+    return "PA-" + "".join(random.choice(_FRIEND_CODE_ALPHABET) for _ in range(4))
+
+
+def _unique_friend_code(conn, user_key: str) -> str:
+    """Гарантирует уникальный friend_code для столбца UNIQUE в SQLite.
+
+    Сначала пробует детерминированный код из user_key; при коллизии генерирует
+    случайный код и повторяет, пока не найдёт незанятый. Вызывать под _DB_LOCK.
+    """
+    candidate = _friend_code(user_key)
+    taken = conn.execute(
+        "SELECT 1 FROM chat_profiles WHERE friend_code=? LIMIT 1", (candidate,)
+    ).fetchone()
+    if taken is None:
+        return candidate
+    for _ in range(200):
+        candidate = _random_friend_code()
+        taken = conn.execute(
+            "SELECT 1 FROM chat_profiles WHERE friend_code=? LIMIT 1", (candidate,)
+        ).fetchone()
+        if taken is None:
+            return candidate
+    # Практически недостижимо при 36^4 ≈ 1 679 616 кодах, но избегаем бесконечного цикла.
+    raise RuntimeError("Не удалось сгенерировать уникальный friend_code")
+
+
 def _is_owner_for(request: web.Request) -> bool:
     """Владелец — только по мастер-ключу, активированному ранее либо в этом запросе."""
     conn = _db_conn()
@@ -602,11 +633,16 @@ def _spend_rub(weight: int):
 def _ensure_profile(conn, user_key):
     row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
     if row is None:
-        conn.execute(
-            "INSERT INTO chat_profiles(user_key,nickname,friend_code,created) VALUES(?,?,?,?)",
-            (user_key, _default_nick(user_key), _friend_code(user_key), datetime.now().isoformat()),
-        )
-        conn.commit()
+        with _DB_LOCK:
+            # Повторная проверка под блокировкой: параллельный поток мог успеть создать профиль.
+            row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO chat_profiles(user_key,nickname,friend_code,created) VALUES(?,?,?,?)",
+                    (user_key, _default_nick(user_key), _unique_friend_code(conn, user_key),
+                     datetime.now().isoformat()),
+                )
+                conn.commit()
     return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
 
 
