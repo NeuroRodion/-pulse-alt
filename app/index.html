@@ -289,6 +289,62 @@
   .mt-section{font-size:11px;color:var(--muted-dim);font-weight:700;letter-spacing:.8px;text-transform:uppercase;margin:20px 0 10px}
 
   @media(max-width:760px){.sidebar{width:220px}.msg{max-width:94%}.composer-zone{padding:6px 16px 16px}.messages{padding:18px 16px 8px}.pills{gap:8px}.hero h1{font-size:29px}}
+
+  /* ============ Mobile topbar & menu (≤768px) ============ */
+  .mob-topbar{display:none}
+  .sidebar-backdrop{display:none}
+  @media (max-width:768px){
+    .sidebar{
+      position:fixed;left:0;top:0;bottom:0;z-index:100;
+      transform:translateX(-100%);transition:transform 0.25s ease;
+      width:82%;max-width:300px;box-shadow:0 0 40px rgba(0,0,0,.5);
+    }
+    .sidebar.open{transform:translateX(0)}
+    .sidebar-backdrop{
+      position:fixed;inset:0;z-index:95;background:rgba(4,6,10,0.62);
+      backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);
+      opacity:0;pointer-events:none;transition:opacity .25s ease;
+    }
+    .sidebar-backdrop.show{opacity:1;pointer-events:auto}
+
+    .mob-topbar{
+      display:flex;align-items:center;gap:10px;flex-shrink:0;
+      padding:10px 12px;background:rgba(6,8,15,0.85);
+      backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+      border-bottom:1px solid var(--glass-line);position:relative;z-index:60;
+    }
+    .menu-btn{
+      width:36px;height:36px;flex-shrink:0;display:flex;align-items:center;justify-content:center;
+      background:var(--glass);border:1px solid var(--glass-line);color:var(--text);
+      font-size:19px;line-height:1;border-radius:10px;cursor:pointer;padding:0;
+    }
+    .menu-btn:active{transform:scale(0.96)}
+    .mob-title{font-size:13px;font-weight:800;letter-spacing:3px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .mob-space{flex:1}
+
+    .main{width:100%;max-width:100%}
+    .messages{padding:18px 12px 8px}
+    .composer-zone{width:100%;max-width:100%;padding:10px 12px 14px}
+    .capsule{max-width:100%}
+    .hero{padding:12px}
+    .hero-canvas{width:220px;height:220px;margin-bottom:2px}
+    .hero h1{font-size:30px;letter-spacing:3px}
+    .pills{flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start;-webkit-overflow-scrolling:touch;padding-bottom:4px;margin-top:22px;max-width:100%}
+    .pill{flex-shrink:0}
+    .hero .sub{font-size:13.5px;text-align:center}
+    .sticky-hint{padding:4px 12px 8px}
+
+    .direct-row{
+      display:grid;grid-template-columns:repeat(2,1fr);gap:8px;justify-content:stretch;
+      width:100%;max-width:100%;padding:0;
+    }
+    .dir-btn{
+      width:100%;white-space:normal;text-align:left;justify-content:flex-start;
+      font-size:12px;padding:9px 11px;border-radius:12px;line-height:1.25;
+    }
+    .dir-btn span{font-size:13px;flex-shrink:0}
+    .dir-btn#mktBtn{grid-column:1 / -1}
+  }
 </style>
 </head>
 <body>
@@ -335,6 +391,11 @@
 
   <main class="main">
     <div class="ambient"></div>
+    <header class="mob-topbar" id="mobTopbar">
+      <button class="menu-btn" id="menuBtn" title="Меню">☰</button>
+      <div class="mob-title">ПУЛЬС АЛЬТ</div>
+      <span class="mob-space"></span>
+    </header>
     <div class="messages" id="messages">
       <div class="hero reveal d80" id="emptyState">
         <canvas id="sphereHero" class="hero-canvas"></canvas>
@@ -380,6 +441,7 @@
       </div>
     </div>
   </main>
+  <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -956,6 +1018,33 @@ $('creditsBtn').addEventListener('click',function(){
 });
 
 loadConvs();renderHistory();
+
+/* ============ Mobile sidebar menu (≤768px) ============ */
+const mMenuBtn=$('menuBtn');
+const mBackdrop=$('sidebarBackdrop');
+const mSidebar=document.querySelector('.sidebar');
+function setMobileMenu(open){
+  if(!mSidebar||!mBackdrop) return;
+  mSidebar.classList.toggle('open',open);
+  mBackdrop.classList.toggle('show',open);
+  document.body.style.overflow=open?'hidden':'';
+}
+function closeMobileMenu(){setMobileMenu(false);}
+if(mMenuBtn){
+  mMenuBtn.addEventListener('click',function(){setMobileMenu(!mSidebar.classList.contains('open'));});
+}
+if(mBackdrop){
+  mBackdrop.addEventListener('click',closeMobileMenu);
+}
+document.addEventListener('click',function(e){
+  if(mSidebar&&mSidebar.classList.contains('open')&&!e.target.closest('.sidebar')&&!e.target.closest('.menu-btn')){
+    closeMobileMenu();
+  }
+});
+['newChatBtn','folderBtn','limitsBtn','settingsBtn','creditsBtn'].forEach(function(id){
+  const el=$(id);
+  if(el)el.addEventListener('click',closeMobileMenu);
+});
 </script>
 </body>
 </html>
