@@ -52,7 +52,7 @@ WINDOW_BG_COLOR = "#07090F"
 
 # Облачный бэкенд (единственное место, где указывается адрес; секретов здесь НЕТ).
 CLOUD_API_BASE = os.environ.get(
-    "PULSEALT_API_BASE", "https://bot-1797720534-3104-neurorodion-dev.bothost.tech"
+    "PULSEALT_API_BASE", "https://bot-1797772602-2575-neurorodion-dev.bothost.tech"
 ).rstrip("/")
 
 MAX_AGENT_STEPS = 8
