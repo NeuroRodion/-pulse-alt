@@ -20,6 +20,16 @@ dist/
 PulseAlt_Windows.zip
 *.zip
 
+# --- Собранные установщики (раздаются через GitHub Releases, не в git) ---
+PulseAlt_Setup.exe
+PulseAlt.apk
+
+# --- Android build (секрет подписи и SDK не коммитим) ---
+android/sdk/
+android/app/build/
+android/*.jks
+android/*.keystore
+
 # --- IDE/OS ---
 .vscode/
 .idea/
