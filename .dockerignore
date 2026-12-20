@@ -1,14 +1,6 @@
-# Игнорировать при сборке Docker-образа (не тащим лишнее внутрь)
-.git
-data
-sandbox
-build
-dist
-__pycache__
-*.pyc
 .env
-server-dev.py
-package.json
-package-lock.json
-node_modules
+.git
+__pycache__
+dist
+build
 android
