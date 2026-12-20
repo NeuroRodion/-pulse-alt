@@ -259,6 +259,110 @@ def _resolve_identity(request: web.Request):
 # ---------------------------------------------------------------------------
 # База: Eдиная схема (лимиты, устройства, рефералы, оплата, бюджет, чат, отзывы)
 # ---------------------------------------------------------------------------
+# Автомиграция: старая база Bothost (/app/data/pulsealt.db) создавалась до
+# появления новых колонок (username, PRO-поля, пароль, баны, stealth и т.д.).
+# CREATE TABLE IF NOT EXISTS не добавляет колонок в уже существующую таблицу,
+# поэтому проверяем текущие колонки через PRAGMA table_info и безопасно
+# добавляем недостающие через ALTER TABLE ADD COLUMN (в try/except).
+_MIGRATION_COLUMNS = {
+    "chat_profiles": [
+        ("username", "TEXT"),
+        ("is_pro", "INTEGER DEFAULT 0"),
+        ("pro_until", "INTEGER DEFAULT 0"),
+        ("stealth_mode", "INTEGER DEFAULT 0"),
+        ("max_user_id", "TEXT"),
+        ("password_hash", "TEXT"),
+        ("password_salt", "TEXT"),
+        ("recovery_hint", "TEXT"),
+        ("is_banned", "INTEGER DEFAULT 0"),
+    ],
+    "users": [
+        ("user_key", "TEXT"),
+        ("nickname", "TEXT"),
+        ("daily_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("bonus_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("paid_credits", "INTEGER NOT NULL DEFAULT 0"),
+        ("unlimited_until", "TEXT"),
+        ("last_day", "TEXT"),
+        ("created", "TEXT"),
+    ],
+    "auth_codes": [
+        ("code", "TEXT"),
+        ("user_key", "TEXT"),
+        ("expires", "TEXT"),
+        ("created", "TEXT"),
+    ],
+    "max_bindings": [
+        ("max_user_id", "INTEGER"),
+        ("user_key", "TEXT NOT NULL"),
+        ("created", "TEXT"),
+    ],
+    "activity_logs": [
+        ("id", "INTEGER"),
+        ("event_type", "TEXT"),
+        ("username", "TEXT"),
+        ("display_name", "TEXT"),
+        ("detail", "TEXT"),
+        ("ip_hash", "TEXT"),
+        ("ref", "TEXT"),
+        ("created", "TEXT"),
+    ],
+    "support_tickets": [
+        ("id", "INTEGER"),
+        ("user_key", "TEXT"),
+        ("username", "TEXT"),
+        ("display_name", "TEXT"),
+        ("topic", "TEXT"),
+        ("text", "TEXT"),
+        ("answer", "TEXT"),
+        ("answered_at", "TEXT"),
+        ("created", "TEXT"),
+    ],
+    "chat_reports": [
+        ("id", "INTEGER"),
+        ("reporter_key", "TEXT"),
+        ("message_id", "INTEGER"),
+        ("target_key", "TEXT"),
+        ("target_nick", "TEXT"),
+        ("channel", "TEXT"),
+        ("text", "TEXT"),
+        ("reason", "TEXT"),
+        ("status", "TEXT"),
+        ("created", "TEXT"),
+    ],
+}
+
+
+def _run_migrations(conn):
+    """Добавляет недостающие колонки в существующие таблицы старой базы."""
+    for table, cols in _MIGRATION_COLUMNS.items():
+        try:
+            existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.Error:
+            continue
+        for name, ddl in cols:
+            if name in existing:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            except sqlite3.Error:
+                # Колонка уже добавлена конкурентным процессом или ALTER
+                # недопустим для данной схемы — пропускаем.
+                pass
+    # Уникальный индекс @username (только для непустых значений).
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_profiles_username "
+            "ON chat_profiles(username) WHERE username IS NOT NULL AND username != ''"
+        )
+    except sqlite3.Error:
+        pass
+    try:
+        conn.commit()
+    except sqlite3.Error:
+        pass
+
+
 def _db_conn():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -507,6 +611,8 @@ def _db_conn():
                 day TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0
             )"""
         )
+        # Автомиграция старой базы Bothost: добавление недостающих колонок.
+        _run_migrations(conn)
         conn.commit()
     return conn
 
