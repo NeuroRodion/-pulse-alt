@@ -1,4 +1,3 @@
 aiohttp
 httpx
 python-dotenv
-Pillow

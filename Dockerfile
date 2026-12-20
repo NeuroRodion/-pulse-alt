@@ -26,4 +26,4 @@ ENV PULSEALT_DB=/app/data/pulsealt.db \
 
 EXPOSE 8080
 
-CMD ["python", "server.py", "--port", "8080"]
+CMD ["python", "server.py"]

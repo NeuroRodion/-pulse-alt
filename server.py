@@ -693,6 +693,10 @@ def _read_json(request):
         return {}
 
 
+async def root_ping(request):  # noqa: ARG001
+    return web.json_response({"ok": True})
+
+
 async def api_ping(request):  # noqa: ARG001
     return web.json_response({"ok": True, "status": "alive", "service": "pulsealt", "time": datetime.now().isoformat()})
 
@@ -1010,6 +1014,7 @@ def _cors_headers(request):
 
 def _make_app():
     app = web.Application(middlewares=[_cors_middleware])
+    app.router.add_get("/", root_ping)
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/models", api_models)
     app.router.add_post("/api/chat", api_chat)
