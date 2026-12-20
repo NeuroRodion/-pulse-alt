@@ -1,26 +1,19 @@
 """Точка входа для контейнера Bothost.
 
-Импортирует и запускает сервер из web_server.py на порту из переменной
-окружения PORT (по умолчанию 8080).
+Запускает облачный бэкенд из server.py на порту из переменной окружения
+PORT (по умолчанию 8080). Без импорта app.py и webview.
 """
 
 import os
-from http.server import ThreadingHTTPServer
+import sys
 
-from web_server import _Handler
-
-HOST = "0.0.0.0"
+import server
 
 
 def main() -> None:
-    port = int(os.environ.get("PORT", "8000"))
-    httpd = ThreadingHTTPServer((HOST, port), _Handler)
-    print(f"Server listening on {HOST}:{port}")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nОстановлено.")
-        httpd.server_close()
+    port = int(os.environ.get("PORT", "8080"))
+    sys.argv = ["server.py", "--port", str(port)]
+    server.main()
 
 
 if __name__ == "__main__":
