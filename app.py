@@ -42,8 +42,6 @@ import socket
 import sys
 import threading
 
-import webview
-
 # ---- Пути и база дистрибутива ----
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -891,11 +889,44 @@ def _import_heavy_once():
     _heavy_import_done.set()
 
 
+def _cloud_mode() -> bool:
+    """Облачный режим: нет дисплея (нет DISPLAY) или pywebview не установлен."""
+    no_display = "DISPLAY" not in os.environ
+    if getattr(sys, "frozen", False):
+        return no_display
+    try:
+        import webview  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return True
+    return no_display
+
+
+def _run_cloud_server():
+    """Запускает облачный сервер из server.py на порту PORT (по умолчанию 8080)."""
+    port = os.environ.get("PORT", "8080")
+    server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+    print(f"Облачный режим: запускаю {server} на порту {port}")
+    if not os.path.exists(server):
+        print(f"Ошибка: {server} не найден")
+        sys.exit(1)
+    sys.argv = [server, "--port", str(port)]
+    try:
+        import runpy
+        runpy.run_path(server, run_name="__main__")
+    except SystemExit as exc:
+        sys.exit(exc.code)
+
+
 def main():
+    if _cloud_mode():
+        _run_cloud_server()
+        return
+
     import asyncio
     from aiohttp import web as _web
     global web  # noqa: PLW0603
     web = _web
+    import webview
 
     port = _find_free_port()
     url = f"http://127.0.0.1:{port}"
