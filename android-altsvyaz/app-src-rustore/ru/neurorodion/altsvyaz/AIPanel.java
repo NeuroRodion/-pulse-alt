@@ -78,6 +78,7 @@ public class AIPanel extends BasePanel {
 
         // История (скролл)
         scroll = new ScrollView(ctx);
+        scroll.setFillViewport(true);
         historyArea = new LinearLayout(ctx);
         historyArea.setOrientation(LinearLayout.VERTICAL);
         historyArea.setPadding(Ui.dp(ctx,14), Ui.dp(ctx,6), Ui.dp(ctx,14), Ui.dp(ctx,6));

@@ -46,7 +46,7 @@ public class OnboardingPanel extends BasePanel {
         root.setBackgroundColor(Ui.BG);
 
         ScrollView scroll = new ScrollView(ctx);
-        scroll.setFillViewport(false);
+        scroll.setFillViewport(true);
         LinearLayout inner = Ui.col(ctx);
         inner.setPadding(Ui.dp(ctx,20), Ui.dp(ctx,40), Ui.dp(ctx,20), Ui.dp(ctx,24));
 

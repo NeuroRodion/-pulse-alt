@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     private final List<LinearLayout> tabCells = new ArrayList<>();
     private final List<IconView> tabIcons = new ArrayList<>();
     private final List<TextView> tabLabels = new ArrayList<>();
+    private FrameLayout contentContainer;
     private int current = 0;
 
     private String userKey;
@@ -193,28 +194,24 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.setFitsSystemWindows(true);
 
-        // Контент
-        FrameLayout content = new FrameLayout(this);
+        // Контент — ПЕРВЫМ в вертикальном контейнере, занимает всё свободное
+        // место (вес 1f), нижняя навигация добавляется ВТОРОЙ с фиксированной
+        // высотой 60dp.
+        contentContainer = new FrameLayout(this);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(content, clp);
+        root.addView(contentContainer, clp);
 
-        // Тонкий разделитель над нижней панелью
-        View divider = new View(this);
-        divider.setBackgroundColor(0xFFE5E7EB);
-        root.addView(divider, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        // Нижняя навигация
+        // Нижняя навигация — ВТОРОЙ, фиксированная высота 60dp
         LinearLayout bottomBar = buildBottomBar();
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 62));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60));
         root.addView(bottomBar, blp);
 
         setContentView(root);
 
         // Сборка вкладок строго по флагу RUSTORE_BUILD
-        buildPanels(content);
+        buildPanels(contentContainer);
     }
 
     private void buildPanels(FrameLayout content) {
@@ -235,8 +232,11 @@ public class MainActivity extends Activity {
         panels.add(new SettingsPanel(this, userKey, deviceFp));
 
         for (BasePanel p : panels) {
-            content.addView(p.getView(), new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            View v = p.getView();
+            v.setVisibility(View.GONE);
+            contentContainer.addView(v, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
         }
         // Принудительное обновление сразу после создания аккаунта:
         // шапка профиля (имя, @username, инициалы) и список чатов/людей с сервера.
@@ -295,9 +295,24 @@ public class MainActivity extends Activity {
 
     private void showTab(int idx) {
         current = idx;
-        for (int i = 0; i < panels.size(); i++) {
-            panels.get(i).getView().setVisibility(i == idx ? View.VISIBLE : View.GONE);
+        if (panels.size() == 0 || contentContainer == null) {
+            return;
         }
+        if (idx < 0 || idx >= panels.size()) {
+            idx = 0;
+            current = 0;
+        }
+
+        // Гарантированный показ одной панели: контейнер очищается и получает
+        // только выбранную вкладку с MATCH_PARENT по ширине и высоте.
+        BasePanel panel = panels.get(idx);
+        contentContainer.setVisibility(View.VISIBLE);
+        contentContainer.removeAllViews();
+        panel.getView().setVisibility(View.VISIBLE);
+        contentContainer.addView(panel.getView(), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
         for (int i = 0; i < tabIcons.size(); i++) {
             boolean active = (i == idx);
             tabIcons.get(i).setColor(active ? Ui.GOLD : Ui.TEXT2);

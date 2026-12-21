@@ -52,7 +52,7 @@ public class SettingsPanel extends BasePanel {
 
     private void build() {
         ScrollView scroll = new ScrollView(ctx);
-        scroll.setFillViewport(false);
+        scroll.setFillViewport(true);
         LinearLayout inner = new LinearLayout(ctx);
         inner.setOrientation(LinearLayout.VERTICAL);
         inner.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,14), Ui.dp(ctx,16), Ui.dp(ctx,24));
