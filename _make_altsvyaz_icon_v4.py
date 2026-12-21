@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
 """«АльтСвязь» — фирменная иконка уровня Truba / VK (numpy + Pillow).
 
-Спецификация v2:
+Спецификация v2 (вариант B):
 - Фон: ровный синий диагональный градиент #1D4ED8 -> #2563EB (без шума, без рамок).
-- Центр: белая, изящная и пропорциональная буква «А» высотой 38% от размера
-  иконки (вместо прежних 52%), с большими чистыми полями по краям, как у Truba и VK.
-- Никаких облаков, искр и лишней графики — только чистый градиент и строгая буква.
+- Центр: крупная, уверенная белая буква «А» высотой ~48% (после рендера), ширина ~42%
+  ширины холста, с равномерным штрихом и широкой перекладиной — читается хорошо даже
+  на малых размеров, не мельчит и не выглядит хрупкой.
+- Большие чистые поля по бокам, как у Truba и VK.
 
 Рендер каркаса на 2048x2048, затем LANCZOS -> 1024 (icon_1024.png) и 5 ic_launcher.png.
 """
 
 import os
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# Куда писать иконки: массив (папка mipmap, название файла) — для git-версии и build-версии.
+# Куда писать иконки: папки mipmap для git-версии и build-версии.
 TARGETS_MIPMAP = [
     os.path.join("android-altsvyaz", "app", "res"),   # git repo -pulse-alt
     os.path.join("altsvyaz", "app", "res"),           # build source
@@ -46,51 +47,29 @@ def _gradient(size):
     return arr
 
 
-def _letter_a_mask(size, ah_frac):
-    """Изящная белая буква «А» высотой ~38% от размера иконки.
+def _font_letter_mask(size, target_h, y_shift=0):
+    """Рендер чистой буквы «А» шрифтом (Arial Bold), приведённый к высоте target_h.
 
-    Пропорции: узкая, воздушная, с большими полями.
-    h = 0.42*size (после сглаживания ~38%), ширина w = 0.52*h; вершина на 29%,
-    основание на ~71%.
+    Гарантирует профессиональный глиф без артефактов, «ушек» и «шариков»,
+    в стиле логотипов VK / Truba.
     """
-    h = size * ah_frac
-    w = h * 0.52
-    cx = size * 0.5
-    top_y = size * 0.29
-    apex = (cx, top_y)
-    base_y = top_y + h
-    leg_w = w * 0.30
-    bar_h = h * 0.13
-    bar_y = top_y + h * 0.52     # перекладина чуть выше середины
-
+    font_path = r"C:/Windows/Fonts/arialbd.ttf"
+    fsize = int(size * 2)
+    font = ImageFont.truetype(font_path, fsize)
+    tmp = Image.new("L", (4, 4), 0)
+    td = ImageDraw.Draw(tmp)
+    bbox = td.textbbox((0, 0), "А", font=font)
+    gh = bbox[3] - bbox[1]
+    scale = target_h / gh if gh > 0 else 1.0
+    font2 = ImageFont.truetype(font_path, int(fsize * scale))
     m = Image.new("L", (size, size), 0)
     d = ImageDraw.Draw(m)
-
-    # Левая нога (от вершины вниз-наружу)
-    d.polygon([
-        (apex[0], apex[1]),
-        (cx - w * 0.50, base_y),
-        (cx - w * 0.50 + leg_w, base_y),
-        (cx - w * 0.02, apex[1] + h * 0.30),
-    ], fill=255)
-    # Правая нога (симметрично)
-    d.polygon([
-        (apex[0], apex[1]),
-        (cx + w * 0.02, apex[1] + h * 0.30),
-        (cx + w * 0.50 - leg_w, base_y),
-        (cx + w * 0.50, base_y),
-    ], fill=255)
-    # Острая макушка с лёгким срезом
-    d.polygon([
-        (cx - w * 0.02, apex[1] + h * 0.02),
-        (apex[0], apex[1]),
-        (cx + w * 0.02, apex[1] + h * 0.02),
-    ], fill=255)
-    # Перекладина
-    d.rounded_rectangle(
-        [cx - w * 0.28, bar_y - bar_h / 2, cx + w * 0.28, bar_y + bar_h / 2],
-        radius=bar_h / 2, fill=255,
-    )
+    bb2 = d.textbbox((0, 0), "А", font=font2)
+    tw = bb2[2] - bb2[0]
+    th = bb2[3] - bb2[1]
+    x = (size - tw) / 2 - bb2[0]
+    y = (size - th) / 2 - bb2[1] + y_shift
+    d.text((x, y), "А", font=font2, fill=255)
     return m
 
 
@@ -104,14 +83,13 @@ def _rounded_mask(size, radius_frac):
 def make_canvas(S):
     bg = Image.fromarray(_gradient(S), "RGBA")
 
-    # Изящная буква «А» — высота ~38% иконки (после рендера), большие чистые поля.
-    amask = _letter_a_mask(S, 0.42)
-    amask = amask.filter(ImageFilter.GaussianBlur(radius=S * 0.0025))
+    # Крупная чистая буква «А» из шрифта (высота ~49% иконки, классические пропорции).
+    amask = _font_letter_mask(S, S * 0.49)
+    amask = amask.filter(ImageFilter.GaussianBlur(radius=S * 0.0012))
 
-    # Белая буква поверх градиента: канал L -> белый цвет с альфой=градиент.
-    alpha = amask
+    # Белая буква поверх градиента.
     white = Image.new("RGBA", (S, S), (255, 255, 255, 255))
-    white.putalpha(alpha)
+    white.putalpha(amask)
     bg.alpha_composite(white)
 
     # Скругление углов (платформенная маска 20%).
@@ -145,14 +123,13 @@ def main():
             out.save(os.path.join(d, "ic_launcher.png"), "PNG")
     print("OK: все ic_launcher.png (5 density) для двух деревьев сгенерированы.")
 
-    # Самопроверка буквы: вертикальный профиль по центру (высота белого участка).
-    import numpy as np
+    # Самопроверка: вертикальный профиль по центру.
     arr = np.asarray(out1024.convert("RGB"), dtype=np.int32)
-    col = arr[300:750, 512, :]  # центральная колонка между полями
+    col = arr[200:850, 512, :]
     white_y = np.where((col[:, 0] > 240) & (col[:, 1] > 240) & (col[:, 2] > 240))[0]
     if white_y.size:
         hpx = white_y[-1] - white_y[0]
-        print(f"Check: белая «А» по центру ~{hpx}px из 1024 = {hpx/1024*100:.1f}% (цель ~38%)")
+        print(f"Check: белая «А» по центру ~{hpx}px из 1024 = {hpx/1024*100:.1f}%")
     else:
         print("Check: белый участок не найден в центре — проверьте маску.")
 
