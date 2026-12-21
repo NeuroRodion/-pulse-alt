@@ -18,6 +18,7 @@ public class IconView extends View {
     public static final int AI      = 1;
     public static final int CROWN   = 2;
     public static final int SETTINGS= 3;
+    public static final int SEARCH  = 4;
 
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int type;
@@ -118,6 +119,15 @@ public class IconView extends View {
                     c.drawLine(x1, y1, x2, y2, stroke);
                 }
                 c.drawCircle(cx, cy, r * 0.28f, stroke);
+                break;
+            }
+            case SEARCH: {
+                // лупа: окружность + ручка
+                float r = s * 0.6f;
+                c.drawCircle(cx - r * 0.28f, cy - r * 0.28f, r, stroke);
+                float hx = cx - r * 0.28f + r * 0.7071f;
+                float hy = cy - r * 0.28f + r * 0.7071f;
+                c.drawLine(hx, hy, cx + r * 0.95f, cy + r * 0.95f, stroke);
                 break;
             }
         }

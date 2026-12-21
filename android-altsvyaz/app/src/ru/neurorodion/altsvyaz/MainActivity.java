@@ -272,8 +272,13 @@ public class MainActivity extends Activity {
     private void buildPanels(FrameLayout content) {
         panels.clear();
 
-        // 1. Чаты (всегда)
-        panels.add(new ChatsPanel(this, userKey, deviceFp));
+        // 1. Чаты (всегда). Двухэкранная архитектура: при открытии полноэкранной
+        // переписки (Экран 2) прячем нижнюю панель вкладок, при возврате — показываем.
+        ChatsPanel chats = new ChatsPanel(this, userKey, deviceFp);
+        chats.setOnChatVisibilityChanged(showBottom -> {
+            if (bottomBar != null) bottomBar.setVisibility(showBottom ? View.VISIBLE : View.GONE);
+        });
+        panels.add(chats);
 
         // 2. ИИ-Напарник (всегда)
         panels.add(new AIPanel(this, userKey, deviceFp));
@@ -406,6 +411,12 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // Если открыта полноэкранная переписка (Экран 2) — плавно возвращаем в список чатов.
+        if (current == 0 && panels.size() > 0 && panels.get(0) instanceof ChatsPanel
+                && ((ChatsPanel) panels.get(0)).isChatOpen()) {
+            ((ChatsPanel) panels.get(0)).closeChat();
+            return;
+        }
         if (current != 0) {
             showTab(0);
         } else {
