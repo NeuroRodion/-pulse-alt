@@ -163,6 +163,28 @@ public class MainActivity extends Activity {
         }).getView());
     }
 
+    /** Выход из аккаунта: очистка сессии и возврат на экран входа. */
+    public void logoutAndShowLogin() {
+        try {
+            runOnUiThread(() -> {
+                Prefs.setSessionToken(MainActivity.this, "");
+                Prefs.setUsername(MainActivity.this, "");
+                Prefs.setDisplayName(MainActivity.this, "");
+                Prefs.setEmail(MainActivity.this, "");
+                Prefs.setProfileIsPro(MainActivity.this, false);
+                Prefs.setAuthVerified(MainActivity.this, false);
+                Prefs.setOnboarded(MainActivity.this, false);
+                current = 0;
+                panels.clear();
+                launchOnboarding();
+            });
+        } catch (Throwable t) {
+            // даже при сбое принудительно возвращаем на экран входа
+            Prefs.setOnboarded(MainActivity.this, false);
+            try { launchOnboarding(); } catch (Throwable ignored) { }
+        }
+    }
+
     private void buildMain() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);

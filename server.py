@@ -858,6 +858,8 @@ def _ensure_profile(conn, user_key):
 # @username / отображаемое имя / PRO (АльтСвязь)
 # ---------------------------------------------------------------------------
 _USERNAME_RE = re.compile(r"^[a-z0-9_]{4,20}$")
+# Быстрый вход: более мягкий ник (3–24, a-z0-9_.) — без обязательного Email и MAX.
+_QUICK_USERNAME_RE = re.compile(r"^[a-z0-9_.]{3,24}$")
 
 
 def _log_activity(event_type, username, display_name, detail, ip_hash="", ref=""):
@@ -2592,6 +2594,146 @@ async def api_auth_login(request):
     return web.json_response(payload)
 
 
+async def api_auth_quick(request):
+    """Единый вход / автоматическая регистрация в 1 шаг (без Email и кодов MAX).
+
+    Принимает username (3–24, a-z0-9_.), password (>=4) и необязательный
+    display_name. Если профиль с таким @username ещё не существует — создаёт
+    новый (PBKDF2-SHA256) и возвращает созданную сессию. Если существует —
+    проверяет пароль через hmac.compare_digest.
+    """
+    # Гарантируем свежую схему chat_profiles на каждом запросе.
+    try:
+        conn = _db_conn()
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
+    try:
+        _run_migrations(conn)
+        conn.commit()
+    except Exception as e:  # noqa: BLE001
+        conn.close()
+        return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
+
+    try:
+        rate_err = _rate_limited(request)
+        if rate_err:
+            return web.json_response({"ok": False, "error": rate_err}, status=429)
+        if _login_attempt_banned(request):
+            return web.json_response(
+                {"ok": False, "error": "Слишком много неверных попыток. Подождите 15 минут."},
+                status=403)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+
+        username = (body.get("username") or "").strip().lower()
+        # Очистка @ и пробелов: " @Rodion_Dev " -> "rodion_dev"
+        username = re.sub(r"^@+", "", username)
+        username = re.sub(r"\s+", "", username)
+        password = body.get("password") or ""
+        display_name = (body.get("display_name") or "").strip()
+        if not display_name:
+            display_name = username
+
+        if not _QUICK_USERNAME_RE.match(username):
+            return web.json_response(
+                {"ok": False, "error": "Никнейм: 3–24 символа, латиница a-z, цифры 0-9, _ или ."},
+                status=400)
+        if len(password) < 4:
+            return web.json_response(
+                {"ok": False, "error": "Пароль минимум 4 символа"}, status=400)
+
+        user_key, _fp, ip_hash = _resolve_identity(request)
+        if user_key == "guest":
+            return web.json_response({"ok": False, "error": "Не удалось распознать устройство"},
+                                     status=400)
+
+        with _DB_LOCK:
+            row = conn.execute(
+                "SELECT * FROM chat_profiles WHERE username=?", (username,)
+            ).fetchone()
+
+            if row is None:
+                # ---- Автоматическая регистрация ----
+                salt = _gen_password_salt()
+                p_hash = _hash_password(password, salt)
+                _ensure_profile(conn, user_key)
+                conn.execute(
+                    "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
+                    "password_hash=?, password_salt=?, is_banned=0, is_pro=is_pro "
+                    "WHERE user_key=?",
+                    (username, display_name, display_name, username, p_hash, salt, user_key),
+                )
+                conn.commit()
+                token = _issue_session(user_key, username, username)
+                _log_activity("register", username, display_name,
+                              "Регистрация (быстрый вход)", ip_hash=ip_hash, ref="auth")
+                _clear_login_failures(request)
+                return web.json_response({
+                    "ok": True,
+                    "created": True,
+                    "user_key": user_key,
+                    "session_token": token,
+                    "username": username,
+                    "display_name": display_name,
+                    "email": username + "@altsvyaz.local",
+                    "is_pro": False,
+                    "profile": {"username": username, "display_name": display_name,
+                                "nickname": display_name, "is_pro": False, "is_banned": False},
+                })
+
+            # ---- Вход по существующему профилю ----
+            if row["is_banned"]:
+                return web.json_response({"ok": False, "error": "Аккаунт заблокирован"}, status=403)
+
+            r_hash = row["password_hash"] or ""
+            r_salt = row["password_salt"] or ""
+            if not r_hash or not r_salt:
+                return web.json_response(
+                    {"ok": False, "error": "У этого ника нет пароля. Создайте новый ник."},
+                    status=400)
+            if not hmac.compare_digest(_hash_password(password, r_salt), r_hash):
+                _record_login_failure(request)
+                return web.json_response(
+                    {"ok": False, "error": "Этот ник уже занят или введён неверный пароль"},
+                    status=401)
+
+            _clear_login_failures(request)
+            profile_user_key = row["user_key"]
+            token = _issue_session(profile_user_key, username, row["email"] or "")
+            is_pro = False
+            pro = conn.execute(
+                "SELECT is_pro, unlimited_until FROM pro_subscriptions WHERE username=?",
+                (username,),
+            ).fetchone()
+            if pro and pro["is_pro"]:
+                until = pro["unlimited_until"] or ""
+                is_pro = (not until) or (date.fromisoformat(until) >= date.today())
+            display = row["display_name"] or row["nickname"] or username
+            _log_activity("login", username, display,
+                          "Вход (быстрый)", ip_hash=ip_hash, ref="auth")
+            return web.json_response({
+                "ok": True,
+                "created": False,
+                "user_key": profile_user_key,
+                "session_token": token,
+                "username": username,
+                "display_name": display,
+                "email": row["email"] or "",
+                "is_pro": is_pro,
+                "profile": {"username": username, "display_name": display, "nickname": display,
+                            "is_pro": is_pro, "is_banned": bool(row["is_banned"])},
+            })
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def api_chat_public_get(request):
     user_key, _fp, _ip = _resolve_identity(request)
     _ensure_profile(_db_conn(), user_key)
@@ -3189,6 +3331,8 @@ def _make_app():
     # Регистрация и вход по Email / @username и паролю
     app.router.add_post("/api/auth/register", api_auth_register)
     app.router.add_post("/api/auth/login", api_auth_login)
+    # Единый быстрый вход / автозаполнение без Email и кодов MAX
+    app.router.add_post("/api/auth/quick", api_auth_quick)
     # АльтСвязь: @username / PRO / Панель создателя
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)

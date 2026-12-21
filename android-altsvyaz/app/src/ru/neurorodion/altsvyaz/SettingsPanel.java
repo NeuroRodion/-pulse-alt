@@ -134,6 +134,20 @@ public class SettingsPanel extends BasePanel {
                 "вход по мастер-ключу", this::showOwnerPrompt));
         inner.addView(card3);
 
+        // ---- Выход из аккаунта ----
+        LinearLayout logoutCard = card();
+        TextView logoutBtn = new TextView(ctx);
+        logoutBtn.setText("Выйти из аккаунта");
+        logoutBtn.setTextSize(15);
+        logoutBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        logoutBtn.setTextColor(0xFFDC2626);
+        logoutBtn.setGravity(Gravity.CENTER);
+        logoutBtn.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,15), Ui.dp(ctx,16), Ui.dp(ctx,15));
+        logoutBtn.setClickable(true);
+        logoutBtn.setOnClickListener(v -> confirmLogout());
+        logoutCard.addView(logoutBtn);
+        inner.addView(logoutCard);
+
         scroll.addView(inner, new LinearLayout.LayoutParams(W, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, params(1f));
 
@@ -557,6 +571,32 @@ public class SettingsPanel extends BasePanel {
     }
 
     public void onResume() { refresh(); }
+
+    // ---------- 🚪 Выход из аккаунта ----------
+    private void confirmLogout() {
+        new AlertDialog.Builder(ctx)
+                .setTitle("Выйти из аккаунта?")
+                .setMessage("Вы выйдете из аккаунта на этом устройстве. Данные не удаляются.")
+                .setPositiveButton("Выйти", (d, w) -> doLogout())
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void doLogout() {
+        if (ctx instanceof MainActivity) {
+            ((MainActivity) ctx).logoutAndShowLogin();
+        } else {
+            // Fallback: ручная очистка
+            Prefs.setSessionToken(ctx, "");
+            Prefs.setUsername(ctx, "");
+            Prefs.setDisplayName(ctx, "");
+            Prefs.setEmail(ctx, "");
+            Prefs.setProfileIsPro(ctx, false);
+            Prefs.setAuthVerified(ctx, false);
+            Prefs.setOnboarded(ctx, false);
+            Toast.makeText(ctx, "Вы вышли из аккаунта", Toast.LENGTH_SHORT).show();
+        }
+    }
 
     /** Принудительное обновление шапки профиля (имя, @username, инициалы) сразу после создания аккаунта. */
     public void refreshProfileUi() {

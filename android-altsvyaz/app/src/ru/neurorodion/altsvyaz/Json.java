@@ -47,6 +47,15 @@ public final class Json {
         }
     }
 
+    public static String makeBody3(String k1, String v1, String k2, String v2,
+                                   String k3, String v3) {
+        try {
+            return new JSONObject().put(k1, v1).put(k2, v2).put(k3, v3).toString();
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
+
     public static String makeBody4(String k1, String v1, String k2, String v2,
                                    String k3, String v3, String k4, String v4) {
         try {

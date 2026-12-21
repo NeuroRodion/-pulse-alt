@@ -16,12 +16,13 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 /**
- * Экран первого запуска (после подтверждения 16+): карточный экран аккаунта
- * «Создать аккаунт» (Имя, @username, Email, Пароль) / «Войти по логину»
- * (Email или @username + Пароль) + кнопка «Подтвердить через MAX-бота».
+ * Экран входа после подтверждения 16+: чистая светлая карточка в стиле
+ * Telegram / Truba / MAX. Единый вход и автоматическая регистрация в 1 форму:
+ * Никнейм + Ваше имя (необязательно) + Пароль. Без Email и кодов MAX.
  *
- * После успешной регистрации/входа сохраняет session_token и user_key в
- * SharedPreferences и вызывает doneListener.
+ * При нажатии отправляет POST /api/auth/quick. При ok:true сохраняет session_token,
+ * user_key, username и display_name в SharedPreferences и переключает на «Чаты».
+ * При ошибке разблокирует кнопку и показывает точный текст красным под кнопкой.
  */
 public class OnboardingPanel extends BasePanel {
 
@@ -30,13 +31,9 @@ public class OnboardingPanel extends BasePanel {
     private final DoneListener doneListener;
     private final Activity activity;
 
-    private LinearLayout formArea;
-    private boolean loginMode;
-
-    // Поля регистрации
-    private EditText inName, inUsername, inEmailReg, inPassReg;
-    // Поля входа
-    private EditText inLogin, inPassLog;
+    private EditText inNick, inName, inPass;
+    private TextView go;
+    private TextView errLabel;
 
     public OnboardingPanel(android.content.Context context, DoneListener listener) {
         super(context);
@@ -53,112 +50,82 @@ public class OnboardingPanel extends BasePanel {
         LinearLayout inner = Ui.col(ctx);
         inner.setPadding(Ui.dp(ctx,20), Ui.dp(ctx,40), Ui.dp(ctx,20), Ui.dp(ctx,24));
 
+        // Логотип
         LinearLayout logoRow = Ui.row(ctx);
         TextView logoMark = new TextView(ctx);
         logoMark.setText("✦");
-        logoMark.setTextSize(34);
+        logoMark.setTextSize(30);
         logoMark.setTextColor(Ui.GOLD);
         logoRow.addView(logoMark);
         logoMark.setPadding(0, 0, Ui.dp(ctx,8), 0);
         TextView brand = new TextView(ctx);
         brand.setText("АльтСвязь");
-        brand.setTextSize(30);
+        brand.setTextSize(26);
         brand.setTextColor(Ui.TEXT1);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         logoRow.addView(brand);
         inner.addView(logoRow);
 
+        // Заголовок и подзаголовок
+        TextView title = new TextView(ctx);
+        title.setText("Вход в АльтСвязь");
+        title.setTextSize(22);
+        title.setTextColor(Ui.TEXT1);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,20), Ui.dp(ctx,2), Ui.dp(ctx,2));
+        inner.addView(title);
+
         TextView sub = new TextView(ctx);
-        sub.setText("Мессенджер с ИИ. Создайте аккаунт или войдите.");
-        sub.setTextSize(15);
+        sub.setText("Введите никнейм и пароль — новый аккаунт создастся автоматически");
+        sub.setTextSize(14);
         sub.setTextColor(Ui.TEXT2);
-        sub.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,10), Ui.dp(ctx,2), Ui.dp(ctx,14));
+        sub.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,6), Ui.dp(ctx,2), Ui.dp(ctx,18));
         inner.addView(sub);
 
-        formArea = Ui.col(ctx);
-        inner.addView(formArea);
+        // Поле 1: Никнейм
+        inner.addView(fieldLabel("Никнейм"));
+        inNick = input("например, rodion_dev");
+        inner.addView(inNick);
 
-        // Переключатель режима
-        LinearLayout modeRow = Ui.row(ctx);
-        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
-        modeLp.setMargins(0, Ui.dp(ctx,6), 0, Ui.dp(ctx,4));
-        modeRow.setLayoutParams(modeLp);
+        // Поле 2: Ваше имя (необязательно)
+        inner.addView(fieldLabel("Ваше имя (необязательно)"));
+        inName = input("как вас показывать в чате");
+        inner.addView(inName);
 
-        TextView toLogin = Ui.pill(ctx, "Уже есть аккаунт · Войти", Ui.SURF2, Ui.TEXT1, 999, 13, true);
-        toLogin.setClickable(true);
-        LinearLayout.LayoutParams t2l = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        t2l.setMargins(0, 0, Ui.dp(ctx,6), 0);
-        toLogin.setLayoutParams(t2l);
-        modeRow.addView(toLogin);
-        TextView toReg = Ui.pill(ctx, "Создать аккаунт", Ui.SURF2, Ui.TEXT1, 999, 13, true);
-        toReg.setClickable(true);
-        LinearLayout.LayoutParams t2r = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        t2r.setMargins(Ui.dp(ctx,6), 0, 0, 0);
-        toReg.setLayoutParams(t2r);
-        modeRow.addView(toReg);
-        inner.addView(modeRow);
+        // Поле 3: Пароль
+        inner.addView(fieldLabel("Пароль"));
+        inPass = passwordInput("минимум 4 символа");
+        inner.addView(inPass);
 
-        // Независимые кнопки-переключатели
-        TextView switchTab = new TextView(ctx);
-        switchTab.setTextSize(13);
-        switchTab.setTypeface(Typeface.DEFAULT_BOLD);
-        switchTab.setTextColor(Ui.GOLD);
-        switchTab.setGravity(Gravity.CENTER);
-        switchTab.setPadding(0, Ui.dp(ctx,4), 0, Ui.dp(ctx,8));
-        switchTab.setClickable(true);
-        inner.addView(switchTab);
-
-        // Кнопка подписи
-        TextView go = Ui.pill(ctx, "✨ Создать аккаунт", Ui.GOLD, Ui.INK, 999, 15, true);
+        // Большая синяя кнопка
+        go = Ui.pill(ctx, "Войти / Создать аккаунт", Ui.GOLD, Ui.INK, 999, 16, true);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(W, H);
-        glp.setMargins(0, Ui.dp(ctx,14), 0, Ui.dp(ctx,6));
+        glp.setMargins(0, Ui.dp(ctx,20), 0, Ui.dp(ctx,6));
         go.setLayoutParams(glp);
+        go.setPadding(0, Ui.dp(ctx,15), 0, Ui.dp(ctx,15));
         go.setOnClickListener(v -> submit());
         inner.addView(go);
 
-        // MAX
-        TextView maxBtn = Ui.pill(ctx, "🎛 Подтвердить через MAX-бота",
-                Ui.SURF2, Ui.TEXT1, 999, 14, true);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(W, H);
-        mlp.setMargins(0, Ui.dp(ctx,4), 0, Ui.dp(ctx,8));
-        maxBtn.setLayoutParams(mlp);
-        maxBtn.setOnClickListener(v -> startMaxAuth());
-        inner.addView(maxBtn);
+        // Текст ошибки под кнопкой (красный), скрыт по умолчанию
+        errLabel = new TextView(ctx);
+        errLabel.setTextSize(13);
+        errLabel.setTextColor(0xFFDC2626);
+        errLabel.setGravity(Gravity.CENTER);
+        errLabel.setPadding(Ui.dp(ctx,4), Ui.dp(ctx,8), Ui.dp(ctx,4), Ui.dp(ctx,4));
+        errLabel.setVisibility(View.GONE);
+        inner.addView(errLabel);
+
+        // Подсказка
+        TextView hint = new TextView(ctx);
+        hint.setText("Вход и регистрация — одна форма. Email не нужен, коды подтверждения не требуются.");
+        hint.setTextSize(12);
+        hint.setTextColor(Ui.TEXT3);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(Ui.dp(ctx,8), Ui.dp(ctx,14), Ui.dp(ctx,8), 0);
+        inner.addView(hint);
 
         scroll.addView(inner);
         root.addView(scroll, params(1f));
-
-        toLogin.setOnClickListener(v -> setMode(true));
-        toReg.setOnClickListener(v -> setMode(false));
-        switchTab.setOnClickListener(v -> setMode(!loginMode));
-
-        setMode(false);
-    }
-
-    private void setMode(boolean login) {
-        loginMode = login;
-        formArea.removeAllViews();
-        if (login) {
-            formArea.addView(fieldLabel("Email или @username"));
-            inLogin = input("email@example.com / @username");
-            formArea.addView(inLogin);
-            formArea.addView(fieldLabel("Пароль"));
-            inPassLog = passwordInput("••••••••");
-            formArea.addView(inPassLog);
-        } else {
-            formArea.addView(fieldLabel("Имя"));
-            inName = input("Ваше имя");
-            formArea.addView(inName);
-            formArea.addView(fieldLabel("@username"));
-            inUsername = input("например, rodion_2026");
-            formArea.addView(inUsername);
-            formArea.addView(fieldLabel("Email"));
-            inEmailReg = input("ваш@email.ru");
-            formArea.addView(inEmailReg);
-            formArea.addView(fieldLabel("Пароль"));
-            inPassReg = passwordInput("минимум 6 символов");
-            formArea.addView(inPassReg);
-        }
     }
 
     private TextView fieldLabel(String s) {
@@ -167,7 +134,7 @@ public class OnboardingPanel extends BasePanel {
         t.setTextSize(15);
         t.setTextColor(Ui.TEXT1);
         t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(Ui.dp(ctx,0), Ui.dp(ctx,18), Ui.dp(ctx,0), Ui.dp(ctx,4));
+        t.setPadding(Ui.dp(ctx,0), Ui.dp(ctx,16), Ui.dp(ctx,0), Ui.dp(ctx,4));
         return t;
     }
 
@@ -178,7 +145,7 @@ public class OnboardingPanel extends BasePanel {
         et.setTextColor(Ui.TEXT1);
         et.setInputType(InputType.TYPE_CLASS_TEXT);
         et.setSingleLine(true);
-        et.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,12), Ui.dp(ctx,16), Ui.dp(ctx,12));
+        et.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,13), Ui.dp(ctx,16), Ui.dp(ctx,13));
         et.setBackground(Ui.round(ctx, Ui.SURF2, 16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Ui.dp(ctx,4), 0, Ui.dp(ctx,4));
@@ -193,7 +160,7 @@ public class OnboardingPanel extends BasePanel {
         et.setTextColor(Ui.TEXT1);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         et.setSingleLine(true);
-        et.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,12), Ui.dp(ctx,16), Ui.dp(ctx,12));
+        et.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,13), Ui.dp(ctx,16), Ui.dp(ctx,13));
         et.setBackground(Ui.round(ctx, Ui.SURF2, 16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Ui.dp(ctx,4), 0, Ui.dp(ctx,4));
@@ -201,59 +168,48 @@ public class OnboardingPanel extends BasePanel {
         return et;
     }
 
-    private void submit() {
-        if (loginMode) {
-            doLogin();
+    private void showError(String text) {
+        if (errLabel != null) {
+            errLabel.setText(text == null ? "" : text);
+            errLabel.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void setBusy(boolean busy) {
+        if (go == null) return;
+        go.setEnabled(!busy);
+        if (busy) {
+            go.setText("Входим...");
         } else {
-            doRegister();
+            go.setText("Войти / Создать аккаунт");
         }
     }
 
-    private void doRegister() {
+    private void submit() {
+        final String nick = inNick.getText().toString().trim().toLowerCase();
         final String name = inName.getText().toString().trim();
-        final String uname = inUsername.getText().toString().trim().toLowerCase();
-        final String email = inEmailReg.getText().toString().trim().toLowerCase();
-        final String pass = inPassReg.getText().toString();
+        final String pass = inPass.getText().toString();
 
-        if (name.isEmpty()) { Toast.makeText(ctx, "Введите имя", Toast.LENGTH_SHORT).show(); return; }
-        if (!uname.matches("^[a-z0-9_]{4,20}$")) {
-            Toast.makeText(ctx, "Некорректный @username (4–20, a-z0-9_)", Toast.LENGTH_SHORT).show(); return;
+        if (nick.isEmpty()) { showError("Введите никнейм"); return; }
+        if (!nick.matches("^[a-z0-9_.]{3,24}$")) {
+            showError("Никнейм: 3–24 символа, латиница a-z, цифры 0-9, _ или .");
+            return;
         }
-        if (!email.matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
-            Toast.makeText(ctx, "Некорректный email", Toast.LENGTH_SHORT).show(); return;
-        }
-        if (pass.length() < 6) { Toast.makeText(ctx, "Пароль минимум 6 символов", Toast.LENGTH_SHORT).show(); return; }
+        if (pass.length() < 4) { showError("Пароль минимум 4 символа"); return; }
 
-        final ProgressDialog pd = ProgressDialog.show(ctx, "", "Создание аккаунта…", true);
-        Net.post(ctx, "/api/auth/register",
-                Json.makeBody4("name", name, "username", uname, "email", email, "password", pass),
-                (o, ok) -> {
-                    pd.dismiss();
-                    if (ok) {
-                        saveSession(o);
-                    } else {
-                        Toast.makeText(ctx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
-                    }
-                });
-    }
+        showError("");
+        setBusy(true);
 
-    private void doLogin() {
-        final String login = inLogin.getText().toString().trim();
-        final String pass = inPassLog.getText().toString();
-        if (login.isEmpty() || pass.isEmpty()) {
-            Toast.makeText(ctx, "Введите логин и пароль", Toast.LENGTH_SHORT).show(); return;
-        }
-        final ProgressDialog pd = ProgressDialog.show(ctx, "", "Вход…", true);
-        Net.post(ctx, "/api/auth/login",
-                Json.makeBody2("login", login, "password", pass),
-                (o, ok) -> {
-                    pd.dismiss();
-                    if (ok) {
-                        saveSession(o);
-                    } else {
-                        Toast.makeText(ctx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
-                    }
-                });
+        String body = Json.makeBody3("username", nick, "password", pass, "display_name", name);
+        Net.post(ctx, "/api/auth/quick", body, (o, ok) -> {
+            if (activity != null && (activity.isFinishing() || activity.isDestroyed())) return;
+            if (ok) {
+                saveSession(o);
+                return;
+            }
+            setBusy(false);
+            showError(Json.safeGet(o, "error"));
+        });
     }
 
     private void saveSession(JSONObject o) {
@@ -278,64 +234,9 @@ public class OnboardingPanel extends BasePanel {
             if (doneListener != null) doneListener.onDone();
         } catch (Throwable t) {
             // даже при ошибке разбора не роняем приложение — завершаем онбординг
+            setBusy(false);
             Prefs.setOnboarded(ctx, true);
             if (doneListener != null) doneListener.onDone();
         }
-    }
-
-    private void startMaxAuth() {
-        Net.post(ctx, "/api/auth/request", "{}", (o, ok) -> {
-            if (!ok) { Toast.makeText(ctx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show(); return; }
-            final String code = Json.safeGet(o, "code");
-            final String maxLink = Json.safeGet(o, "max_link");
-            new android.app.AlertDialog.Builder(ctx)
-                    .setTitle("🎛 Подтверждение через MAX")
-                    .setMessage("1. Нажмите «Открыть MAX-бота».\n2. Введите 4-значный код.\n\nКод: "
-                            + code + "\n(действует несколько минут)")
-                    .setPositiveButton("Открыть MAX-бота", (d, w) -> openMaxLink(maxLink))
-                    .setNeutralButton("Ввести код", (d, w) -> promptAuthCode())
-                    .setNegativeButton("Отмена", null)
-                    .show();
-        });
-    }
-
-    private void openMaxLink(String maxLink) {
-        try {
-            ctx.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
-                    android.net.Uri.parse(maxLink)));
-        } catch (Exception e) {
-            Toast.makeText(ctx, "Не удалось открыть MAX: " + maxLink, Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void promptAuthCode() {
-        final EditText input = new EditText(ctx);
-        input.setHint("4-значный код из MAX");
-        input.setHintTextColor(Ui.TEXT3);
-        input.setTextColor(Ui.TEXT1);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        input.setBackground(Ui.round(ctx, Ui.SURF2, 14));
-        input.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), Ui.dp(ctx,10));
-        new android.app.AlertDialog.Builder(ctx)
-                .setTitle("🔐 Ввести код подтверждения")
-                .setView(input)
-                .setPositiveButton("Подтвердить", (d, w) -> confirmAuthCode(input.getText().toString().trim()))
-                .setNegativeButton("Отмена", null)
-                .show();
-    }
-
-    private void confirmAuthCode(final String code) {
-        if (!code.matches("\\d{4}")) {
-            Toast.makeText(ctx, "Код — ровно 4 цифры", Toast.LENGTH_SHORT).show(); return;
-        }
-        Net.post(ctx, "/api/auth/confirm", Json.makeBody("code", code), (o, ok) -> {
-            if (ok) {
-                Prefs.setAuthVerified(ctx, true);
-                Toast.makeText(ctx, "Аккаунт подтверждён через MAX. Далее введите данные для регистрации или входа.",
-                        Toast.LENGTH_LONG).show();
-            } else {
-                Toast.makeText(ctx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
-            }
-        });
     }
 }
