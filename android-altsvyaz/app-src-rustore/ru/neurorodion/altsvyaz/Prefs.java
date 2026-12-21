@@ -111,4 +111,14 @@ public final class Prefs {
     public static void setProfileIsPro(Context c, boolean v) {
         sp(c).edit().putBoolean(KEY_PROFILE_IS_PRO, v).apply();
     }
+
+    private static final String KEY_ENC_BANNER = "enc_banner_shown";
+
+    public static boolean encBannerShown(Context c) {
+        return sp(c).getBoolean(KEY_ENC_BANNER, false);
+    }
+
+    public static void setEncBannerShown(Context c, boolean v) {
+        sp(c).edit().putBoolean(KEY_ENC_BANNER, v).apply();
+    }
 }

@@ -9,7 +9,7 @@ import android.graphics.drawable.Drawable;
 import android.view.View;
 
 /**
- * Векторная иконка (Canvas/Paint) для нижней навигации «СфераЧат».
+ * Векторная иконка (Canvas/Paint) для нижней навигации «АльтСвязь».
  * Чистые линии вместо эмодзи: чат, ИИ, звёздочка PRO, настройки.
  */
 public class IconView extends View {

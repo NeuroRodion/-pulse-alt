@@ -18,13 +18,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
-     * Главная активность «СфераЧат».
+     * Главная активность «АльтСвязь».
      *
      * Строгое разделение вкладок по флагу CONFIG.RUSTORE_BUILD:
      *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
      *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
      *
-     * Фирменный Splash: логотип «СфераЧат» на светлом фоне с плавным AlphaAnimation.
+     * Фирменный Splash: логотип «АльтСвязь» на светлом фоне с плавным AlphaAnimation.
      * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
      *
  * Единый линейный поток UI: весь контент живёт внутри вертикального {@code LinearLayout root},
@@ -83,7 +83,7 @@ public class MainActivity extends Activity {
         FrameLayout splash = new FrameLayout(this);
         splash.setBackgroundColor(Ui.BG_DEEP);
 
-        // «Логотип»: фирменная сфера + название СфераЧат по центру.
+        // «Логотип»: фирменная сфера + название АльтСвязь по центру.
         LinearLayout logoBox = new LinearLayout(this);
         logoBox.setOrientation(LinearLayout.VERTICAL);
         logoBox.setGravity(Gravity.CENTER);
@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         logoBox.addView(icon);
 
         TextView name = new TextView(this);
-        name.setText("СфераЧат");
+        name.setText("АльтСвязь");
         name.setTextSize(30);
         name.setTextColor(Ui.TEXT1);
         name.setTypeface(Typeface.DEFAULT_BOLD);

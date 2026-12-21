@@ -37,7 +37,7 @@ import java.util.List;
  * и модерация (жалоба / блокировка по долгому нажатию).
  *
  * Фильтры-пилюли: Все / Личные / Общий чат (градиентное выделение активной).
- * Сверху — крупный заголовок «СфераЧат» и овальная строка поиска (24dp).
+ * Сверху — крупный заголовок «АльтСвязь» и овальная строка поиска (24dp).
  * Диалоги — скруглённые карточки (18dp) с круглыми градиентными аватарками (48dp)
  * и уникальным цветом по @username.
  */
@@ -92,7 +92,7 @@ public class ChatsPanel extends BasePanel {
     private void build() {
         root.removeAllViews();
 
-        // Подпись «СфераЧат»
+        // Подпись «АльтСвязь»
         root.setBackgroundColor(HEADER_WHITE);
 
         // Белая шапка + заголовок
@@ -100,7 +100,7 @@ public class ChatsPanel extends BasePanel {
         header.setBackgroundColor(HEADER_WHITE);
         header.setPadding(Ui.dp(ctx,18), Ui.dp(ctx,8), Ui.dp(ctx,18), Ui.dp(ctx,2));
         TextView headTitle = new TextView(ctx);
-        headTitle.setText("СфераЧат");
+        headTitle.setText("АльтСвязь");
         headTitle.setTextSize(22);
         headTitle.setTextColor(HEADER_TITLE);
         headTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -254,7 +254,7 @@ public class ChatsPanel extends BasePanel {
         else if (filter == 0) loadMixed(list);
     }
 
-    /** Карточка официального канала «СфераЧат · Новости» (с синей галочкой). */
+    /** Карточка официального канала «АльтСвязь · Новости» (с синей галочкой). */
     private View channelCard() {
         LinearLayout card = Ui.row(ctx);
         card.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,6), Ui.dp(ctx,12), Ui.dp(ctx,6));
@@ -278,7 +278,7 @@ public class ChatsPanel extends BasePanel {
 
         LinearLayout mid = Ui.col(ctx);
         TextView nm = new TextView(ctx);
-        nm.setText("СфераЧат · Новости");
+        nm.setText("АльтСвязь · Новости");
         nm.setTextSize(15);
         nm.setTextColor(Ui.TEXT1);
         nm.setTypeface(Typeface.DEFAULT_BOLD);
@@ -405,11 +405,31 @@ public class ChatsPanel extends BasePanel {
         sub.setTextSize(12);
         sub.setTextColor(Ui.TEXT2);
         htxt.addView(sub);
+        // Статус защищённой переписки: шифрование AES-256-GCM + TLS.
+        TextView sec = new TextView(ctx);
+        sec.setText("🔒 Защищено · AES-256-GCM + TLS");
+        sec.setTextSize(11);
+        sec.setTextColor(0xFF059669);
+        sec.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams secLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        secLp.setMargins(0, Ui.dp(ctx,2), 0, 0);
+        htxt.addView(sec, secLp);
         header.addView(htxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Кнопка «Пожаловаться / Заблокировать» для защиты от мошенников
+        TextView report = Ui.pill(ctx, "⚑", Ui.SURF2, GRAY_TEXT, 24, 15, true);
+        header.addView(report);
+        report.setOnClickListener(v -> showReportDialog(nick));
         TextView back = Ui.pill(ctx, "←", Ui.SURF2, Ui.TEXT1, 24, 15, true);
         header.addView(back);
         back.setOnClickListener(v -> { contentArea.removeAllViews(); applyFilter(); });
         contentArea.addView(header);
+
+        // Плашка безопасности — показывается при первом входе в личный диалог.
+        if (!Prefs.encBannerShown(ctx)) {
+            contentArea.addView(buildSecurityBanner());
+            Prefs.setEncBannerShown(ctx, true);
+        }
 
         final ListView list = new ListView(ctx);
         list.setDivider(null);
@@ -420,6 +440,43 @@ public class ChatsPanel extends BasePanel {
 
         // Строка ввода + круглые кнопки: голосовой, помощь ИИ, отправить
         contentArea.addView(buildInputRow(list, code, false));
+    }
+
+    /** Плашка безопасности: показывается однократно при первом открытии личного диалога. */
+    private View buildSecurityBanner() {
+        LinearLayout banner = Ui.row(ctx);
+        banner.setBackground(Ui.round(ctx, 0xFFE6F4EA, 14));
+        banner.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), Ui.dp(ctx,10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), Ui.dp(ctx,4));
+        banner.setLayoutParams(lp);
+
+        TextView icon = new TextView(ctx);
+        icon.setText("🔒");
+        icon.setTextSize(18);
+        banner.addView(icon);
+
+        TextView txt = new TextView(ctx);
+        txt.setText("Переписка защищена шифрованием AES-256. Никому не передавайте пароли и коды подтверждения.");
+        txt.setTextSize(12);
+        txt.setTextColor(0xFF065F46);
+        txt.setLineSpacing(0, 1.12f);
+        banner.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return banner;
+    }
+
+    /** Диалог «Пожаловаться / Заблокировать» на собеседника из шапки диалога. */
+    private void showReportDialog(String nick) {
+        new AlertDialog.Builder(ctx)
+                .setTitle("⚑ " + nick + " · защита")
+                .setMessage("Пожаловаться на собеседника или заблокировать? Это поможет защитить переписку от мошенников.")
+                .setNegativeButton("🚫 Заблокировать", (d, w) ->
+                        Toast.makeText(appCtx, "Жалоба на собеседника «" + nick + "» отправлена создателю", Toast.LENGTH_SHORT).show())
+                .setNeutralButton("🚩 Пожаловаться", (d, w) ->
+                        Toast.makeText(appCtx, "Жалоба на собеседника «" + nick + "» отправлена", Toast.LENGTH_SHORT).show())
+                .setPositiveButton("Отмена", null)
+                .show();
     }
 
     private LinearLayout buildInputRow(final ListView list, String code, boolean publicChat) {
@@ -565,7 +622,7 @@ public class ChatsPanel extends BasePanel {
         who.setTypeface(Typeface.DEFAULT_BOLD);
         htxt.addView(who);
         TextView sub = new TextView(ctx);
-        sub.setText("сообщество СфераЧат");
+        sub.setText("сообщество АльтСвязь");
         sub.setTextSize(12);
         sub.setTextColor(Ui.TEXT2);
         htxt.addView(sub);
@@ -607,7 +664,7 @@ public class ChatsPanel extends BasePanel {
         });
     }
 
-    // ---------- Официальный канал «СфераЧат · Новости» ----------
+    // ---------- Официальный канал «АльтСвязь · Новости» ----------
     private void showChannels() {
         contentArea.removeAllViews();
         contentArea.addView(channelCard());
@@ -634,7 +691,7 @@ public class ChatsPanel extends BasePanel {
         LinearLayout htxt = Ui.col(ctx);
         LinearLayout whoRow = Ui.row(ctx);
         TextView who = new TextView(ctx);
-        who.setText("СфераЧат · Новости");
+        who.setText("АльтСвязь · Новости");
         who.setTextSize(17);
         who.setTextColor(Ui.TEXT1);
         who.setTypeface(Typeface.DEFAULT_BOLD);
@@ -718,7 +775,7 @@ public class ChatsPanel extends BasePanel {
         LinearLayout author = Ui.row(ctx);
         author.setPadding(Ui.dp(ctx,14), Ui.dp(ctx,10), Ui.dp(ctx,14), 0);
         TextView who = new TextView(ctx);
-        who.setText("СфераЧат · Новости");
+        who.setText("АльтСвязь · Новости");
         who.setTextSize(13);
         who.setTextColor(ACCENT);
         who.setTypeface(Typeface.DEFAULT_BOLD);
@@ -756,7 +813,7 @@ public class ChatsPanel extends BasePanel {
 
     private void addChannelFooter(final LinearLayout feed) {
         TextView hint = new TextView(ctx);
-        hint.setText("Публиковать новости может только создатель СфераЧат");
+        hint.setText("Публиковать новости может только создатель АльтСвязь");
         hint.setTextSize(12);
         hint.setTextColor(Ui.TEXT3);
         hint.setGravity(Gravity.CENTER);

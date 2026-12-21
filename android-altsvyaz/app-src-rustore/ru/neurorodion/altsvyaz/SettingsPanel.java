@@ -118,6 +118,12 @@ public class SettingsPanel extends BasePanel {
                 "защита аккаунта / Альт ID", this::startMaxAuth));
         inner.addView(card1);
 
+        // ---- Карточка: Безопасность диалога (Security Fingerprint) ----
+        LinearLayout secCard = card();
+        secCard.addView(cardRow("🔒 Код безопасности диалога",
+                "8-значный отпечаток против подмены собеседника", this::showSecurityFingerprint));
+        inner.addView(secCard);
+
         // ---- Карточка 2: Поддержка + О приложении ----
         LinearLayout card2 = card();
         card2.addView(cardRow("🛟 Сообщить о проблеме",
@@ -458,6 +464,28 @@ public class SettingsPanel extends BasePanel {
         });
     }
 
+    // ---------- 🔒 Код безопасности диалога (Security Fingerprint) ----------
+    private void showSecurityFingerprint() {
+        Net.get(appCtx, "/api/security/fingerprint", (o, ok) -> {
+            String fp = Json.safeGet(o, "fingerprint");
+            String msg = ok && !fp.isEmpty()
+                    ? "Ваш код безопасности диалога (Security Fingerprint):\n\n"
+                      + "   " + fp + "\n\n"
+                      + "Сверяйте этот код с собеседником, чтобы убедиться, что общаетесь "
+                      + "с настоящим человеком, а не с подменой. Никому его не передавайте вместе "
+                      + "с кодами подтверждения.\n\n"
+                      + "Переписка защищена шифрованием AES-256-GCM + TLS."
+                    : (Json.safeGet(o, "error") != null && !Json.safeGet(o, "error").isEmpty()
+                        ? Json.safeGet(o, "error")
+                        : "Код недоступен. Проверьте подключение и попробуйте снова.");
+            new AlertDialog.Builder(ctx)
+                    .setTitle("🔒 Код безопасности диалога")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show();
+        });
+    }
+
     // ---------- ℹ️ О приложении ----------
     private void openAbout() {
         new AlertDialog.Builder(ctx)
@@ -468,6 +496,8 @@ public class SettingsPanel extends BasePanel {
                         + "• общий чат сообщества\n"
                         + "• ИИ-напарник с голосовым вводом\n"
                         + "• 100% нативный Java UI · 60 FPS\n\n"
+                        + "🔒 Все личные и общие сообщения защищены шифрованием AES-256-GCM "
+                        + "и передаются по TLS.\n\n"
                         + "Возрастной рейтинг: 16+\n"
                         + "Приложение предназначено для пользователей от 16 лет.")
                 .setPositiveButton("OK", null)

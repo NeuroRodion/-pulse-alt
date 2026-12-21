@@ -145,8 +145,14 @@ public class SettingsPanel extends BasePanel {
 
         card1 = card();
         card1.addView(iconCardRow(IconView.CAMERA, "Подтвердить вход через MAX",
-                "защита аккаунта / Сфера ID", this::startMaxAuth));
+                "защита аккаунта / Альт ID", this::startMaxAuth));
         inner.addView(card1);
+
+        // ---- Карточка: Безопасность диалога (Security Fingerprint) ----
+        LinearLayout secCard = card();
+        secCard.addView(iconCardRow(IconView.SHIELD, "Код безопасности диалога",
+                "8-значный отпечаток против подмены собеседника", this::showSecurityFingerprint));
+        inner.addView(secCard);
 
         // ---- Карточка: Поддержка + О приложении ----
         LinearLayout card2 = card();
@@ -155,7 +161,7 @@ public class SettingsPanel extends BasePanel {
         inner.addView(card2);
 
         card2 = card();
-        card2.addView(iconCardRow(IconView.INFO, "О приложении СфераЧат",
+        card2.addView(iconCardRow(IconView.INFO, "О приложении АльтСвязь",
                 "16+ · Правила и политика", this::openAbout));
         inner.addView(card2);
 
@@ -509,17 +515,47 @@ public class SettingsPanel extends BasePanel {
         });
     }
 
+    // ---------- Код безопасности диалога (Security Fingerprint) ----------
+    private void showSecurityFingerprint() {
+        final android.widget.ProgressBar pb = new android.widget.ProgressBar(ctx);
+        new AlertDialog.Builder(ctx)
+                .setTitle("🔒 Код безопасности диалога")
+                .setMessage("Загружаем ваш код безопасности…")
+                .setPositiveButton("OK", null)
+                .show();
+        Net.get(appCtx, "/api/security/fingerprint", (o, ok) -> {
+            String fp = Json.safeGet(o, "fingerprint");
+            String msg = ok && !fp.isEmpty()
+                    ? "Ваш код безопасности диалога (Security Fingerprint):\n\n"
+                      + "   " + fp + "  \n\n"
+                      + "Сверяйте этот код с собеседником, чтобы убедиться, что общаетесь "
+                      + "с настоящим человеком, а не с подменой. Никому его не передавайте вместе "
+                      + "с кодами подтверждения.\n\n"
+                      + "Переписка защищена шифрованием AES-256-GCM + TLS."
+                    : (Json.safeGet(o, "error") != null && !Json.safeGet(o, "error").isEmpty()
+                        ? Json.safeGet(o, "error")
+                        : "Код недоступен. Проверьте подключение и попробуйте снова.");
+            new AlertDialog.Builder(ctx)
+                    .setTitle("🔒 Код безопасности диалога")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show();
+        });
+    }
+
     // ---------- О приложении ----------
     private void openAbout() {
         new AlertDialog.Builder(ctx)
-                .setTitle("О приложении СфераЧат (16+)")
-                .setMessage("СфераЧат · v1.0\n\n"
+                .setTitle("О приложении АльтСвязь (16+)")
+                .setMessage("АльтСвязь · v1.0\n\n"
                         + "Настоящий нативный Android-мессенджер с ИИ:\n"
                         + "• общение по уникальному @username\n"
                         + "• официальный канал новостей\n"
                         + "• общий чат сообщества\n"
                         + "• ИИ-напарник с голосовым вводом\n"
                         + "• 100% нативный Java UI · 60 FPS\n\n"
+                        + "🔒 Все личные и общие сообщения защищены шифрованием AES-256-GCM "
+                        + "и передаются по TLS.\n\n"
                         + "Возрастной рейтинг: 16+\n"
                         + "Приложение предназначено для пользователей от 16 лет.")
                 .setPositiveButton("OK", null)
@@ -530,7 +566,7 @@ public class SettingsPanel extends BasePanel {
     private void openPolicy() {
         new AlertDialog.Builder(ctx)
                 .setTitle("Правила и политика")
-                .setMessage("Используя СфераЧат, вы соглашаетесь:\n\n"
+                .setMessage("Используя АльтСвязь, вы соглашаетесь:\n\n"
                         + "• приложению минимум 16 лет\n"
                         + "• не размещать противоправный, спам-контент\n"
                         + "• не нарушать законодательство РФ\n\n"

@@ -164,6 +164,90 @@ CORS_ORIGINS = [
 # Соль для хеширования IP (персональные данные не хранятся в открытом виде).
 IP_SALT = os.environ.get("PULSEALT_IP_SALT", "pulsealt-ip-v1").strip()
 
+# ---------------------------------------------------------------------------
+# Шифрование сообщений AES-256-GCM (личные и общие сообщения).
+# Ключ берётся из CHAT_ENC_KEY (минимум 32 символа), иначе используется стойкий
+# ключ по умолчанию, стабильный для конкретной БД (производный от DB_PATH).
+# ---------------------------------------------------------------------------
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+    _CRYPTO_OK = True
+except Exception:  # noqa: BLE001
+    _CRYPTO_OK = False
+
+
+def _chat_enc_key() -> bytes:
+    """32-байтовый ключ AES-256 из CHAT_ENC_KEY (SHA-256) или производный ключ."""
+    enc = (os.environ.get("CHAT_ENC_KEY") or "").strip()
+    if len(enc) >= 32:
+        return hashlib.sha256(enc.encode("utf-8")).digest()
+    # Устойчивый ключ по умолчанию, привязанный к пути БД (не публичный секрет,
+    # но стабилен между перезапусками; в проде задавайте CHAT_ENC_KEY).
+    return hashlib.sha256(("altsvyaz-chat-key-v1|" + os.path.abspath(DB_PATH)).encode()).digest()
+
+
+_CHAT_KEY = _chat_enc_key()
+
+
+def _msg_encrypt(plain_text: str) -> str:
+    """Шифрует текст сообщения AES-256-GCM с уникальным nonce.
+    Формат хранимого значения: base64(nonce || ciphertext || tag)."""
+    if not plain_text:
+        return ""
+    data = plain_text.encode("utf-8")
+    if _CRYPTO_OK:
+        nonce = os.urandom(12)
+        ct = _AESGCM(_CHAT_KEY).encrypt(nonce, data, None)
+        return base64.b64encode(nonce + ct).decode("ascii")
+    # Фолбэк без cryptography (не рекомендуется): кодировка + маркер, без шифрования.
+    return "plain:" + base64.b64encode(data).decode("ascii")
+
+
+def _msg_decrypt(stored: str) -> str:
+    """Расшифровывает сообщение. Старые открытые тексты и фолбэк возвращаются обратно."""
+    if not stored:
+        return ""
+    if stored.startswith("plain:"):
+        try:
+            return base64.b64decode(stored[6:]).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return ""
+    if _CRYPTO_OK:
+        try:
+            raw = base64.b64decode(stored)
+            nonce, ct = raw[:12], raw[12:]
+            return _AESGCM(_CHAT_KEY).decrypt(nonce, ct, None).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            # Не расшифровалось (сменился ключ) — отдаём заглушку, не падаем.
+            return "🔒 Зашифрованное сообщение"
+    return stored
+
+
+# Финальная миграция существующих открытых сообщений в шифрованные (single-run).
+_MSG_ENC_MIGRATED = False
+def _migrate_messages_to_encryption(conn):
+    """Однократно переписывает открытые тексты community_messages в шифрованные."""
+    global _MSG_ENC_MIGRATED  # noqa: PLW0603
+    if _MSG_ENC_MIGRATED or not _CRYPTO_OK:
+        return
+    try:
+        rows = conn.execute(
+            "SELECT id, text FROM community_messages WHERE text IS NOT NULL AND text != '' "
+            "AND text NOT LIKE 'plain:%' AND length(text) < 4000"
+        ).fetchall()
+        for r in rows:
+            s = r["text"] or ""
+            if s.startswith("plain:") or s.startswith("data:"):
+                continue
+            # Открытые старые сообщения (например ISO-даты не имеют; это всегда текст).
+            enc = _msg_encrypt(s)
+            conn.execute("UPDATE community_messages SET text=? WHERE id=?", (enc, r["id"]))
+        conn.commit()
+        _MSG_ENC_MIGRATED = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
 MAX_AGENT_STEPS = 8
 MAX_SANDBOX_MB = int(os.environ.get("PULSEALT_MAX_SANDBOX_MB", "50") or 50)
 
@@ -308,6 +392,7 @@ _MIGRATION_COLUMNS = {
         ("is_banned", "INTEGER DEFAULT 0"),
         ("email", "TEXT"),
         ("avatar_b64", "TEXT"),
+        ("security_fingerprint", "TEXT"),
     ],
     # Официальный канал обновлений «СфераЧат · Новости».
     "official_posts": [
@@ -533,7 +618,8 @@ def _db_conn():
                 nickname TEXT,
                 friend_code TEXT UNIQUE,
                 avatar TEXT,
-                created TEXT
+                created TEXT,
+                security_fingerprint TEXT
             )"""
         )
         # PRO-подписка: is_pro + paid_credits привязываются к @username профиля.
@@ -708,8 +794,10 @@ def _run_startup_migrations():
     try:
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
         try:
             _run_migrations(conn)
+            _migrate_messages_to_encryption(conn)
         finally:
             conn.close()
     except Exception:  # noqa: BLE001
@@ -762,6 +850,30 @@ def _friend_code(user_key: str) -> str:
     # Всегда ровно 4 символа: дополняем нулями слева при нехватке.
     padded = (digits[-4:]).rjust(4, "0")
     return "PA-" + padded
+
+
+_SECURITY_FP_ALPHABET = "0123456789"
+def _security_fingerprint(conn, user_key: str) -> str:
+    """8-значный код безопасности диалога (Security Fingerprint) для защиты
+    от подмены собеседника. Детерминирован от user_key; константа для профиля."""
+    profile = conn.execute(
+        "SELECT security_fingerprint FROM chat_profiles WHERE user_key=?", (user_key,)
+    ).fetchone()
+    if profile and profile["security_fingerprint"]:
+        return str(profile["security_fingerprint"])
+    h = hashlib.sha256(("altsvyaz-fp|" + user_key).encode()).hexdigest()
+    digits = re.sub(r"[^0-9]", "", h)
+    fp = (digits or "00000000")[:8]
+    fp = fp.ljust(8, "0")
+    try:
+        conn.execute(
+            "UPDATE chat_profiles SET security_fingerprint=? WHERE user_key=?",
+            (fp, user_key),
+        )
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    return fp
 
 
 _FRIEND_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -2041,16 +2153,18 @@ def _norm_search(q: str) -> str:
 
 
 def _send_msg(user_key, to_key, text):
-    # Храним исходный текст без экранирования; XSS-экранирование выполняется
+    # Храним текст в зашифрованном виде (AES-256-GCM); XSS-экранирование выполняется
     # ровно один раз при отдаче сообщений наружу (в геттерах).
     text = (text or "").strip()[:3000]
     if not text:
         return None
+    enc = _msg_encrypt(text)
     conn = _db_conn()
     sender = _ensure_profile(conn, user_key)
+    _migrate_messages_to_encryption(conn)
     conn.execute(
         "INSERT INTO community_messages(user_key,sender_nick,to_key,text,created) VALUES(?,?,?,?,?)",
-        (user_key, sender["nickname"], to_key, text, datetime.now().isoformat()),
+        (user_key, sender["nickname"], to_key, enc, datetime.now().isoformat()),
     )
     conn.commit()
     msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
@@ -2062,14 +2176,18 @@ def _send_msg(user_key, to_key, text):
 # Модерация (жалобы) и поддержка — АльтСвязь
 # ---------------------------------------------------------------------------
 def _lookup_message(msg_id: int):
-    """Возвращает строку community_messages по id + флаг канала."""
+    """Возвращает строку community_messages по id + флаг канала (текст расшифрован)."""
     conn = _db_conn()
     row = conn.execute(
         "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages WHERE id=?",
         (msg_id,),
     ).fetchone()
     conn.close()
-    return row
+    if row is None:
+        return None
+    d = dict(row)
+    d["text"] = _msg_decrypt(d.get("text") or "")
+    return sqlite3.Row(d)
 
 
 async def api_chat_public_post(request):
@@ -2259,13 +2377,19 @@ def _gen_session_token() -> str:
     return uuid.uuid4().hex + uuid.uuid4().hex
 
 
+def _session_token_hash(token: str) -> str:
+    """Хэш SHA-256 session_token (сам токен в БД в открытом виде не храним)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _issue_session(user_key: str, username: str, email: str) -> str:
     token = _gen_session_token()
+    token_hash = _session_token_hash(token)
     conn = _db_conn()
     conn.execute(
         "INSERT INTO auth_sessions(token,user_key,username,email,created,expires,revoked) "
         "VALUES(?,?,?,?,?,?,0)",
-        (token, user_key, username or "", email or "",
+        (token_hash, user_key, username or "", email or "",
          datetime.now().isoformat(),
          (datetime.now() + timedelta(days=SESSION_DAYS)).isoformat()),
     )
@@ -2762,7 +2886,7 @@ async def api_chat_public_get(request):
         conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
-        "text": html_escape(r["text"]), "created": r["created"],
+        "text": html_escape(_msg_decrypt(r["text"])), "created": r["created"],
         "mine": r["user_key"] == user_key,
     } for r in reversed(rows)]
     return web.json_response({"ok": True, "messages": out})
@@ -2904,8 +3028,9 @@ async def api_dm_get(request):
     if not code:
         return web.json_response({"ok": False, "error": "Нет кода друга"}, status=400)
     conn = _db_conn()
+    _migrate_messages_to_encryption(conn)
     friend = conn.execute(
-        "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+        "SELECT user_key, friend_code FROM chat_profiles WHERE friend_code=?", (code,)
     ).fetchone()
     if not friend:
         conn.close()
@@ -2915,16 +3040,43 @@ async def api_dm_get(request):
         "WHERE (user_key=? AND to_key=?) OR (user_key=? AND to_key=?) ORDER BY id DESC LIMIT 80",
         (user_key, friend["user_key"], friend["user_key"], user_key),
     ).fetchall()
+    my_fp = _security_fingerprint(conn, user_key)
+    friend_fp = _security_fingerprint(conn, friend["user_key"])
     conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
-        "text": html_escape(r["text"]), "created": r["created"], "mine": r["user_key"] == user_key,
+        "text": html_escape(_msg_decrypt(r["text"])), "created": r["created"], "mine": r["user_key"] == user_key,
     } for r in reversed(rows)]
-    return web.json_response({"ok": True, "messages": out})
+    return web.json_response({
+        "ok": True, "messages": out,
+        "security": {
+            "fingerprint": my_fp, "peer_fingerprint": friend_fp,
+            "encrypted": _CRYPTO_OK,
+            "note": "Переписка защищена шифрованием AES-256. Никому не передавайте коды подтверждения.",
+        },
+    })
+
+
+async def api_security_fingerprint(request):
+    """Возвращает 8-значный Security Fingerprint текущего профиля (защита от подмены)."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    conn = _db_conn()
+    _ensure_profile(conn, user_key)
+    fp = _security_fingerprint(conn, user_key)
+    username = conn.execute(
+        "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+    ).fetchone()
+    conn.close()
+    return web.json_response({
+        "ok": True, "fingerprint": fp, "encrypted": _CRYPTO_OK,
+        "username": (username["username"] if username else "") or "",
+    })
 
 
 # ---------------------------------------------------------------------------
-# Официальный канал «СфераЧат · Новости»
+# Официальный канал «АльтСвязь · Новости»
 # ---------------------------------------------------------------------------
 def _can_publish_channel(request) -> bool:
     """Официальный канал может вести только создатель.
@@ -2959,8 +3111,8 @@ async def api_channel_posts_get(request):
     try:
         count = conn.execute("SELECT COUNT(*) AS c FROM official_posts").fetchone()["c"]
         if count == 0:
-            welcome = ("Добро пожаловать в официальный канал «СфераЧат · Новости»! "
-                       "Здесь создатель СфераЧат публикует новости о выходах обновлений.")
+            welcome = ("Добро пожаловать в официальный канал «АльтСвязь · Новости»! "
+                       "Здесь создатель АльтСвязь публикует новости о выходах обновлений.")
             conn.execute(
                 "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
                 (welcome, int(time.time() * 1000)),
@@ -3004,7 +3156,7 @@ async def api_channel_posts_post(request):
         _set_owner_flag(True)
     if not _can_publish_channel(request):
         return web.json_response(
-            {"ok": False, "error": "Публиковать новости может только создатель СфераЧат"}, status=403)
+            {"ok": False, "error": "Публиковать новости может только создатель АльтСвязь"}, status=403)
 
     conn = _db_conn()
     try:
@@ -3470,6 +3622,8 @@ def _make_app():
     app.router.add_get("/api/friends", api_friends_list)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
+    # Безопасность диалога: Security Fingerprint (защита от подмены собеседника)
+    app.router.add_get("/api/security/fingerprint", api_security_fingerprint)
     # Модерация и поддержка (АльтСвязь)
     app.router.add_post("/api/chat/report", api_chat_report)
     app.router.add_post("/api/support/send", api_support_send)
