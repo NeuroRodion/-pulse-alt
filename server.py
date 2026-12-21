@@ -871,10 +871,13 @@ def _set_profile_identity(user_key, username, display_name):
         if row and row["username"] and row["username"] != username:
             conn.close()
             return False, "Username уже установлен и не подлежит изменению"
+        # Синхронно пишем данные сразу в обе колонки username и nickname,
+        # чтобы старые и новые запросы поиска видели аккаунт одинаково.
+        effective_name = display_name or username
         _db_execute_with_migration_retry(
             conn, lambda: conn.execute(
-                "UPDATE chat_profiles SET username=?, display_name=? WHERE user_key=?",
-                (username, display_name or username, user_key),
+                "UPDATE chat_profiles SET username=?, display_name=?, nickname=? WHERE user_key=?",
+                (username, effective_name, effective_name, user_key),
             )
         )
         conn.commit()
@@ -1932,6 +1935,14 @@ def _norm_friend_code(code: str) -> str:
     return ("PA-" + m.group(1)) if m else ""
 
 
+def _norm_search(q: str) -> str:
+    """Нормализует строку поиска людей: без учёта регистра, без ведущего '@'."""
+    s = (q or "").strip()
+    if s.startswith("@"):
+        s = s[1:].lstrip()
+    return s.lower()
+
+
 def _send_msg(user_key, to_key, text):
     # Храним исходный текст без экранирования; XSS-экранирование выполняется
     # ровно один раз при отдаче сообщений наружу (в геттерах).
@@ -2306,25 +2317,36 @@ async def api_search_people(request):
     rows = []
     if q:
         code = _norm_friend_code(q)
-        like = f"%{q}%"
+        like = f"%{_norm_search(q)}%"
         if code:
             rows = conn.execute(
-                "SELECT user_key,nickname,friend_code FROM chat_profiles WHERE friend_code=? LIMIT 20",
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "WHERE friend_code=? LIMIT 20",
                 (code,),
+            ).fetchall()
+        elif like != "%%":
+            # Поиск без учёта регистра по @username, никнейму и отображаемому имени.
+            # Нормализация (в т.ч. отсечение ведущего @) выполнена в Python.
+            rows = conn.execute(
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
+                "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? LIMIT 20",
+                (like, like, like, like),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT user_key,nickname,friend_code FROM chat_profiles "
-                "WHERE nickname LIKE ? OR friend_code LIKE ? LIMIT 20",
-                (like, like),
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
             ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT user_key,nickname,friend_code FROM chat_profiles LIMIT 30"
+            "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
         ).fetchall()
     conn.close()
     out = [{
-        "user_key": r["user_key"], "nick": html_escape(r["nickname"]),
+        "user_key": r["user_key"],
+        "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+        "username": r["username"] or "",
+        "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
         "code": r["friend_code"], "is_friend": False,
     } for r in rows]
     if user_key != "guest":

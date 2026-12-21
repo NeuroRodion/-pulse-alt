@@ -241,6 +241,12 @@ public class ChatsPanel extends BasePanel {
         });
     }
 
+    /** Перезагрузка списка чатов/людей с сервера сразу после создания аккаунта. */
+    public void refreshFromServer() {
+        contentArea.removeAllViews();
+        applyFilter();
+    }
+
     private static String encode(String s) {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
     }

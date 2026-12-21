@@ -151,6 +151,12 @@ public class MainActivity extends Activity {
             content.addView(p.getView(), new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
+        // Принудительное обновление сразу после создания аккаунта:
+        // шапка профиля (имя, @username, инициалы) и список чатов/людей с сервера.
+        for (BasePanel p : panels) {
+            if (p instanceof SettingsPanel) ((SettingsPanel) p).refreshProfileUi();
+            if (p instanceof ChatsPanel) ((ChatsPanel) p).refreshFromServer();
+        }
         showTab(0);
     }
 

@@ -544,4 +544,17 @@ public class SettingsPanel extends BasePanel {
     }
 
     public void onResume() { refresh(); }
+
+    /** Принудительное обновление шапки профиля (имя, @username, инициалы) сразу после создания аккаунта. */
+    public void refreshProfileUi() {
+        String uname = Prefs.username(appCtx);
+        String display = Prefs.displayName(appCtx);
+        if (avatar != null) {
+            int base = Ui.colorFor(uname);
+            avatar.setBackground(Ui.circleGradient(base, Ui.darken(base)));
+            avatar.setText(Ui.initials(uname.isEmpty() ? (display.isEmpty() ? "" : display) : uname));
+        }
+        displayNameTv.setText(display.isEmpty() ? ("@" + uname) : display);
+        usernameCapsule.setText("@" + (uname.isEmpty() ? "..." : uname));
+    }
 }
