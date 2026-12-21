@@ -46,4 +46,13 @@ public final class Json {
             return "{}";
         }
     }
+
+    public static String makeBody4(String k1, String v1, String k2, String v2,
+                                   String k3, String v3, String k4, String v4) {
+        try {
+            return new JSONObject().put(k1, v1).put(k2, v2).put(k3, v3).put(k4, v4).toString();
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
 }

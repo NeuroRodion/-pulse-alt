@@ -17,14 +17,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Главная активность «АльтСвязь» (сборка для RuStore).
+ * Главная активность «АльтСвязь».
  *
- * В этой версии всего 3 чистые вкладки: «Чаты», «ИИ-Напарник», «Настройки».
- * Нет ни вкладки, ни упоминаний платных подписок или оплат.
+ * Строгое разделение вкладок по флагу CONFIG.RUSTORE_BUILD:
+ *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
+ *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
  *
- * Фирменный Splash: логотип и название «АльтСвязь» на тёмно-сапфировом фоне
- * с плавным AlphaAnimation (0,4 с). Нижняя навигация — векторные иконки
- * с овальной подсветкой активной вкладки.
+ * Фирменный Splash: логотип «АльтСвязь» на тёмно-сапфировом фоне с плавным AlphaAnimation.
+ * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
  */
 public class MainActivity extends Activity {
 
@@ -40,15 +40,51 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        userKey = Prefs.userKey(this);
-        deviceFp = Prefs.deviceFp(this);
-        showSplash();
+
+        // Глобальный перехватчик исключений: при любой непредвиденной ошибке
+        // не закрываем приложение на рабочий стол, а показываем аккуратный диалог.
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                final String msg = String.valueOf(throwable != null ? throwable.getMessage() : "Unknown error");
+                runOnUiThread(() -> showFatalDialog(msg));
+            } catch (Exception ignored) {
+                // не можем показать диалог — молча игнорируем
+            }
+        });
+
+        try {
+            userKey = Prefs.userKey(this);
+            deviceFp = Prefs.deviceFp(this);
+
+            // Фирменный Splash c AlphaAnimation (0,4 c), затем переход к AgeGate/Onboarding/основному экрану.
+            showSplash();
+        } catch (Throwable t) {
+            showFatalDialog(String.valueOf(t != null ? t.getMessage() : "Unknown error"));
+        }
+    }
+
+    /** Аккуратный диалог с текстом ошибки вместо закрытия на рабочий стол. */
+    private void showFatalDialog(String msg) {
+        try {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("⚠️ Произошла ошибка")
+                    .setMessage(msg == null || msg.isEmpty() ? "Неизвестная ошибка. Попробуйте перезапустить приложение." : msg)
+                    .setCancelable(false)
+                    .setPositiveButton("Продолжить", (d, w) -> {
+                        try { buildMain(); } catch (Throwable ignored) { /* не критично */ }
+                    })
+                    .setNegativeButton("Закрыть", (d, w) -> finishAffinity())
+                    .show();
+        } catch (Throwable ignored) {
+            // диалог не показать — завершаем мягко
+        }
     }
 
     private void showSplash() {
         FrameLayout splash = new FrameLayout(this);
         splash.setBackgroundColor(Ui.BG_DEEP);
 
+        // «Логотип»: золотая искра ИИ + название АльтСвязь по центру.
         LinearLayout logoBox = new LinearLayout(this);
         logoBox.setOrientation(LinearLayout.VERTICAL);
         logoBox.setGravity(Gravity.CENTER);
@@ -76,6 +112,7 @@ public class MainActivity extends Activity {
 
         splash.addView(logoBox, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(splash);
 
         AlphaAnimation in = new AlphaAnimation(0f, 1f);
@@ -84,13 +121,16 @@ public class MainActivity extends Activity {
         logoBox.startAnimation(in);
 
         logoBox.postDelayed(() -> runOnUiThread(() -> {
+            // плавный уход сплэша
             AlphaAnimation out = new AlphaAnimation(1f, 0f);
             out.setDuration(250);
             out.setFillAfter(true);
             out.setAnimationListener(new Animation.AnimationListener() {
                 @Override public void onAnimationStart(Animation a) { }
                 @Override public void onAnimationRepeat(Animation a) { }
-                @Override public void onAnimationEnd(Animation a) { nextAfterSplash(); }
+                @Override public void onAnimationEnd(Animation a) {
+                    nextAfterSplash();
+                }
             });
             splash.startAnimation(out);
         }), 400);
@@ -108,6 +148,7 @@ public class MainActivity extends Activity {
     }
 
     private void afterAgeGate() {
+        // Первый вход: экран выбора @username
         if (!Prefs.onboarded(this)) {
             launchOnboarding();
             return;
@@ -130,11 +171,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.setFitsSystemWindows(true);
 
+        // Контент
         FrameLayout content = new FrameLayout(this);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(content, clp);
 
+        // Нижняя навигация
         LinearLayout bottomBar = buildBottomBar();
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 62));
@@ -142,9 +185,25 @@ public class MainActivity extends Activity {
 
         setContentView(root);
 
-        // 3 вкладки: Чаты, ИИ-Напарник, Настройки (без PRO/оплат)
+        // Сборка вкладок строго по флагу RUSTORE_BUILD
+        buildPanels(content);
+    }
+
+    private void buildPanels(FrameLayout content) {
+        panels.clear();
+
+        // 1. Чаты (всегда)
         panels.add(new ChatsPanel(this, userKey, deviceFp));
+
+        // 2. ИИ-Напарник (всегда)
         panels.add(new AIPanel(this, userKey, deviceFp));
+
+        // 3. PRO — ТОЛЬКО в версии с сайта (RUSTORE_BUILD=false)
+        if (!Config.RUSTORE_BUILD) {
+            panels.add(new ProPanel(this, userKey, deviceFp));
+        }
+
+        // последняя: Настройки (всегда)
         panels.add(new SettingsPanel(this, userKey, deviceFp));
 
         for (BasePanel p : panels) {
@@ -166,11 +225,18 @@ public class MainActivity extends Activity {
         bar.setBackgroundColor(Ui.SURF);
         bar.setElevation(Ui.dp(this, 10));
 
-        String[] labels = {"Чаты", "ИИ-Напарник", "Настройки"};
-        int[] iconTypes = {IconView.CHAT, IconView.AI, IconView.SETTINGS};
+        // Метки строго по строению вкладок
+        String[] labels = Config.RUSTORE_BUILD
+                ? new String[]{"Чаты", "ИИ-Напарник", "Настройки"}
+                : new String[]{"Чаты", "ИИ-Напарник", "PRO", "Настройки"};
+        int[] iconTypes = Config.RUSTORE_BUILD
+                ? new int[]{IconView.CHAT, IconView.AI, IconView.SETTINGS}
+                : new int[]{IconView.CHAT, IconView.AI, IconView.CROWN, IconView.SETTINGS};
 
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
+
+            // Ячейка: иконка + подпись, овальная подсветка активной
             LinearLayout cell = new LinearLayout(this);
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setGravity(Gravity.CENTER);
@@ -207,7 +273,10 @@ public class MainActivity extends Activity {
             boolean active = (i == idx);
             tabIcons.get(i).setColor(active ? Ui.GOLD : Ui.TEXT2);
             tabLabels.get(i).setTextColor(active ? Ui.GOLD : Ui.TEXT2);
-            tabCells.get(i).setBackground(active ? Ui.round(this, 0x1AFBBF24, 18) : null);
+            // овальная подсветка активной вкладки
+            tabCells.get(i).setBackground(active
+                    ? Ui.round(this, 0x1AFBBF24, 18)
+                    : null);
         }
         if (idx < panels.size() && panels.get(idx) instanceof AIPanel) {
             ((AIPanel) panels.get(idx)).onResume();
@@ -215,6 +284,10 @@ public class MainActivity extends Activity {
         if (idx < panels.size() && panels.get(idx) instanceof SettingsPanel) {
             ((SettingsPanel) panels.get(idx)).onResume();
         }
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
     @Override

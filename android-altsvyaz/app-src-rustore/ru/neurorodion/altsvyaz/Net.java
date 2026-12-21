@@ -23,7 +23,7 @@ public final class Net {
             String raw = ApiClient.request("POST", endpoint, body, uk, fp);
             final JSONObject o = Json.obj(raw);
             final boolean ok = Json.bool(o, "ok");
-            ((android.app.Activity) context).runOnUiThread(() -> {
+            postToMainThread(context, () -> {
                 if (cb != null) cb.onResult(o, ok);
             });
         }).start();
@@ -36,7 +36,7 @@ public final class Net {
             String raw = ApiClient.request("GET", endpoint, null, uk, fp);
             final JSONObject o = Json.obj(raw);
             final boolean ok = Json.bool(o, "ok");
-            ((android.app.Activity) context).runOnUiThread(() -> {
+            postToMainThread(context, () -> {
                 if (cb != null) cb.onResult(o, ok);
             });
         }).start();
@@ -51,7 +51,7 @@ public final class Net {
             String raw = ApiClient.requestWithOwner("GET", endpoint, null, uk, fp, ownerKey);
             final JSONObject o = Json.obj(raw);
             final boolean ok = Json.bool(o, "ok");
-            ((android.app.Activity) context).runOnUiThread(() -> {
+            postToMainThread(context, () -> {
                 if (cb != null) cb.onResult(o, ok);
             });
         }).start();
@@ -66,9 +66,31 @@ public final class Net {
             String raw = ApiClient.requestWithOwner("POST", endpoint, body, uk, fp, ownerKey);
             final JSONObject o = Json.obj(raw);
             final boolean ok = Json.bool(o, "ok");
-            ((android.app.Activity) context).runOnUiThread(() -> {
+            postToMainThread(context, () -> {
                 if (cb != null) cb.onResult(o, ok);
             });
         }).start();
+    }
+
+    /**
+     * Выполняет колбэк строго в главном потоке, пропуская его, если Activity
+     * уже завершается или уничтожена (защита от утечек и крашей при быстрой
+     * навигации/скрытии окна). Оборачивает в try/catch, чтобы никакая ошибка
+     * колбэка не вылетела в фоновый поток.
+     */
+    private static void postToMainThread(final Context context, final Runnable r) {
+        try {
+            final android.app.Activity a = (android.app.Activity) context;
+            if (a.isFinishing() || a.isDestroyed()) return;
+            a.runOnUiThread(() -> {
+                try {
+                    if (r != null) r.run();
+                } catch (Throwable ignored) {
+                    // ошибка внутри колбэка UI не должна ронять приложение
+                }
+            });
+        } catch (Throwable ignored) {
+            // контекст не Activity или недоступен — пропускаем
+        }
     }
 }

@@ -104,6 +104,21 @@ OWNER_KEY = os.environ.get("OWNER_KEY", "PULSE-OWNER-498325143").strip()
 AUTH_BOT_KEY = os.environ.get("AUTH_BOT_KEY", "altsvyaz-max-auth-2026").strip()
 AUTH_CODE_TTL_MIN = int(os.environ.get("AUTH_CODE_TTL_MIN", "10") or 10)
 
+# Регистрация/вход по Email или @username и паролю (PBKDF2-SHA256).
+# Бан IP на 15 минут после 5 неверных попыток пароля.
+PASSWORD_MAX_ATTEMPTS = int(os.environ.get("PASSWORD_MAX_ATTEMPTS", "5") or 5)
+PASSWORD_BAN_MINUTES = int(os.environ.get("PASSWORD_BAN_MINUTES", "15") or 15)
+SESSION_DAYS = int(os.environ.get("SESSION_DAYS", "90") or 90)
+PBKDF2_ITERATIONS = int(os.environ.get("PBKDF2_ITERATIONS", "200000") or 200000)
+
+# Анти-DDoS in-memory щит (до обращения к SQLite): временный бан IP на 30 минут
+# при >60 запросов с одного адреса за 10 секунд.
+DDOS_WINDOW_SEC = int(os.environ.get("DDOS_WINDOW_SEC", "10") or 10)
+DDOS_MAX_REQUESTS = int(os.environ.get("DDOS_MAX_REQUESTS", "60") or 60)
+DDOS_BAN_MINUTES = int(os.environ.get("DDOS_BAN_MINUTES", "30") or 30)
+# Анти-флуд в общем чате: не чаще 1 сообщения в 2 секунды.
+CHAT_MIN_INTERVAL_SEC = float(os.environ.get("CHAT_MIN_INTERVAL_SEC", "2.0") or 2.0)
+
 # Суточный предохранитель расходов на платные (Polza) запросы в рублях.
 DAILY_BUDGET_RUB = int(os.environ.get("DAILY_BUDGET_RUB", "15") or 15)
 NEWBIE_FREE_REQUESTS = int(os.environ.get("NEWBIE_FREE_REQUESTS", "10") or 10)
@@ -163,6 +178,11 @@ _DB_LOCK = threading.RLock()
 # In-memory rate limiter.
 _RATE_IP = defaultdict(lambda: deque(maxlen=RATE_MAX_PER_IP))
 _RATE_KEY = defaultdict(lambda: deque(maxlen=RATE_MAX_PER_KEY))
+
+# In-memory анти-DDoS щит (до SQLite) и анти-флуд общего чата.
+_DDOS_IP = defaultdict(lambda: deque(maxlen=DDOS_MAX_REQUESTS + 1))
+_DDOS_BANNED = {}            # ip -> until_epoch
+_CHAT_LAST = defaultdict(float)  # user_key -> last public-chat post epoch
 
 # ---------------------------------------------------------------------------
 # Сеть / отпечаток устройства / идентификация (Server-Authoritative)
@@ -285,6 +305,7 @@ _MIGRATION_COLUMNS = {
         ("password_salt", "TEXT"),
         ("recovery_hint", "TEXT"),
         ("is_banned", "INTEGER DEFAULT 0"),
+        ("email", "TEXT"),
     ],
     "users": [
         ("user_key", "TEXT"),
@@ -578,6 +599,12 @@ def _db_conn():
                 ip_hash TEXT PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0, until TEXT
             )"""
         )
+        # Неверные попытки пароля (бан IP на 15 мин после 5 попыток).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS auth_attempts(
+                ip_hash TEXT PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0, until TEXT
+            )"""
+        )
         # Модерация: жалобы на сообщения (общий чат и личка) → Панель создателя.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS chat_reports(
@@ -630,6 +657,22 @@ def _db_conn():
                 user_key TEXT NOT NULL,
                 created TEXT
             )"""
+        )
+        # Постоянные пользовательские сессии (Email/@username + пароль).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS auth_sessions(
+                token TEXT PRIMARY KEY,
+                user_key TEXT NOT NULL,
+                username TEXT,
+                email TEXT,
+                created TEXT,
+                expires TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
+                ON auth_sessions(user_key)"""
         )
         conn.execute(
             """CREATE TABLE IF NOT EXISTS daily_activated_referrals(
@@ -1463,6 +1506,43 @@ def basename(p):
 # ---------------------------------------------------------------------------
 # Rate limiting и XSS-безопасность
 # ---------------------------------------------------------------------------
+def _ddos_banned_ip(request: web.Request) -> str:
+    """Возвращает сообщение о временном бане или '' если IP чист.
+
+    In-memory анти-DDoS щит: считается число запросов за DDOS_WINDOW_SEC.
+    Если больше DDOS_MAX_REQUESTS — IP банится на DDOS_BAN_MINUTES.
+    Работает до любого обращения к SQLite, без I/O.
+    """
+    ip = _client_ip(request)
+    now = time.time()
+    until = _DDOS_BANNED.get(ip)
+    if until is not None:
+        if now < until:
+            return "Слишком много запросов. Подождите несколько минут."
+        _DDOS_BANNED.pop(ip, None)
+    dq = _DDOS_IP[ip]
+    while dq and now - dq[0] > DDOS_WINDOW_SEC:
+        dq.popleft()
+    if len(dq) >= DDOS_MAX_REQUESTS:
+        _DDOS_BANNED[ip] = now + DDOS_BAN_MINUTES * 60
+        return "Слишком много запросов. IP временно заблокирован."
+    dq.append(now)
+    return ""
+
+
+def _record_chat_flood(user_key: str) -> bool:
+    """True — разрешено отправить сообщение; False — слишком часто (флуд).
+
+    Анти-флуд общего чата: не чаще 1 сообщения в CHAT_MIN_INTERVAL_SEC.
+    """
+    now = time.time()
+    last = _CHAT_LAST.get(user_key, 0.0)
+    if now - last < CHAT_MIN_INTERVAL_SEC:
+        return False
+    _CHAT_LAST[user_key] = now
+    return True
+
+
 def _rate_limited(request: web.Request) -> str:
     now = time.time()
     ip = _client_ip(request)
@@ -1988,6 +2068,9 @@ async def api_chat_public_post(request):
     text = (body.get("text") or "").strip()
     if not text or len(text) > 3000:
         return web.json_response({"ok": False, "error": "Пустое или слишком длинное сообщение"}, status=400)
+    # Анти-флуд общего чата: не чаще 1 сообщения в CHAT_MIN_INTERVAL_SEC.
+    if not _record_chat_flood(user_key):
+        return web.json_response({"ok": False, "error": "Слишком часто. Подождите пару секунд."}, status=429)
     msg = _send_msg(user_key, None, text)
     if not msg:
         return web.json_response({"ok": False, "error": "Некорректное сообщение"}, status=400)
@@ -2138,6 +2221,104 @@ async def api_admin_support_answer(request):
 
 
 # ---------------------------------------------------------------------------
+# Регистрация и вход по Email / @username и паролю (PBKDF2-SHA256)
+# ---------------------------------------------------------------------------
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _gen_password_salt() -> str:
+    return uuid.uuid4().hex
+
+
+def _hash_password(password: str, salt: str) -> str:
+    """PBKDF2-SHA256 с случайной солью. Возвращает hex-строку hash."""
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS
+    )
+    return dk.hex()
+
+
+def _gen_session_token() -> str:
+    return uuid.uuid4().hex + uuid.uuid4().hex
+
+
+def _issue_session(user_key: str, username: str, email: str) -> str:
+    token = _gen_session_token()
+    conn = _db_conn()
+    conn.execute(
+        "INSERT INTO auth_sessions(token,user_key,username,email,created,expires,revoked) "
+        "VALUES(?,?,?,?,?,?,0)",
+        (token, user_key, username or "", email or "",
+         datetime.now().isoformat(),
+         (datetime.now() + timedelta(days=SESSION_DAYS)).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    return token
+
+
+def _login_attempt_banned(request) -> bool:
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    row = conn.execute("SELECT until FROM auth_attempts WHERE ip_hash=?", (ip_hash,)).fetchone()
+    conn.close()
+    if not row or not row["until"]:
+        return False
+    try:
+        return datetime.now() < datetime.fromisoformat(row["until"])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _record_login_failure(request) -> int:
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    with _DB_LOCK:
+        row = conn.execute("SELECT failed FROM auth_attempts WHERE ip_hash=?", (ip_hash,)).fetchone()
+        failed = (int(row["failed"]) if row else 0) + 1
+        until = (datetime.now() + timedelta(minutes=PASSWORD_BAN_MINUTES)).isoformat()
+        conn.execute(
+            "INSERT INTO auth_attempts(ip_hash,failed,until) VALUES(?,?,?) "
+            "ON CONFLICT(ip_hash) DO UPDATE SET failed=?, until=?",
+            (ip_hash, failed, until, failed, until),
+        )
+        conn.commit()
+        conn.close()
+    return failed
+
+
+def _clear_login_failures(request):
+    ip_hash = _ip_hash(_client_ip(request))
+    conn = _db_conn()
+    conn.execute("DELETE FROM auth_attempts WHERE ip_hash=?", (ip_hash,))
+    conn.commit()
+    conn.close()
+
+
+def _profile_payload(conn, user_key):
+    """Безопасное публичное представление профиля для клиента."""
+    profile = _ensure_profile(conn, user_key)
+    username = profile["username"] or ""
+    display = profile["display_name"] or profile["nickname"] or username
+    is_pro = False
+    if username:
+        pro = conn.execute(
+            "SELECT is_pro, unlimited_until FROM pro_subscriptions WHERE username=?",
+            (username,),
+        ).fetchone()
+        if pro and pro["is_pro"]:
+            until = pro["unlimited_until"] or ""
+            is_pro = (not until) or (date.fromisoformat(until) >= date.today())
+    return {
+        "user_key": user_key,
+        "username": username,
+        "display_name": display,
+        "email": profile["email"] or "",
+        "is_pro": is_pro,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Бесплатное AUTH-подтверждение входа/регистрации через MAX-бота (Альт ID)
 # ---------------------------------------------------------------------------
 def _auth_key_valid(key: str) -> bool:
@@ -2274,21 +2455,141 @@ async def api_auth_bind(request):
     conn.commit()
     conn.close()
     return web.json_response({"ok": True, "note": "Привязка сохранена"})
+
+
+async def api_auth_register(request):
+    """Регистрация: Имя, @username, Email, Пароль. Хеширует пароль PBKDF2-SHA256
+    и сразу выдаёт постоянный session_token."""
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
+    if _login_attempt_banned(request):
+        return web.json_response({"ok": False, "error": "Слишком много попыток. Подождите 15 минут."}, status=403)
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    user_key, _fp, _ip = _resolve_identity(request)
-    text = (body.get("text") or "").strip()
-    if not text or len(text) > 3000:
-        return web.json_response({"ok": False, "error": "Пустое или слишком длинное сообщение"}, status=400)
-    msg = _send_msg(user_key, None, text)
-    if not msg:
-        return web.json_response({"ok": False, "error": "Некорректное сообщение"}, status=400)
-    return web.json_response({"ok": True, "message": msg})
+    user_key, _fp, ip_hash = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+
+    name = (body.get("name") or "").strip()
+    username = (body.get("username") or "").strip().lower()
+    email = (body.get("email") or "").strip().lower()
+    password = body.get("password") or ""
+
+    if not name:
+        return web.json_response({"ok": False, "error": "Введите имя"}, status=400)
+    if not _username_valid(username):
+        return web.json_response({"ok": False, "error": "Некорректный @username (4–20, a-z0-9_)"}, status=400)
+    if not _EMAIL_RE.match(email):
+        return web.json_response({"ok": False, "error": "Некорректный email"}, status=400)
+    if len(password) < 6:
+        return web.json_response({"ok": False, "error": "Пароль минимум 6 символов"}, status=400)
+
+    conn = _db_conn()
+    # Проверки на занятость.
+    taken = conn.execute("SELECT 1 FROM chat_profiles WHERE username=?", (username,)).fetchone()
+    if taken:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Этот @username уже занят"}, status=400)
+    email_taken = conn.execute("SELECT 1 FROM chat_profiles WHERE email=?", (email,)).fetchone()
+    if email_taken:
+        conn.close()
+        return web.json_response({"ok": False, "error": "Этот email уже зарегистрирован"}, status=400)
+
+    salt = _gen_password_salt()
+    p_hash = _hash_password(password, salt)
+    with _DB_LOCK:
+        _ensure_profile(conn, user_key)
+        conn.execute(
+            "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
+            "password_hash=?, password_salt=? WHERE user_key=?",
+            (username, name, name, email, p_hash, salt, user_key),
+        )
+        conn.commit()
+    conn.close()
+
+    token = _issue_session(user_key, username, email)
+    _log_activity("register", username, name, "Регистрация по Email/паролю", ip_hash=ip_hash, ref="auth")
+    _clear_login_failures(request)
+    return web.json_response({
+        "ok": True,
+        "session_token": token,
+        "user_key": user_key,
+        "username": username,
+        "display_name": name,
+        "email": email,
+        "is_pro": False,
+        "note": "Аккаунт создан",
+    })
+
+
+async def api_auth_login(request):
+    """Вход по Email или @username + паролю. Бан IP на 15 минут после
+    PASSWORD_MAX_ATTEMPTS неверных попыток."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    if _login_attempt_banned(request):
+        return web.json_response({"ok": False, "error": "Слишком много неверных попыток. Подождите 15 минут."}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, ip_hash = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+
+    login = (body.get("login") or "").strip().lower()
+    password = body.get("password") or ""
+    if not login or not password:
+        return web.json_response({"ok": False, "error": "Введите логин и пароль"}, status=400)
+
+    conn = _db_conn()
+    if "@" in login:
+        row = conn.execute(
+            "SELECT * FROM chat_profiles WHERE email=?", (login,)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM chat_profiles WHERE username=?", (login,)
+        ).fetchone()
+    conn.close()
+
+    if not row:
+        failed = _record_login_failure(request)
+        if failed >= PASSWORD_MAX_ATTEMPTS:
+            return web.json_response({"ok": False, "error": "IP заблокирован на 15 минут"}, status=403)
+        return web.json_response({"ok": False, "error": "Аккаунт не найден"}, status=400)
+
+    profile_user_key = row["user_key"]
+    r_hash = row["password_hash"] or ""
+    r_salt = row["password_salt"] or ""
+    if not r_hash or not r_salt:
+        return web.json_response({"ok": False, "error": "У этого аккаунта нет пароля. Создайте новый."}, status=400)
+
+    # Постоянная проверка хеша пароля.
+    if not hmac.compare_digest(_hash_password(password, r_salt), r_hash):
+        failed = _record_login_failure(request)
+        if failed >= PASSWORD_MAX_ATTEMPTS:
+            return web.json_response({"ok": False, "error": "Слишком много неверных попыток. IP заблокирован на 15 минут."}, status=403)
+        return web.json_response({"ok": False, "error": "Неверный пароль"}, status=400)
+
+    _clear_login_failures(request)
+
+    # Сессия выдаётся от имени найденного профиля (не от текущего устройства).
+    token = _issue_session(profile_user_key, row["username"] or "", row["email"] or "")
+    payload = _profile_payload(_db_conn(), profile_user_key)
+    conn = _db_conn()
+    _ensure_profile(conn, profile_user_key)
+    payload["session_token"] = token
+    payload["ok"] = True
+    payload["note"] = "Вход выполнен"
+    conn.close()
+    _log_activity("login", row["username"] or "", payload["display_name"], "Вход по Email/паролю",
+                  ip_hash=ip_hash, ref="auth")
+    return web.json_response(payload)
 
 
 async def api_chat_public_get(request):
@@ -2587,6 +2888,10 @@ async def _cors_middleware(request, handler):
         # Любой preflight-запрос отвечаем 200 OK с полным набором CORS-заголовков,
         # чтобы браузеры и приложения не видели «Failed to fetch».
         return web.Response(status=200, headers=_cors_headers(request))
+    # Быстрый in-memory анти-DDoS щит: выполняется до любого обращения к SQLite.
+    shield = _ddos_banned_ip(request)
+    if shield:
+        return web.json_response({"ok": False, "error": shield}, status=429)
     response = await handler(request)
     for k, v in _cors_headers(request).items():
         response.headers[k] = v
@@ -2620,7 +2925,7 @@ def _cors_headers(request):
     return {
         "Access-Control-Allow-Origin": allow,
         "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, Authorization",
+        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, X-Session-Token, Authorization",
         "Access-Control-Allow-Credentials": "false" if allow == "*" else "true",
     }
 
@@ -2881,6 +3186,9 @@ def _make_app():
     app.router.add_post("/api/auth/confirm", api_auth_confirm)
     app.router.add_get("/api/auth/bot/fetch", api_auth_bot_fetch)
     app.router.add_post("/api/auth/bind", api_auth_bind)
+    # Регистрация и вход по Email / @username и паролю
+    app.router.add_post("/api/auth/register", api_auth_register)
+    app.router.add_post("/api/auth/login", api_auth_login)
     # АльтСвязь: @username / PRO / Панель создателя
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)

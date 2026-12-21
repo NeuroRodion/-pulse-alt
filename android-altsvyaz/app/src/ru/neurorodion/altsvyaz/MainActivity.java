@@ -41,11 +41,43 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        userKey = Prefs.userKey(this);
-        deviceFp = Prefs.deviceFp(this);
+        // Глобальный перехватчик исключений: при любой непредвиденной ошибке
+        // не закрываем приложение на рабочий стол, а показываем аккуратный диалог.
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                final String msg = String.valueOf(throwable != null ? throwable.getMessage() : "Unknown error");
+                runOnUiThread(() -> showFatalDialog(msg));
+            } catch (Exception ignored) {
+                // не можем показать диалог — молча игнорируем
+            }
+        });
 
-        // Фирменный Splash c AlphaAnimation (0,4 c), затем переход к AgeGate/Onboarding/основному экрану.
-        showSplash();
+        try {
+            userKey = Prefs.userKey(this);
+            deviceFp = Prefs.deviceFp(this);
+
+            // Фирменный Splash c AlphaAnimation (0,4 c), затем переход к AgeGate/Onboarding/основному экрану.
+            showSplash();
+        } catch (Throwable t) {
+            showFatalDialog(String.valueOf(t != null ? t.getMessage() : "Unknown error"));
+        }
+    }
+
+    /** Аккуратный диалог с текстом ошибки вместо закрытия на рабочий стол. */
+    private void showFatalDialog(String msg) {
+        try {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("⚠️ Произошла ошибка")
+                    .setMessage(msg == null || msg.isEmpty() ? "Неизвестная ошибка. Попробуйте перезапустить приложение." : msg)
+                    .setCancelable(false)
+                    .setPositiveButton("Продолжить", (d, w) -> {
+                        try { buildMain(); } catch (Throwable ignored) { /* не критично */ }
+                    })
+                    .setNegativeButton("Закрыть", (d, w) -> finishAffinity())
+                    .show();
+        } catch (Throwable ignored) {
+            // диалог не показать — завершаем мягко
+        }
     }
 
     private void showSplash() {

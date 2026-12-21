@@ -209,22 +209,35 @@ public class SettingsPanel extends BasePanel {
 
         // Лимиты и статус профиля
         if (Config.RUSTORE_BUILD) {
-            // RuStore: без упоминаний PRO и платных кредитов — только суточная норма
+            // RuStore: нейтральный статус без упоминаний PRO и оплат —
+            // «Стандарт» / «Расширенный» по полю is_pro с сервера, без кнопок и цен.
             limitArea.removeAllViews();
-            Net.get(appCtx, "/api/limits", (o2, ok2) -> {
-                if (ok2) {
-                    JSONObject usage = o2.optJSONObject("usage");
-                    if (usage != null) {
-                        TextView lim = new TextView(ctx);
-                        lim.setText(
-                                "Свободные запросы: " + usage.optInt("bonus_requests", 0) +
-                                "  ·  Сегодня: " + usage.optInt("daily_requests", 0));
-                        lim.setTextSize(12.5f);
-                        lim.setTextColor(Ui.TEXT3);
-                        lim.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,6), Ui.dp(ctx,16), Ui.dp(ctx,12));
-                        limitArea.addView(lim);
+            Net.get(appCtx, "/api/pro/status", (o, ok) -> {
+                boolean isPro = false;
+                JSONObject pro = o.optJSONObject("pro");
+                if (pro != null) isPro = Json.bool(pro, "is_pro");
+                TextView st = new TextView(ctx);
+                st.setText(isPro ? "Статус: Расширенный" : "Статус: Стандарт");
+                st.setTextSize(14);
+                st.setTextColor(isPro ? Ui.GOLD : Ui.TEXT2);
+                st.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,4), Ui.dp(ctx,16), Ui.dp(ctx,2));
+                limitArea.addView(st);
+
+                Net.get(appCtx, "/api/limits", (o2, ok2) -> {
+                    if (ok2) {
+                        JSONObject usage = o2.optJSONObject("usage");
+                        if (usage != null) {
+                            TextView lim = new TextView(ctx);
+                            lim.setText(
+                                    "Свободные запросы: " + usage.optInt("bonus_requests", 0) +
+                                    "  ·  Сегодня: " + usage.optInt("daily_requests", 0));
+                            lim.setTextSize(12.5f);
+                            lim.setTextColor(Ui.TEXT3);
+                            lim.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,6), Ui.dp(ctx,16), Ui.dp(ctx,12));
+                            limitArea.addView(lim);
+                        }
                     }
-                }
+                });
             });
             return;
         }

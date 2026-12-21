@@ -18,6 +18,9 @@ public final class Prefs {
     private static final String KEY_ONBOARDED = "onboarded";
     private static final String KEY_AGE_OK = "age_ok";
     private static final String KEY_AUTH_VERIFIED = "auth_verified";
+    private static final String KEY_EMAIL = "email";
+    private static final String KEY_SESSION_TOKEN = "session_token";
+    private static final String KEY_PROFILE_IS_PRO = "profile_is_pro";
 
     private Prefs() {}
 
@@ -83,5 +86,29 @@ public final class Prefs {
 
     public static void setAuthVerified(Context c, boolean v) {
         sp(c).edit().putBoolean(KEY_AUTH_VERIFIED, v).apply();
+    }
+
+    public static String email(Context c) {
+        return sp(c).getString(KEY_EMAIL, "");
+    }
+
+    public static void setEmail(Context c, String e) {
+        sp(c).edit().putString(KEY_EMAIL, e == null ? "" : e).apply();
+    }
+
+    public static String sessionToken(Context c) {
+        return sp(c).getString(KEY_SESSION_TOKEN, "");
+    }
+
+    public static void setSessionToken(Context c, String t) {
+        sp(c).edit().putString(KEY_SESSION_TOKEN, t == null ? "" : t).apply();
+    }
+
+    public static boolean profileIsPro(Context c) {
+        return sp(c).getBoolean(KEY_PROFILE_IS_PRO, false);
+    }
+
+    public static void setProfileIsPro(Context c, boolean v) {
+        sp(c).edit().putBoolean(KEY_PROFILE_IS_PRO, v).apply();
     }
 }
