@@ -70,7 +70,7 @@ public class SettingsPanel extends BasePanel {
         avatar.setGravity(Gravity.CENTER);
         int avSz = Ui.dp(ctx, 84);
         avatar.setLayoutParams(new LinearLayout.LayoutParams(avSz, avSz));
-        inner.addView(avatar);
+        header.addView(avatar);
 
         // имя
         displayNameTv = new TextView(ctx);
