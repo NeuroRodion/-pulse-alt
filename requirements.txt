@@ -1,4 +1,4 @@
-aiohttp
+﻿aiohttp
 httpx
 python-dotenv
-Pillow
+cryptography>=42.0
