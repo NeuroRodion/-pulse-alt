@@ -43,6 +43,7 @@ Server-Authoritative. Все счётчики запросов, остаток �
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -306,6 +307,12 @@ _MIGRATION_COLUMNS = {
         ("recovery_hint", "TEXT"),
         ("is_banned", "INTEGER DEFAULT 0"),
         ("email", "TEXT"),
+        ("avatar_b64", "TEXT"),
+    ],
+    # Официальный канал обновлений «СфераЧат · Новости».
+    "official_posts": [
+        ("text", "TEXT"),
+        ("created_at", "INTEGER DEFAULT 0"),
     ],
     "users": [
         ("user_key", "TEXT"),
@@ -677,6 +684,14 @@ def _db_conn():
         conn.execute(
             """CREATE TABLE IF NOT EXISTS daily_activated_referrals(
                 day TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        # Официальный канал обновлений «СфераЧат · Новости».
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS official_posts(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT,
+                created_at INTEGER DEFAULT 0
             )"""
         )
         # Автомиграция старой базы Bothost: добавление недостающих колонок.
@@ -2909,6 +2924,144 @@ async def api_dm_get(request):
 
 
 # ---------------------------------------------------------------------------
+# Официальный канал «СфераЧат · Новости»
+# ---------------------------------------------------------------------------
+def _can_publish_channel(request) -> bool:
+    """Официальный канал может вести только создатель.
+
+    Доступ открыт тремя способами:
+      * мастер-ключ (X-Owner-Key, активированный ранее либо в этом запросе);
+      * аккаунты создателя rodion_dev / rod_2027 (по @username профиля запроса).
+    """
+    if _is_owner_for(request):
+        return True
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key and user_key != "guest":
+        conn = _db_conn()
+        try:
+            row = conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row and row["username"]:
+            if row["username"] in ("rodion_dev", "rod_2027"):
+                return True
+    return False
+
+
+async def api_channel_posts_get(request):
+    """Лента официального канала (от нового к старому).
+
+    При пустой таблице автоматически создаёт приветственный пост от создателя.
+    """
+    conn = _db_conn()
+    try:
+        count = conn.execute("SELECT COUNT(*) AS c FROM official_posts").fetchone()["c"]
+        if count == 0:
+            welcome = ("Добро пожаловать в официальный канал «СфераЧат · Новости»! "
+                       "Здесь создатель СфераЧат публикует новости о выходах обновлений.")
+            conn.execute(
+                "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
+                (welcome, int(time.time() * 1000)),
+            )
+            conn.commit()
+        rows = conn.execute(
+            "SELECT id,text,created_at FROM official_posts ORDER BY id DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+    out = [{
+        "id": r["id"],
+        "text": html_escape(r["text"] or ""),
+        "created_at": int(r["created_at"] or 0),
+    } for r in rows]
+    return web.json_response({"ok": True, "posts": out})
+
+
+async def api_channel_posts_post(request):
+    """Публикация нового поста о выходе обновлений. Только для создателя.
+
+    Проверка: мастер-ключ (X-Owner-Key, активированный ранее или в этом
+    запросе) или аккаунты rodion_dev / rod_2027. Остальным — 403.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    text = (body.get("text") or "").strip()
+    if not text:
+        return web.json_response({"ok": False, "error": "Пустой текст поста"}, status=400)
+    if len(text) > 3000:
+        return web.json_response({"ok": False, "error": "Пост слишком длинный (макс. 3000 символов)"}, status=400)
+
+    # Принимаем мастер-ключ в теле (как в /api/set_owner_key) или заголовком.
+    master_key = (body.get("owner_key") or (request.headers.get("X-Owner-Key") or "")).strip()
+    if master_key and OWNER_KEY and hmac.compare_digest(master_key, OWNER_KEY):
+        _set_owner_flag(True)
+    if not _can_publish_channel(request):
+        return web.json_response(
+            {"ok": False, "error": "Публиковать новости может только создатель СфераЧат"}, status=403)
+
+    conn = _db_conn()
+    try:
+        conn.execute(
+            "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
+            (text, int(time.time() * 1000)),
+        )
+        conn.commit()
+        post_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "post": {"id": post_id, "text": html_escape(text),
+                                                   "created_at": int(time.time() * 1000)}})
+
+
+async def api_chat_profile_avatar(request):
+    """Загрузка фото-аватарки текущего пользователя (JPEG base64, до 512 КБ).
+
+    Сохраняется в колонку avatar_b64 таблицы chat_profiles (с автомиграцией).
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    b64 = (body.get("avatar") or "").strip()
+    if not b64:
+        return web.json_response({"ok": False, "error": "Нет данных фото"}, status=400)
+    # Возможно "data:<mime>;base64,..." префикс — отрезаем при наличии.
+    if b64.startswith("data:") and "," in b64:
+        _, _, b64 = b64.partition(",")
+        b64 = b64.strip()
+    if len(b64) > 512 * 1024 + 2048:  # допустимая доп. битность base64 к 512 КБ
+        return web.json_response({"ok": False, "error": "Фото слишком большое (макс. 512 КБ)"}, status=413)
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректные данные фото"}, status=400)
+    if len(raw) > 512 * 1024:
+        return web.json_response({"ok": False, "error": "Фото слишком большое (макс. 512 КБ)"}, status=413)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        _run_migrations(conn)
+        conn.execute("UPDATE chat_profiles SET avatar_b64=? WHERE user_key=?", (raw, user_key))
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "note": "Аватар обновлён"})
+
+
+# ---------------------------------------------------------------------------
 # Отзывы
 # ---------------------------------------------------------------------------
 _SEED_REVIEWS = [
@@ -3336,11 +3489,15 @@ def _make_app():
     # АльтСвязь: @username / PRO / Панель создателя
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)
+    app.router.add_post("/api/chat/profile/avatar", api_chat_profile_avatar)
     app.router.add_get("/api/pro/status", api_pro_status)
     app.router.add_post("/api/pro/pay", api_pro_pay)
     app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
     app.router.add_get("/api/admin/activity", api_admin_activity)
     app.router.add_post("/api/admin/moderate", api_admin_moderate)
+    # Официальный канал «СфераЧат · Новости»
+    app.router.add_get("/api/channel/posts", api_channel_posts_get)
+    app.router.add_post("/api/channel/posts", api_channel_posts_post)
     # Отзывы
     app.router.add_get("/api/reviews", api_reviews_get)
     app.router.add_post("/api/reviews", api_reviews_post)

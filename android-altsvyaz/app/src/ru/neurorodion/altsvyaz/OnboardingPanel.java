@@ -59,7 +59,7 @@ public class OnboardingPanel extends BasePanel {
         logoRow.addView(logoMark);
         logoMark.setPadding(0, 0, Ui.dp(ctx,8), 0);
         TextView brand = new TextView(ctx);
-        brand.setText("АльтСвязь");
+        brand.setText("СфераЧат");
         brand.setTextSize(26);
         brand.setTextColor(Ui.TEXT1);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
@@ -68,7 +68,7 @@ public class OnboardingPanel extends BasePanel {
 
         // Заголовок и подзаголовок
         TextView title = new TextView(ctx);
-        title.setText("Вход в АльтСвязь");
+        title.setText("Вход в СфераЧат");
         title.setTextSize(22);
         title.setTextColor(Ui.TEXT1);
         title.setTypeface(Typeface.DEFAULT_BOLD);

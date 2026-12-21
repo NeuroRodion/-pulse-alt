@@ -5,12 +5,24 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -19,14 +31,18 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+
 /**
- * Вкладка «Настройки» (карточный стиль, как в Truba):
- * сверху — крупный градиентный аватар с инициалами, имя, сине-голубая капсула
- * @username и кнопка копирования ссылки-приглашения.
- * Ниже — сгруппированные скруглённые блоки-карточки меню со стрелочками ›:
- *   ⚡ Лимиты и статус профиля · 📲 Подтвердить вход через MAX
- *   🛟 Сообщить о проблеме (Поддержка) · ℹ️ О приложении (16+ · правила и политика)
- *   👑 Панель создателя
+ * Вкладка «Настройки» (строгий карточный стиль уровня Truba):
+ * сверху — круглый аватар (фото из галереи или инициалы), имя, сине-голубая
+ * капсула @username и кнопка копирования ссылки-приглашения.
+ * Ниже — сгруппированные скруглённые блоки-карточки меню с однотонными
+ * векторными контурными иконками и стрелочками ›:
+ *   Лимиты и статус профиля · Подтвердить вход через MAX
+ *   Сообщить о проблеме (Поддержка) · О приложении (16+ · правила и политика)
+ *   Панель создателя · Выйти из аккаунта
  */
 public class SettingsPanel extends BasePanel {
 
@@ -37,7 +53,11 @@ public class SettingsPanel extends BasePanel {
     private LinearLayout limitArea;
     private TextView usernameCapsule;
     private TextView displayNameTv;
-    private TextView avatar;   // круглый градиентный аватар с инициалами
+    private ImageView avatar;   // круглый аватар: фото или градиент с инициалами
+    private static final int GRAY_TEXT = 0xFF4B5563;   // #4B5563
+    private static final int RED_TEXT  = 0xFFEF4444;   // #EF4444
+    private static final int ACCENT    = 0xFF2563EB;   // #2563EB
+    private static final int AVATAR_PICK_REQ = 2001;
 
     public SettingsPanel(Context context, String userKey, String deviceFp) {
         super(context);
@@ -63,15 +83,25 @@ public class SettingsPanel extends BasePanel {
         header.setGravity(Gravity.CENTER_HORIZONTAL);
         header.setPadding(0, 0, 0, Ui.dp(ctx,18));
 
-        // Крупный круглый градиентный аватар (84dp) с инициалами
-        avatar = new TextView(ctx);
-        avatar.setTextSize(32);
-        avatar.setTextColor(Ui.WHITE);
-        avatar.setTypeface(Typeface.DEFAULT_BOLD);
-        avatar.setGravity(Gravity.CENTER);
+        // Крупный круглый градиентный аватар (84dp): фото или инициалы.
+        avatar = new ImageView(ctx);
+        avatar.setAdjustViewBounds(true);
+        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         int avSz = Ui.dp(ctx, 84);
-        avatar.setLayoutParams(new LinearLayout.LayoutParams(avSz, avSz));
+        LinearLayout.LayoutParams avlp = new LinearLayout.LayoutParams(avSz, avSz);
+        avatar.setLayoutParams(avlp);
+        avatar.setClickable(true);
+        avatar.setFocusable(false);
+        avatar.setOnClickListener(v -> pickAvatar());
         header.addView(avatar);
+
+        // Кнопка «Изменить фото»
+        TextView changePhoto = Ui.pill(ctx, "Изменить фото", Ui.SURF2, GRAY_TEXT, 999, 12, false);
+        changePhoto.setOnClickListener(v -> pickAvatar());
+        LinearLayout.LayoutParams cplp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cplp.setMargins(0, Ui.dp(ctx,8), 0, 0);
+        header.addView(changePhoto, cplp);
 
         // имя
         displayNameTv = new TextView(ctx);
@@ -96,7 +126,7 @@ public class SettingsPanel extends BasePanel {
         header.addView(usernameCapsule, capLp);
 
         // кнопка копирования ссылки-приглашения
-        TextView copyBtn = Ui.pill(ctx, "🔗 Копировать ссылку-приглашение",
+        TextView copyBtn = Ui.pill(ctx, "Копировать ссылку-приглашение",
                 Ui.SURF2, Ui.TEXT1, 999, 13, true);
         copyBtn.setOnClickListener(v -> copyInvite());
         LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
@@ -105,48 +135,61 @@ public class SettingsPanel extends BasePanel {
         header.addView(copyBtn, copyLp);
         inner.addView(header);
 
-        // ---- Карточка 1: Лимиты + Подтверждение MAX ----
+        // ---- Карточка: Лимиты и статус профиля ----
         LinearLayout card1 = card();
-        card1.addView(cardTitle("⚡ Лимиты и статус профиля"));
+        card1.addView(iconCardTitle(IconView.SHIELD, "Лимиты и статус профиля"));
         limitArea = new LinearLayout(ctx);
         limitArea.setOrientation(LinearLayout.VERTICAL);
         card1.addView(limitArea);
         inner.addView(card1);
 
         card1 = card();
-        card1.addView(cardRow("📲 Подтвердить вход через MAX",
-                "защита аккаунта / Альт ID", this::startMaxAuth));
+        card1.addView(iconCardRow(IconView.CAMERA, "Подтвердить вход через MAX",
+                "защита аккаунта / Сфера ID", this::startMaxAuth));
         inner.addView(card1);
 
-        // ---- Карточка 2: Поддержка + О приложении ----
+        // ---- Карточка: Поддержка + О приложении ----
         LinearLayout card2 = card();
-        card2.addView(cardRow("🛟 Сообщить о проблеме",
+        card2.addView(iconCardRow(IconView.HELP, "Сообщить о проблеме",
                 "Поддержка и помощь", this::openSupport));
         inner.addView(card2);
 
         card2 = card();
-        card2.addView(cardRow("ℹ️ О приложении АльтСвязь",
+        card2.addView(iconCardRow(IconView.INFO, "О приложении СфераЧат",
                 "16+ · Правила и политика", this::openAbout));
         inner.addView(card2);
 
-        // ---- Карточка 3: Панель создателя ----
+        // ---- Карточка: Панель создателя ----
         LinearLayout card3 = card();
-        card3.addView(cardRow("👑 Панель создателя",
+        card3.addView(iconCardRow(IconView.SETTINGS, "Панель создателя",
                 "вход по мастер-ключу", this::showOwnerPrompt));
         inner.addView(card3);
 
-        // ---- Выход из аккаунта ----
-        LinearLayout logoutCard = card();
+        // ---- Выход из аккаунта (белая строка с красным текстом) ----
+        LinearLayout logoutCard = new LinearLayout(ctx);
+        logoutCard.setOrientation(LinearLayout.HORIZONTAL);
+        logoutCard.setGravity(Gravity.CENTER_VERTICAL);
+        logoutCard.setBackground(Ui.round(ctx, Ui.SURF, 18));
+        logoutCard.setElevation(Ui.dp(ctx,2));
+        LinearLayout.LayoutParams lclp = new LinearLayout.LayoutParams(W, H);
+        lclp.setMargins(0, 0, 0, Ui.dp(ctx,14));
+        logoutCard.setLayoutParams(lclp);
+        logoutCard.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,14), Ui.dp(ctx,16), Ui.dp(ctx,14));
+
+        IconView logoutIcon = new IconView(ctx, IconView.LOGOUT, 22);
+        logoutIcon.setColor(RED_TEXT);
+        logoutCard.addView(logoutIcon);
+
         TextView logoutBtn = new TextView(ctx);
         logoutBtn.setText("Выйти из аккаунта");
         logoutBtn.setTextSize(15);
         logoutBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        logoutBtn.setTextColor(0xFFDC2626);
-        logoutBtn.setGravity(Gravity.CENTER);
-        logoutBtn.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,15), Ui.dp(ctx,16), Ui.dp(ctx,15));
+        logoutBtn.setTextColor(RED_TEXT);
+        logoutBtn.setGravity(Gravity.CENTER_VERTICAL);
+        logoutBtn.setPadding(Ui.dp(ctx,12), 0, Ui.dp(ctx,16), 0);
         logoutBtn.setClickable(true);
         logoutBtn.setOnClickListener(v -> confirmLogout());
-        logoutCard.addView(logoutBtn);
+        logoutCard.addView(logoutBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         inner.addView(logoutCard);
 
         scroll.addView(inner, new LinearLayout.LayoutParams(W, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -166,21 +209,33 @@ public class SettingsPanel extends BasePanel {
         return card;
     }
 
-    private TextView cardTitle(String s) {
+    private LinearLayout iconCardTitle(int iconType, String s) {
+        LinearLayout row = Ui.row(ctx);
+        row.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,12), Ui.dp(ctx,16), Ui.dp(ctx,2));
+
+        IconView icon = new IconView(ctx, iconType, 22);
+        icon.setColor(ACCENT);
+        row.addView(icon);
+
         TextView t = new TextView(ctx);
         t.setText(s);
         t.setTextSize(15);
         t.setTextColor(Ui.TEXT1);
         t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,12), Ui.dp(ctx,16), Ui.dp(ctx,2));
-        return t;
+        t.setPadding(Ui.dp(ctx,12), 0, 0, 0);
+        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
     }
 
-    private LinearLayout cardRow(String label, String sub, Runnable onTap) {
+    private LinearLayout iconCardRow(int iconType, String label, String sub, Runnable onTap) {
         LinearLayout row = Ui.row(ctx);
         row.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,13), Ui.dp(ctx,14), Ui.dp(ctx,13));
         row.setClickable(true);
         row.setOnClickListener(v -> { if (onTap != null) onTap.run(); });
+
+        IconView icon = new IconView(ctx, iconType, 22);
+        icon.setColor(GRAY_TEXT);
+        row.addView(icon);
 
         LinearLayout txt = Ui.col(ctx);
         TextView l = new TextView(ctx);
@@ -214,11 +269,7 @@ public class SettingsPanel extends BasePanel {
 
         // Аватар-инициалы
         String initStr = Ui.initials(uname.isEmpty() ? (display.isEmpty() ? "" : display) : uname);
-        if (avatar != null) {
-            int base = Ui.colorFor(uname);
-            avatar.setBackground(Ui.circleGradient(base, Ui.darken(base)));
-            avatar.setText(initStr);
-        }
+        renderAvatar(uname, initStr);
         displayNameTv.setText(display.isEmpty() ? ("@" + uname) : display);
         usernameCapsule.setText("@" + (uname.isEmpty() ? "..." : uname));
 
@@ -458,13 +509,14 @@ public class SettingsPanel extends BasePanel {
         });
     }
 
-    // ---------- ℹ️ О приложении ----------
+    // ---------- О приложении ----------
     private void openAbout() {
         new AlertDialog.Builder(ctx)
-                .setTitle("ℹ️ О приложении АльтСвязь")
-                .setMessage("АльтСвязь · v1.0\n\n"
+                .setTitle("О приложении СфераЧат (16+)")
+                .setMessage("СфераЧат · v1.0\n\n"
                         + "Настоящий нативный Android-мессенджер с ИИ:\n"
                         + "• общение по уникальному @username\n"
+                        + "• официальный канал новостей\n"
                         + "• общий чат сообщества\n"
                         + "• ИИ-напарник с голосовым вводом\n"
                         + "• 100% нативный Java UI · 60 FPS\n\n"
@@ -478,7 +530,7 @@ public class SettingsPanel extends BasePanel {
     private void openPolicy() {
         new AlertDialog.Builder(ctx)
                 .setTitle("Правила и политика")
-                .setMessage("Используя АльтСвязь, вы соглашаетесь:\n\n"
+                .setMessage("Используя СфераЧат, вы соглашаетесь:\n\n"
                         + "• приложению минимум 16 лет\n"
                         + "• не размещать противоправный, спам-контент\n"
                         + "• не нарушать законодательство РФ\n\n"
@@ -603,12 +655,114 @@ public class SettingsPanel extends BasePanel {
     public void refreshProfileUi() {
         String uname = Prefs.username(appCtx);
         String display = Prefs.displayName(appCtx);
-        if (avatar != null) {
-            int base = Ui.colorFor(uname);
-            avatar.setBackground(Ui.circleGradient(base, Ui.darken(base)));
-            avatar.setText(Ui.initials(uname.isEmpty() ? (display.isEmpty() ? "" : display) : uname));
-        }
+        renderAvatar(uname, Ui.initials(uname.isEmpty() ? (display.isEmpty() ? "" : display) : uname));
         displayNameTv.setText(display.isEmpty() ? ("@" + uname) : display);
         usernameCapsule.setText("@" + (uname.isEmpty() ? "..." : uname));
+    }
+
+    // ---------- Аватар (фото из галереи) ----------
+    private Bitmap currentAvatarBitmap = null;
+
+    /** Рисует аватар: фото в круге или крупную букву имени (если фото нет). */
+    private void renderAvatar(String uname, String initStr) {
+        if (avatar == null) return;
+        int szPx = Ui.dp(ctx, 84);
+        if (currentAvatarBitmap != null) {
+            avatar.setImageBitmap(circleCrop(currentAvatarBitmap));
+            avatar.setBackground(null);
+        } else {
+            avatar.setImageBitmap(null);
+            int base = Ui.colorFor(uname);
+            avatar.setBackground(Ui.circleGradient(base, Ui.darken(base)));
+            // наложим крупную букву
+            avatar.setImageBitmap(initialsBitmap(initStr, szPx, base, Ui.darken(base)));
+        }
+    }
+
+    /** Круглая обрезка битмапа. */
+    private Bitmap circleCrop(Bitmap src) {
+        int sz = Math.min(src.getWidth(), src.getHeight());
+        Bitmap out = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        c.drawCircle(sz / 2f, sz / 2f, sz / 2f, p);
+        p.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_IN));
+        Rect srcRect = new Rect((src.getWidth() - sz) / 2, (src.getHeight() - sz) / 2,
+                (src.getWidth() + sz) / 2, (src.getHeight() + sz) / 2);
+        c.drawBitmap(src, srcRect, new Rect(0, 0, sz, sz), p);
+        return out;
+    }
+
+    /** Битмап с крупной буквой имени на градиенте. */
+    private Bitmap initialsBitmap(String text, int sizePx, int colorA, int colorB) {
+        Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        android.graphics.Shader sh = new android.graphics.LinearGradient(0, 0, sizePx, sizePx,
+                colorA, colorB, android.graphics.Shader.TileMode.CLAMP);
+        bg.setShader(sh);
+        c.drawCircle(sizePx / 2f, sizePx / 2f, sizePx / 2f, bg);
+        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        tp.setColor(Color.WHITE);
+        tp.setTypeface(Typeface.DEFAULT_BOLD);
+        String letter = (text == null || text.isEmpty()) ? "С" : text.substring(0, 1).toUpperCase();
+        tp.setTextSize(30f * sizePx / 84f);
+        tp.setTextAlign(Paint.Align.CENTER);
+        Paint.FontMetrics fm = tp.getFontMetrics();
+        float y = sizePx / 2f - (fm.ascent + fm.descent) / 2f;
+        c.drawText(letter, sizePx / 2f, y, tp);
+        return bmp;
+    }
+
+    /** Открывает галерею для выбора фото-аватарки. */
+    private void pickAvatar() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+            intent.setType("image/*");
+            ((android.app.Activity) ctx).startActivityForResult(intent, AVATAR_PICK_REQ);
+        } catch (Exception e) {
+            Toast.makeText(ctx, "Не удалось открыть галерею", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Вызывается из MainActivity.onActivityResult при возврате выбранного фото. */
+    public void onAvatarResult(int resultCode, Intent data) {
+        if (resultCode != android.app.Activity.RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            Uri uri = data.getData();
+            InputStream is = ctx.getContentResolver().openInputStream(uri);
+            Bitmap original = BitmapFactory.decodeStream(is);
+            if (is != null) { try { is.close(); } catch (Exception ignored) { } }
+            if (original == null) { Toast.makeText(ctx, "Не удалось прочитать фото", Toast.LENGTH_SHORT).show(); return; }
+            // Обрезка в круг: берём 256x256 центр.
+            Bitmap cropped = centerSquare(original);
+            if (cropped != original) { original.recycle(); }
+            Bitmap scaled = Bitmap.createScaledBitmap(cropped, 256, 256, true);
+            if (scaled != cropped) { cropped.recycle(); }
+            currentAvatarBitmap = scaled;
+            renderAvatar(Prefs.username(appCtx), "");
+            uploadAvatar(scaled);
+        } catch (Exception e) {
+            Toast.makeText(ctx, "Ошибка обработки фото", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private Bitmap centerSquare(Bitmap src) {
+        int w = src.getWidth(), h = src.getHeight();
+        int side = Math.min(w, h);
+        int left = (w - side) / 2, top = (h - side) / 2;
+        return Bitmap.createBitmap(src, left, top, side, side);
+    }
+
+    /** Сжимает в JPEG 82% и отправляет base64 на сервер. */
+    private void uploadAvatar(Bitmap bmp) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos);
+        byte[] bytes = bos.toByteArray();
+        String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+        Net.post(appCtx, "/api/chat/profile/avatar", Json.makeBody("avatar", b64), (o, ok) -> {
+            if (ok) Toast.makeText(ctx, "Аватар обновлён", Toast.LENGTH_SHORT).show();
+            else Toast.makeText(ctx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
+        });
     }
 }

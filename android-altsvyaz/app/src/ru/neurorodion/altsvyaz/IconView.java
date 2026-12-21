@@ -9,7 +9,7 @@ import android.graphics.drawable.Drawable;
 import android.view.View;
 
 /**
- * Векторная иконка (Canvas/Paint) для нижней навигации «АльтСвязь».
+ * Векторная иконка (Canvas/Paint) для нижней навигации «СфераЧат».
  * Чистые линии вместо эмодзи: чат, ИИ, звёздочка PRO, настройки.
  */
 public class IconView extends View {
@@ -18,6 +18,12 @@ public class IconView extends View {
     public static final int AI      = 1;
     public static final int CROWN   = 2;
     public static final int SETTINGS= 3;
+    public static final int SEARCH  = 4;
+    public static final int INFO    = 5;
+    public static final int HELP    = 6;
+    public static final int SHIELD  = 7;
+    public static final int LOGOUT  = 8;
+    public static final int CAMERA  = 9;
 
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int type;
@@ -118,6 +124,71 @@ public class IconView extends View {
                     c.drawLine(x1, y1, x2, y2, stroke);
                 }
                 c.drawCircle(cx, cy, r * 0.28f, stroke);
+                break;
+            }
+            case SEARCH: {
+                // лупа: окружность + ручка
+                float r = s * 0.6f;
+                c.drawCircle(cx - r * 0.28f, cy - r * 0.28f, r, stroke);
+                float hx = cx - r * 0.28f + r * 0.7071f;
+                float hy = cy - r * 0.28f + r * 0.7071f;
+                c.drawLine(hx, hy, cx + r * 0.95f, cy + r * 0.95f, stroke);
+                break;
+            }
+            case INFO: {
+                // круг с буквой i
+                float r = s * 0.75f;
+                c.drawCircle(cx, cy, r, stroke);
+                c.drawCircle(cx, cy - r * 0.35f, s * 0.09f, stroke);
+                c.drawLine(cx, cy - r * 0.15f, cx, cy + r * 0.5f, stroke);
+                break;
+            }
+            case HELP: {
+                // знак вопроса
+                float r = s * 0.72f;
+                c.drawCircle(cx, cy, r, stroke);
+                c.drawLine(cx - r * 0.4f, cy - r * 0.2f, cx - r * 0.15f, cy - r * 0.5f, stroke);
+                c.drawArc(cx - r * 0.35f, cy - r * 0.85f, cx + r * 0.5f, cy + r * 0.05f, 0, 300, false, stroke);
+                c.drawLine(cx, cy + r * 0.3f, cx, cy + r * 0.5f, stroke);
+                break;
+            }
+            case SHIELD: {
+                // щит с галочкой
+                float r = s * 0.8f;
+                Path sh = new Path();
+                sh.moveTo(cx - r * 0.7f, cy - r * 0.7f);
+                sh.lineTo(cx - r * 0.35f, cy - r * 0.7f);
+                sh.lineTo(cx, cy - r);
+                sh.lineTo(cx + r * 0.35f, cy - r * 0.7f);
+                sh.lineTo(cx + r * 0.7f, cy - r * 0.7f);
+                sh.lineTo(cx + r * 0.7f, cy + r * 0.1f);
+                sh.lineTo(cx, cy + r * 0.8f);
+                sh.lineTo(cx - r * 0.7f, cy + r * 0.1f);
+                sh.close();
+                c.drawPath(sh, stroke);
+                c.drawLine(cx - r * 0.32f, cy - r * 0.1f, cx - r * 0.05f, cy + r * 0.18f, stroke);
+                c.drawLine(cx - r * 0.05f, cy + r * 0.18f, cx + r * 0.38f, cy - r * 0.22f, stroke);
+                break;
+            }
+            case LOGOUT: {
+                // дверь со стрелкой наружу
+                float r = s * 0.8f;
+                c.drawRoundRect(cx - r * 0.7f, cy - r * 0.8f, cx + r * 0.5f, cy + r * 0.8f,
+                        s * 0.12f, s * 0.12f, stroke);
+                c.drawCircle(cx - r * 0.18f, cy, s * 0.1f, stroke);
+                float ax = cx + r * 0.15f;
+                c.drawLine(ax, cy - r * 0.45f, cx + r * 0.7f, cy, stroke);
+                c.drawLine(ax, cy + r * 0.45f, cx + r * 0.7f, cy, stroke);
+                c.drawLine(cx + r * 0.7f, cy, cx + r * 1.05f, cy, stroke);
+                break;
+            }
+            case CAMERA: {
+                // фотоаппарат
+                float r = s * 0.72f;
+                c.drawRoundRect(cx - r, cy - r * 0.62f, cx + r, cy + r * 0.62f,
+                        s * 0.1f, s * 0.1f, stroke);
+                c.drawRect(cx - r * 0.32f, cy - r * 0.95f, cx + r * 0.32f, cy - r * 0.5f, stroke);
+                c.drawCircle(cx, cy + r * 0.1f, r * 0.34f, stroke);
                 break;
             }
         }

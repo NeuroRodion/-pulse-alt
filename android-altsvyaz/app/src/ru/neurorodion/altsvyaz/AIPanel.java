@@ -86,7 +86,7 @@ public class AIPanel extends BasePanel {
         scroll.addView(historyArea, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, params(1f));
 
-        addHistory("АльтСвязь ИИ", "Привет! Я ваш ИИ-напарник. Задайте вопрос или нажмите 🎤.", false);
+        addHistory("СфераЧат ИИ", "Привет! Я ваш ИИ-напарник. Задайте вопрос или нажмите 🎤.", false);
 
         // Ввод + микрофон + отправить
         LinearLayout rowIn = Ui.row(ctx);
@@ -186,9 +186,9 @@ public class AIPanel extends BasePanel {
         Net.post(appCtx, "/api/chat", Json.makeBody2("message", text.trim(), "model", "gigachat"), (o, ok) -> {
             if (ok) {
                 String reply = Json.safeGet(o, "reply");
-                addHistory("АльтСвязь ИИ", reply.isEmpty() ? "(пустой ответ)" : reply, false);
+                addHistory("СфераЧат ИИ", reply.isEmpty() ? "(пустой ответ)" : reply, false);
             } else {
-                addHistory("АльтСвязь ИИ", "Ошибка: " + Json.safeGet(o, "error"), false);
+                addHistory("СфераЧат ИИ", "Ошибка: " + Json.safeGet(o, "error"), false);
             }
         });
     }

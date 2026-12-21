@@ -18,15 +18,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Главная активность «АльтСвязь».
- *
- * Строгое разделение вкладок по флагу CONFIG.RUSTORE_BUILD:
- *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
- *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
- *
- * Фирменный Splash: логотип «АльтСвязь» на светлом фоне с плавным AlphaAnimation.
- * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
- *
+     * Главная активность «СфераЧат».
+     *
+     * Строгое разделение вкладок по флагу CONFIG.RUSTORE_BUILD:
+     *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
+     *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
+     *
+     * Фирменный Splash: логотип «СфераЧат» на светлом фоне с плавным AlphaAnimation.
+     * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
+     *
  * Единый линейный поток UI: весь контент живёт внутри вертикального {@code LinearLayout root},
  * где контент (contentContainer, вес 1f) идёт ПЕРВЫМ, а нижняя навигация — ВТОРОЙ фиксированной
  * высотой 60dp. Возрастной гейт и онбординг вставляются прямо в contentContainer (при скрытой
@@ -83,7 +83,7 @@ public class MainActivity extends Activity {
         FrameLayout splash = new FrameLayout(this);
         splash.setBackgroundColor(Ui.BG_DEEP);
 
-        // «Логотип»: золотая искра ИИ + название АльтСвязь по центру.
+        // «Логотип»: фирменная сфера + название СфераЧат по центру.
         LinearLayout logoBox = new LinearLayout(this);
         logoBox.setOrientation(LinearLayout.VERTICAL);
         logoBox.setGravity(Gravity.CENTER);
@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         logoBox.addView(icon);
 
         TextView name = new TextView(this);
-        name.setText("АльтСвязь");
+        name.setText("СфераЧат");
         name.setTextSize(30);
         name.setTextColor(Ui.TEXT1);
         name.setTypeface(Typeface.DEFAULT_BOLD);
@@ -392,6 +392,15 @@ public class MainActivity extends Activity {
             ((AIPanel) panels.get(1)).onVoiceResult(resultCode, data);
         } else if (requestCode == 1002 && panels.size() > 0 && panels.get(0) instanceof ChatsPanel) {
             ((ChatsPanel) panels.get(0)).onVoiceResult(resultCode, data);
+        } else if (requestCode == 2001) {
+            // Фото-аватар из галереи → Настройки.
+            boolean found = false;
+            for (BasePanel p : panels) {
+                if (p instanceof SettingsPanel) { ((SettingsPanel) p).onAvatarResult(resultCode, data); found = true; break; }
+            }
+            if (!found && panels.size() > 0 && panels.get(panels.size() - 1) instanceof SettingsPanel) {
+                ((SettingsPanel) panels.get(panels.size() - 1)).onAvatarResult(resultCode, data);
+            }
         }
     }
 

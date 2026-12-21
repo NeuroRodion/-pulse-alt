@@ -38,7 +38,7 @@ public class AgeGatePanel extends BasePanel {
         logoRow.addView(logoMark);
         logoMark.setPadding(0, 0, Ui.dp(ctx,8), 0);
         TextView brand = new TextView(ctx);
-        brand.setText("АльтСвязь");
+        brand.setText("СфераЧат");
         brand.setTextSize(26);
         brand.setTextColor(Ui.TEXT1);
         brand.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -46,7 +46,7 @@ public class AgeGatePanel extends BasePanel {
         root.addView(logoRow);
 
         TextView sub = new TextView(ctx);
-        sub.setText("Для использования АльтСвязь вам должно быть не менее 16 лет.");
+        sub.setText("Для использования СфераЧат вам должно быть не менее 16 лет.");
         sub.setTextSize(15);
         sub.setTextColor(Ui.TEXT2);
         sub.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,14), Ui.dp(ctx,2), Ui.dp(ctx,16));
