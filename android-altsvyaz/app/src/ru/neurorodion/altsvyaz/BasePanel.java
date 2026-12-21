@@ -20,7 +20,7 @@ public abstract class BasePanel {
         this.ctx = context;
         this.root = new LinearLayout(context);
         this.root.setOrientation(LinearLayout.VERTICAL);
-        this.root.setBackgroundColor(0xFF0B1220);
+        this.root.setBackgroundColor(Ui.BG);
     }
 
     public View getView() { return root; }
@@ -52,9 +52,9 @@ public abstract class BasePanel {
         b.setText(label);
         b.setTextSize(15);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(0xFF0B1220);
+        b.setTextColor(Ui.INK);
         b.setGravity(17);
-        b.setBackgroundColor(0xFFFBBF24);
+        b.setBackgroundColor(Ui.GOLD);
         b.setPadding(dp(16), dp(14), dp(16), dp(14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, H);
         lp.setMargins(dp(20), dp(10), dp(20), dp(10));

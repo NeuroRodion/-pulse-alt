@@ -160,8 +160,8 @@ public class ChatsPanel extends BasePanel {
     }
 
     private android.graphics.drawable.Drawable activeBg(int idx) {
-        if (filter == idx) return Ui.roundGradient(ctx, Ui.SAPPHIRE, Ui.CYAN, 24);
-        return Ui.round(ctx, Ui.SURF2, 24);
+        if (filter == idx) return Ui.round(ctx, Ui.SAPPHIRE, 24);
+        return Ui.round(ctx, Ui.SURF3, 24);
     }
 
     private int activeFg(int idx) {
@@ -325,8 +325,9 @@ public class ChatsPanel extends BasePanel {
         TextView b = new TextView(ctx);
         b.setText(label);
         b.setTextSize(17);
+        b.setTextColor(Ui.INK);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(Ui.roundGradient(ctx, Ui.SAPPHIRE, Ui.CYAN, 999));
+        b.setBackground(Ui.round(ctx, Ui.SAPPHIRE, 999));
         int sz = Ui.dp(ctx, 44);
         b.setLayoutParams(new LinearLayout.LayoutParams(sz, sz));
         b.setOnClickListener(v -> onTap.run());
@@ -568,11 +569,12 @@ public class ChatsPanel extends BasePanel {
             LinearLayout.LayoutParams lp;
             int align = isMine ? Gravity.RIGHT : Gravity.LEFT;
             if (isMine) {
-                bubble.setBackground(Ui.roundGradient(ctx, Ui.SAPPHIRE, Ui.CYAN, 16));
+                bubble.setBackground(Ui.round(ctx, Ui.BUBBLE_OUT, 16));
                 bubble.setGravity(Gravity.RIGHT);
                 lp = new LinearLayout.LayoutParams(W, H);
             } else {
-                bubble.setBackground(Ui.round(ctx, Ui.SURF2, 16));
+                bubble.setBackground(Ui.round(ctx, Ui.BUBBLE_IN, 16));
+                bubble.setElevation(Ui.dp(ctx,1));
                 lp = new LinearLayout.LayoutParams(W, H);
             }
             lp.setMargins(isMine ? Ui.dp(ctx,60) : Ui.dp(ctx,12),
@@ -586,7 +588,7 @@ public class ChatsPanel extends BasePanel {
             TextView tv = new TextView(ctx);
             tv.setText(rows[p][1]);
             tv.setTextSize(14);
-            tv.setTextColor(Ui.TEXT1);
+            tv.setTextColor(isMine ? Ui.WHITE : Ui.TEXT1);
             tv.setGravity(Gravity.CENTER_VERTICAL);
             tv.setPadding(isMine ? Ui.dp(ctx,12) : Ui.dp(ctx,12),
                     Ui.dp(ctx,8), Ui.dp(ctx,12), Ui.dp(ctx,8));
@@ -596,7 +598,7 @@ public class ChatsPanel extends BasePanel {
                 TextView whoTv = new TextView(ctx);
                 whoTv.setText(who);
                 whoTv.setTextSize(11);
-                whoTv.setTextColor(isMine ? Ui.GOLD : 0xCAE6F1FF);
+                whoTv.setTextColor(Ui.TEXT2);
                 whoTv.setPadding(isMine ? Ui.dp(ctx,12) : Ui.dp(ctx,12), 0,
                         isMine ? Ui.dp(ctx,12) : Ui.dp(ctx,12), 0);
                 bubble.addView(whoTv, new LinearLayout.LayoutParams(W, H));

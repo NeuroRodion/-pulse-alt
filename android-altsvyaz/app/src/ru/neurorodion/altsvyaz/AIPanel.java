@@ -137,8 +137,9 @@ public class AIPanel extends BasePanel {
         TextView b = new TextView(ctx);
         b.setText(label);
         b.setTextSize(17);
+        b.setTextColor(Ui.INK);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(Ui.roundGradient(ctx, Ui.SAPPHIRE, Ui.CYAN, 999));
+        b.setBackground(Ui.round(ctx, Ui.SAPPHIRE, 999));
         b.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(ctx,44), Ui.dp(ctx,44)));
         b.setOnClickListener(v -> onTap.run());
         return b;
@@ -155,21 +156,22 @@ public class AIPanel extends BasePanel {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Ui.dp(ctx,6), 0, Ui.dp(ctx,6));
         msg.setLayoutParams(lp);
-        msg.setBackground(mine ? Ui.roundGradient(ctx, 0xFF1E2B4D, Ui.SURF3, 18)
-                                : Ui.round(ctx, Ui.SURF2, 18));
+        msg.setBackground(mine ? Ui.round(ctx, Ui.BUBBLE_OUT, 18)
+                                : Ui.round(ctx, Ui.BUBBLE_IN, 18));
+        if (!mine) msg.setElevation(Ui.dp(ctx,1));
         msg.setGravity(mine ? Gravity.RIGHT : Gravity.LEFT);
 
         TextView whoTv = new TextView(ctx);
         whoTv.setText(who);
         whoTv.setTextSize(11.5f);
-        whoTv.setTextColor(mine ? Ui.GOLD : 0x9CE6F1FF);
+        whoTv.setTextColor(mine ? 0xBFE6F1FF : Ui.TEXT2);
         whoTv.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,6), Ui.dp(ctx,12), 0);
         msg.addView(whoTv);
 
         TextView body = new TextView(ctx);
         body.setText(text);
         body.setTextSize(14);
-        body.setTextColor(Ui.TEXT1);
+        body.setTextColor(mine ? Ui.WHITE : Ui.TEXT1);
         body.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,2), Ui.dp(ctx,12), Ui.dp(ctx,8));
         msg.addView(body);
 

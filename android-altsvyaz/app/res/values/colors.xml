@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="sapphire_dark">#0B1220</color>
-    <color name="sapphire_deep">#090D1A</color>
-    <color name="sapphire">#1E40AF</color>
+    <color name="sapphire_dark">#F3F4F6</color>
+    <color name="sapphire_deep">#F3F4F6</color>
+    <color name="sapphire">#2563EB</color>
     <color name="sapphire_light">#3B82F6</color>
-    <color name="gold">#FBBF24</color>
-    <color name="gold_deep">#F59E0B</color>
+    <color name="gold">#2563EB</color>
+    <color name="gold_deep">#1D4ED8</color>
     <color name="white">#FFFFFF</color>
-    <color name="text_secondary">#94A3B8</color>
-    <color name="surface">#101A2E</color>
-    <color name="surface_light">#16233D</color>
-    <color name="success">#34D399</color>
-    <color name="danger">#F87171</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_light">#FFFFFF</color>
+    <color name="success">#22C55E</color>
+    <color name="danger">#EF4444</color>
 </resources>

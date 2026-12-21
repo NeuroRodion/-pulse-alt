@@ -90,7 +90,7 @@ public class MainActivity extends Activity {
         logoBox.setGravity(Gravity.CENTER);
 
         IconView icon = new IconView(this, IconView.AI, 64);
-        icon.setColor(Ui.GOLD);
+        icon.setColor(Ui.SAPPHIRE);
         logoBox.addView(icon);
 
         TextView name = new TextView(this);
@@ -177,6 +177,12 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(content, clp);
 
+        // Тонкий разделитель над нижней панелью
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFFE5E7EB);
+        root.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
         // Нижняя навигация
         LinearLayout bottomBar = buildBottomBar();
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
@@ -223,7 +229,8 @@ public class MainActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(Ui.SURF);
-        bar.setElevation(Ui.dp(this, 10));
+        // тонкая линия-разделитель снизу шапки нижней панели поверх белого фона
+        bar.setElevation(Ui.dp(this, 0));
 
         // Метки строго по строению вкладок
         String[] labels = Config.RUSTORE_BUILD
@@ -273,9 +280,9 @@ public class MainActivity extends Activity {
             boolean active = (i == idx);
             tabIcons.get(i).setColor(active ? Ui.GOLD : Ui.TEXT2);
             tabLabels.get(i).setTextColor(active ? Ui.GOLD : Ui.TEXT2);
-            // овальная подсветка активной вкладки
+            // аккуратная лёгкая подсветка активной вкладки
             tabCells.get(i).setBackground(active
-                    ? Ui.round(this, 0x1AFBBF24, 18)
+                    ? Ui.round(this, 0x142563EB, 18)
                     : null);
         }
         if (idx < panels.size() && panels.get(idx) instanceof AIPanel) {

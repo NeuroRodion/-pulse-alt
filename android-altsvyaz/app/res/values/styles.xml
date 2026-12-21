@@ -3,7 +3,7 @@
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/sapphire_deep</item>
         <item name="android:statusBarColor">@color/sapphire_deep</item>
-        <item name="android:navigationBarColor">@color/sapphire_deep</item>
+        <item name="android:navigationBarColor">@color/sapphire_dark</item>
         <item name="android:colorPrimary">@color/sapphire</item>
         <item name="android:colorAccent">@color/gold</item>
     </style>

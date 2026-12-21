@@ -17,22 +17,25 @@ import android.widget.TextView;
  */
 public final class Ui {
 
-    // Палитра
-    public static final int BG        = 0xFF0B1220;   // фоновый сапфир
-    public static final int BG_DEEP   = 0xFF090D1A;   // более тёмный
-    public static final int SURF      = 0xFF101A2E;   // карточка
-    public static final int SURF2     = 0xFF16233D;   // карточка светлее / поле
-    public static final int SURF3     = 0xFF1E2D4F;   // ховер / активный слой
-    public static final int SAPPHIRE  = 0xFF1E40AF;   // сапфировый
-    public static final int SAPPHIRE_L= 0xFF3B82F6;   // сапфировый светлый
-    public static final int CYAN      = 0xFF06B6D4;   // акцент 2
-    public static final int GOLD      = 0xFFFBBF24;   // золото
-    public static final int GOLD_D    = 0xFFF59E0B;   // золото тёмное
+    // Палитра — строгий светлый мессенджерный стиль (Telegram / Truba / MAX)
+    public static final int BG        = 0xFFF3F4F6;   // светлый системный фон списков/настроек
+    public static final int BG_DEEP   = 0xFFF3F4F6;   // фон сплэша/статус-бара
+    public static final int SURF      = 0xFFFFFFFF;   // карточка / нижняя панель — белые
+    public static final int SURF2     = 0xFFFFFFFF;   // карточка светлее / поле ввода — белые
+    public static final int SURF3     = 0xFFF3F4F6;   // ховер / активный слой — светло-серый
+    public static final int SAPPHIRE  = 0xFF2563EB;   // основной мессенджерный синий
+    public static final int SAPPHIRE_L= 0xFF3B82F6;   // синий светлее
+    public static final int CYAN      = 0xFF1D4ED8;   // синий для глубоких градиентов
+    public static final int GOLD      = 0xFF2563EB;   // акцент (кнопки, активные вкладки) — синий
+    public static final int GOLD_D    = 0xFF1D4ED8;   // акцент тёмный
     public static final int WHITE     = 0xFFFFFFFF;
-    public static final int TEXT1     = 0xFFE6F1FF;   // основной текст
-    public static final int TEXT2     = 0xFF94A3B8;   // вторичный
-    public static final int TEXT3     = 0xFF64748B;   // третичный
-    public static final int INK       = 0xFF0B1220;   // текст на золотом
+    public static final int TEXT1     = 0xFF111827;   // основной текст — тёмный читаемый
+    public static final int TEXT2     = 0xFF6B7280;   // вторичный / неактивная вкладка
+    public static final int TEXT3     = 0xFF9CA3AF;   // третичный / hint
+    public static final int INK       = 0xFFFFFFFF;   // текст на синих кнопках — белый
+    // Облегчённые синие пузыри исходящих
+    public static final int BUBBLE_OUT= 0xFF2563EB;   // исходящее сообщение — синий
+    public static final int BUBBLE_IN  = 0xFFFFFFFF;  // входящее сообщение — белая карточка
 
     private Ui() {}
 
