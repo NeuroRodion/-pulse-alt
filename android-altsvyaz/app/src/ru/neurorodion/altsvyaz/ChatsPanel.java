@@ -69,17 +69,15 @@ public class ChatsPanel extends BasePanel {
     public View getView() { return root; }
 
     private void build() {
+        root.removeAllViews();
         root.setBackgroundColor(Ui.BG);
 
         // Крупный заголовок
         root.addView(Ui.h1(ctx, "АльтСвязь"));
 
-        // Овальная строка поиска
+        // Овальная строка поиска (само поле помещается в searchRow ниже)
         final EditText search = Ui.edit(ctx, "Поиск по @username…", 24);
         search.setSingleLine(true);
-        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(W, H);
-        searchLp.setMargins(Ui.dp(ctx,18), Ui.dp(ctx,2), Ui.dp(ctx,18), Ui.dp(ctx,6));
-        root.addView(search, searchLp);
 
         // Ряд пилюль-фильтров: Все / Личные / Общий чат
         HorizontalScrollView pillRow = new HorizontalScrollView(ctx);
@@ -102,6 +100,7 @@ public class ChatsPanel extends BasePanel {
         // Строка поиска + кнопка «Найти»
         LinearLayout searchRow = Ui.row(ctx);
         searchRow.setPadding(Ui.dp(ctx,18), Ui.dp(ctx,2), Ui.dp(ctx,18), Ui.dp(ctx,6));
+        detachFromParent(search);
         TextView find = Ui.pill(ctx, "Найти", Ui.GOLD, Ui.INK, 24, 13, true);
         searchRow.addView(search, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams findLp = new LinearLayout.LayoutParams(Ui.dp(ctx,88), Ui.dp(ctx,48));
@@ -504,6 +503,13 @@ public class ChatsPanel extends BasePanel {
             if (ok) Toast.makeText(appCtx, Json.safeGet(o, "note"), Toast.LENGTH_SHORT).show();
             else Toast.makeText(appCtx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
         });
+    }
+
+    /** Безопасно отцепляет View от текущего родителя (ViewGroup), если он есть. */
+    private static void detachFromParent(View v) {
+        if (v != null && v.getParent() instanceof ViewGroup) {
+            ((ViewGroup) v.getParent()).removeView(v);
+        }
     }
 
     // ---------- Адаптеры (карточный стиль) ----------

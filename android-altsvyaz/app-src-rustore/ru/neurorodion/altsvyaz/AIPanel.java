@@ -55,6 +55,7 @@ public class AIPanel extends BasePanel {
     }
 
     private void build() {
+        root.removeAllViews();
         root.setBackgroundColor(Ui.BG);
         root.addView(Ui.h1(ctx, "ИИ-Напарник"));
         TextView sub = new TextView(ctx);

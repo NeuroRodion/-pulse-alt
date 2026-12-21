@@ -51,6 +51,7 @@ public class SettingsPanel extends BasePanel {
     public View getView() { return root; }
 
     private void build() {
+        root.removeAllViews();
         ScrollView scroll = new ScrollView(ctx);
         scroll.setFillViewport(true);
         LinearLayout inner = new LinearLayout(ctx);
