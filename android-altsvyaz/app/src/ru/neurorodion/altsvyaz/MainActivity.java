@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,8 +24,15 @@ import java.util.List;
  *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
  *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
  *
- * Фирменный Splash: логотип «АльтСвязь» на тёмно-сапфировом фоне с плавным AlphaAnimation.
+ * Фирменный Splash: логотип «АльтСвязь» на светлом фоне с плавным AlphaAnimation.
  * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
+ *
+ * Единый линейный поток UI: весь контент живёт внутри вертикального {@code LinearLayout root},
+ * где контент (contentContainer, вес 1f) идёт ПЕРВЫМ, а нижняя навигация — ВТОРОЙ фиксированной
+ * высотой 60dp. Возрастной гейт и онбординг вставляются прямо в contentContainer (при скрытой
+ * нижней панели), а не поверх как отдельный оверлей, поэтому касания никогда не блокируются.
+ * Никаких «тихих» пустых catch при построении панелей: любая ошибка показывается её точным
+ * стеком (Log.getStackTraceString) красным прямо в contentContainer.
  */
 public class MainActivity extends Activity {
 
@@ -33,6 +41,7 @@ public class MainActivity extends Activity {
     private final List<IconView> tabIcons = new ArrayList<>();
     private final List<TextView> tabLabels = new ArrayList<>();
     private FrameLayout contentContainer;
+    private LinearLayout bottomBar;
     private int current = 0;
 
     private String userKey;
@@ -42,25 +51,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Глобальный перехватчик исключений: при любой непредвиденной ошибке
-        // не закрываем приложение на рабочий стол, а показываем аккуратный диалог.
-        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
-            try {
-                final String msg = String.valueOf(throwable != null ? throwable.getMessage() : "Unknown error");
-                runOnUiThread(() -> showFatalDialog(msg));
-            } catch (Exception ignored) {
-                // не можем показать диалог — молча игнорируем
-            }
-        });
-
         try {
             userKey = Prefs.userKey(this);
             deviceFp = Prefs.deviceFp(this);
 
-            // Фирменный Splash c AlphaAnimation (0,4 c), затем переход к AgeGate/Onboarding/основному экрану.
+            // Фирменный Splash c AlphaAnimation (0,4 c), затем линейный поток UI.
             showSplash();
         } catch (Throwable t) {
-            showFatalDialog(String.valueOf(t != null ? t.getMessage() : "Unknown error"));
+            showFatalDialog(Log.getStackTraceString(t));
         }
     }
 
@@ -72,7 +70,7 @@ public class MainActivity extends Activity {
                     .setMessage(msg == null || msg.isEmpty() ? "Неизвестная ошибка. Попробуйте перезапустить приложение." : msg)
                     .setCancelable(false)
                     .setPositiveButton("Продолжить", (d, w) -> {
-                        try { buildMain(); } catch (Throwable ignored) { /* не критично */ }
+                        try { ensureRoot(); } catch (Throwable ignored2) { /* не критично */ }
                     })
                     .setNegativeButton("Закрыть", (d, w) -> finishAffinity())
                     .show();
@@ -137,31 +135,116 @@ public class MainActivity extends Activity {
         }), 400);
     }
 
+    /**
+     * Единый корневой макет: вертикальный LinearLayout (контент вес 1f + нижняя навигация 60dp).
+     * Строится один раз и переиспользуется всеми состояниями интерфейса.
+     */
+    private void ensureRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.BG);
+        root.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.setFitsSystemWindows(true);
+
+        // Контент — ПЕРВЫМ в вертикальном контейнере, занимает всё свободное место (вес 1f).
+        contentContainer = new FrameLayout(this);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(contentContainer, clp);
+
+        // Нижняя навигация — ВТОРОЙ, фиксированная высота 60dp.
+        bottomBar = buildBottomBar();
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60));
+        root.addView(bottomBar, blp);
+
+        setContentView(root);
+    }
+
+    /**
+     * Показывает одну панель внутри contentContainer. {@code showBottom} управляет видимостью
+     * нижней навигации (для AgeGate/Onboarding она скрыта, для основных вкладок — видна).
+     */
+    private void showInContainer(View v, boolean showBottom) {
+        if (contentContainer == null) return;
+        contentContainer.setVisibility(View.VISIBLE);
+        contentContainer.removeAllViews();
+        v.setVisibility(View.VISIBLE);
+        contentContainer.addView(v, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (bottomBar != null) {
+            bottomBar.setVisibility(showBottom ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    /** Красное сообщение ошибки прямо в contentContainer, чтобы экран никогда не был пустым. */
+    private void showErrorInContainer(Throwable t) {
+        String text = (t == null) ? "Неизвестная ошибка" : Log.getStackTraceString(t);
+        try {
+            ensureRoot();
+            TextView err = new TextView(this);
+            err.setText(text);
+            err.setTextSize(14);
+            err.setTextColor(0xFFDC2626);
+            err.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            err.setPadding(dp(20), dp(40), dp(20), dp(20));
+            showInContainer(err, false);
+        } catch (Throwable ignored) {
+            showFatalDialog(text);
+        }
+    }
+
     private void nextAfterSplash() {
-        if (!Prefs.ageOk(this)) {
-            setContentView(new AgeGatePanel(this, () -> {
-                Prefs.setAgeOk(MainActivity.this, true);
-                afterAgeGate();
-            }).getView());
-            return;
-        }
-        afterAgeGate();
+        route();
     }
 
-    private void afterAgeGate() {
-        // Первый вход: экран выбора @username
-        if (!Prefs.onboarded(this)) {
-            launchOnboarding();
-            return;
+    /**
+     * Единый линейный поток интерфейса:
+     *  1) возраст 16+ не подтверждён      → AgeGatePanel внутри contentContainer (bottomNav скрыт);
+     *  2) иначе пользователь не авторизован (session_token пуст) → OnboardingPanel (bottomNav скрыт);
+     *  3) иначе                            → нижняя навигация + showTab(0).
+     * Любая ошибка построения выводится красным в contentContainer — молча пустого экрана нет.
+     */
+    private void route() {
+        try {
+            ensureRoot();
+
+            if (!Prefs.ageOk(this)) {
+                AgeGatePanel agePanel = new AgeGatePanel(this, () -> {
+                    Prefs.setAgeOk(MainActivity.this, true);
+                    route();
+                });
+                showInContainer(agePanel.getView(), false);
+                return;
+            }
+
+            // Авторизация определяется по session_token: пустой токен — значит не вошли.
+            boolean authed = !Prefs.sessionToken(this).isEmpty();
+            if (!authed) {
+                OnboardingPanel onboard = new OnboardingPanel(this, () -> {
+                    Prefs.setOnboarded(MainActivity.this, true);
+                    route();
+                });
+                showInContainer(onboard.getView(), false);
+                return;
+            }
+
+            showMain();
+        } catch (Throwable t) {
+            showErrorInContainer(t);
         }
-        buildMain();
     }
 
-    private void launchOnboarding() {
-        setContentView(new OnboardingPanel(this, () -> {
-            Prefs.setOnboarded(MainActivity.this, true);
-            buildMain();
-        }).getView());
+    private void showMain() {
+        try {
+            ensureRoot();
+            buildPanels(contentContainer);
+            if (bottomBar != null) bottomBar.setVisibility(View.VISIBLE);
+            showTab(0);
+        } catch (Throwable t) {
+            showErrorInContainer(t);
+        }
     }
 
     /** Выход из аккаунта: очистка сессии и возврат на экран входа. */
@@ -177,41 +260,13 @@ public class MainActivity extends Activity {
                 Prefs.setOnboarded(MainActivity.this, false);
                 current = 0;
                 panels.clear();
-                launchOnboarding();
+                route();
             });
         } catch (Throwable t) {
             // даже при сбое принудительно возвращаем на экран входа
             Prefs.setOnboarded(MainActivity.this, false);
-            try { launchOnboarding(); } catch (Throwable ignored) { }
+            try { route(); } catch (Throwable ignored) { }
         }
-    }
-
-    private void buildMain() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.BG);
-        root.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.setFitsSystemWindows(true);
-
-        // Контент — ПЕРВЫМ в вертикальном контейнере, занимает всё свободное
-        // место (вес 1f), нижняя навигация добавляется ВТОРОЙ с фиксированной
-        // высотой 60dp.
-        contentContainer = new FrameLayout(this);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(contentContainer, clp);
-
-        // Нижняя навигация — ВТОРОЙ, фиксированная высота 60dp
-        LinearLayout bottomBar = buildBottomBar();
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(60));
-        root.addView(bottomBar, blp);
-
-        setContentView(root);
-
-        // Сборка вкладок строго по флагу RUSTORE_BUILD
-        buildPanels(contentContainer);
     }
 
     private void buildPanels(FrameLayout content) {
@@ -244,15 +299,12 @@ public class MainActivity extends Activity {
             if (p instanceof SettingsPanel) ((SettingsPanel) p).refreshProfileUi();
             if (p instanceof ChatsPanel) ((ChatsPanel) p).refreshFromServer();
         }
-        showTab(0);
     }
 
     private LinearLayout buildBottomBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(Ui.SURF);
-        // тонкая линия-разделитель снизу шапки нижней панели поверх белого фона
-        bar.setElevation(Ui.dp(this, 0));
 
         // Метки строго по строению вкладок
         String[] labels = Config.RUSTORE_BUILD
@@ -317,7 +369,6 @@ public class MainActivity extends Activity {
             boolean active = (i == idx);
             tabIcons.get(i).setColor(active ? Ui.GOLD : Ui.TEXT2);
             tabLabels.get(i).setTextColor(active ? Ui.GOLD : Ui.TEXT2);
-            // аккуратная лёгкая подсветка активной вкладки
             tabCells.get(i).setBackground(active
                     ? Ui.round(this, 0x142563EB, 18)
                     : null);
