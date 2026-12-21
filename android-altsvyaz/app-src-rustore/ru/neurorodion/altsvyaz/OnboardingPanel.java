@@ -1,6 +1,7 @@
 package ru.neurorodion.altsvyaz;
 
 import android.app.ProgressDialog;
+import android.graphics.Typeface;
 import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
@@ -28,49 +29,81 @@ public class OnboardingPanel extends BasePanel {
     }
 
     private void build() {
-        root.setPadding(dp(20), dp(40), dp(20), dp(20));
+        root.setBackgroundColor(Ui.BG);
+        root.setPadding(Ui.dp(ctx,20), Ui.dp(ctx,40), Ui.dp(ctx,20), Ui.dp(ctx,20));
         root.setGravity(android.view.Gravity.TOP);
 
-        TextView logo = text("АльтСвязь", 30, 0xFFFBBF24, true);
-        root.addView(logo);
-        TextView sub = text("Настоящий мессенджер с ИИ. Начните с уникального @username.",
-                15, 0xFF94A3B8, false);
+        LinearLayout logoRow = Ui.row(ctx);
+        TextView logoMark = new TextView(ctx);
+        logoMark.setText("✦");
+        logoMark.setTextSize(34);
+        logoMark.setTextColor(Ui.GOLD);
+        logoRow.addView(logoMark);
+        logoMark.setPadding(0, 0, Ui.dp(ctx,8), 0);
+        TextView brand = new TextView(ctx);
+        brand.setText("АльтСвязь");
+        brand.setTextSize(30);
+        brand.setTextColor(Ui.TEXT1);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        logoRow.addView(brand);
+        root.addView(logoRow);
+
+        TextView sub = new TextView(ctx);
+        sub.setText("Настоящий мессенджер с ИИ. Начните с уникального @username.");
+        sub.setTextSize(15);
+        sub.setTextColor(Ui.TEXT2);
+        sub.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,10), Ui.dp(ctx,2), Ui.dp(ctx,14));
         root.addView(sub);
 
-        TextView tName = text("@username", 15, 0xFFFFFFFF, true);
-        tName.setPadding(dp(0), dp(24), dp(0), dp(4));
+        TextView tName = new TextView(ctx);
+        tName.setText("@username");
+        tName.setTextSize(15);
+        tName.setTextColor(Ui.TEXT1);
+        tName.setTypeface(Typeface.DEFAULT_BOLD);
+        tName.setPadding(Ui.dp(ctx,0), Ui.dp(ctx,24), Ui.dp(ctx,0), Ui.dp(ctx,4));
         root.addView(tName);
 
         EditText username = input("например, rodion_2026");
         root.addView(username);
 
-        TextView tDisplay = text("Отображаемое имя", 15, 0xFFFFFFFF, true);
-        tDisplay.setPadding(dp(0), dp(14), dp(0), dp(4));
+        TextView tDisplay = new TextView(ctx);
+        tDisplay.setText("Отображаемое имя");
+        tDisplay.setTextSize(15);
+        tDisplay.setTextColor(Ui.TEXT1);
+        tDisplay.setTypeface(Typeface.DEFAULT_BOLD);
+        tDisplay.setPadding(Ui.dp(ctx,0), Ui.dp(ctx,14), Ui.dp(ctx,0), Ui.dp(ctx,4));
         root.addView(tDisplay);
 
         EditText display = input("Ваше имя");
         root.addView(display);
 
-        TextView note = text("4–20 символов: латиница a-z, цифры, _ Уникален у всех.",
-                12, 0xFF64748B, false);
+        TextView note = new TextView(ctx);
+        note.setText("4–20 символов: латиница a-z, цифры, _ Уникален у всех.");
+        note.setTextSize(12);
+        note.setTextColor(Ui.TEXT3);
+        note.setPadding(Ui.dp(ctx,2), Ui.dp(ctx,6), Ui.dp(ctx,2), Ui.dp(ctx,10));
         root.addView(note);
 
-        TextView go = button("✨ Создать аккаунт", () -> submit(username, display));
+        TextView go = Ui.pill(ctx, "✨ Создать аккаунт", Ui.GOLD, Ui.INK, 999, 15, true);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(W, H);
+        glp.setMargins(0, Ui.dp(ctx,10), 0, Ui.dp(ctx,10));
+        go.setLayoutParams(glp);
+        go.setOnClickListener(v -> submit(username, display));
         root.addView(go);
     }
 
     private EditText input(String hint) {
         EditText et = new EditText(ctx);
         et.setHint(hint);
-        et.setHintTextColor(0xFF64748B);
-        et.setTextColor(0xFFFFFFFF);
+        et.setHintTextColor(Ui.TEXT3);
+        et.setTextColor(Ui.TEXT1);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                 & ~InputType.TYPE_TEXT_VARIATION_PASSWORD);
         et.setSingleLine(true);
-        et.setPadding(dp(16), dp(12), dp(16), dp(12));
-        et.setBackgroundColor(0xFF16233D);
+        et.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,12), Ui.dp(ctx,16), Ui.dp(ctx,12));
+        et.setBackground(Ui.round(ctx, Ui.SURF2, 16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, dp(4), 0, dp(4));
+        lp.setMargins(0, Ui.dp(ctx,4), 0, Ui.dp(ctx,4));
         et.setLayoutParams(lp);
         return et;
     }

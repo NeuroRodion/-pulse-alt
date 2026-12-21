@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.speech.RecognizerIntent;
+import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
@@ -19,8 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Вкладка «✨ ИИ-Напарник»: карманный ИИ с быстрыми подсказками и
- * голосовым вводом (RecognizerIntent / стандартный диалог Android).
+ * Вкладка «ИИ-Напарник» (карточки быстрых промптов): горизонтальная карусель
+ * скруглённых карточек-подсказок + чат с ИИ и голосовым вводом (RecognizerIntent).
  */
 public class AIPanel extends BasePanel {
 
@@ -33,15 +35,14 @@ public class AIPanel extends BasePanel {
 
     private LinearLayout historyArea;
     private ScrollView scroll;
-    private final StringBuilder historyJson = new StringBuilder("[");
 
-    private static final String[] QUICK = {
-            "Напиши приветственное сообщение для Telegram-канала",
-            "Придумай название для стартапа",
-            "Составь план на день",
-            "Объясни, что такое юникод",
-            "Напиши продающий пост о чат-боте",
-            "Переведи 'АльтСвязь — это круто' на английский"
+    private static final String[][] QUICK = {
+            {"📝", "Написать пост"},
+            {"💡", "Идея для проекта"},
+            {"🌐", "Перевод текста"},
+            {"🗓", "План на день"},
+            {"✍️", "Приветствие для канала"},
+            {"🔍", "Объясни простыми словами"}
     };
 
     public AIPanel(Context context, String userKey, String deviceFp) {
@@ -54,101 +55,134 @@ public class AIPanel extends BasePanel {
     }
 
     private void build() {
-        TextView title = text("✨ ИИ-Напарник", 22, 0xFFFFFFFF, true);
-        root.addView(title);
-        TextView sub = text("Карманный ИИ: спросите или используйте голосовой ввод.",
-                13, 0xFF94A3B8, false);
+        root.setBackgroundColor(Ui.BG);
+        root.addView(Ui.h1(ctx, "ИИ-Напарник"));
+        TextView sub = new TextView(ctx);
+        sub.setText("Карманный ИИ: спросите или используйте голосовой ввод.");
+        sub.setTextSize(13);
+        sub.setTextColor(Ui.TEXT2);
+        sub.setPadding(Ui.dp(ctx,18), 0, Ui.dp(ctx,18), Ui.dp(ctx,4));
         root.addView(sub);
 
-        // Быстрые подсказки
-        HorizontalScrollView chips = new HorizontalScrollView(ctx);
-        LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(16), dp(6), dp(16), dp(6));
-        for (String q : QUICK) {
-            TextView c = new TextView(ctx);
-            c.setText(q);
-            c.setTextSize(13);
-            c.setTextColor(0xFFFBBF24);
-            c.setBackgroundColor(0xFF16233D);
-            c.setPadding(dp(12), dp(8), dp(12), dp(8));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-            c.setLayoutParams(lp);
-            c.setOnClickListener(v -> send(q, true));
-            row.addView(c);
+        // Горизонтальная карусель карточек-подсказок
+        HorizontalScrollView carousel = new HorizontalScrollView(ctx);
+        carousel.setHorizontalScrollBarEnabled(false);
+        LinearLayout chipRow = new LinearLayout(ctx);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setPadding(Ui.dp(ctx,18), Ui.dp(ctx,6), Ui.dp(ctx,18), Ui.dp(ctx,6));
+        for (String[] q : QUICK) {
+            chipRow.addView(quickCard(q[0], q[1]));
         }
-        chips.addView(row, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(chips);
+        carousel.addView(chipRow, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(carousel);
 
         // История (скролл)
         scroll = new ScrollView(ctx);
         historyArea = new LinearLayout(ctx);
         historyArea.setOrientation(LinearLayout.VERTICAL);
-        historyArea.setPadding(dp(16), dp(6), dp(16), dp(6));
+        historyArea.setPadding(Ui.dp(ctx,14), Ui.dp(ctx,6), Ui.dp(ctx,14), Ui.dp(ctx,6));
         scroll.addView(historyArea, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, params(1f));
 
         addHistory("АльтСвязь ИИ", "Привет! Я ваш ИИ-напарник. Задайте вопрос или нажмите 🎤.", false);
 
-        // Ввод + микрофон
-        LinearLayout rowIn = new LinearLayout(ctx);
-        rowIn.setOrientation(LinearLayout.HORIZONTAL);
-        rowIn.setPadding(dp(12), dp(6), dp(12), dp(10));
-        final EditText input = new EditText(ctx);
-        input.setHint("Задайте вопрос ИИ…");
-        input.setHintTextColor(0xFF64748B);
-        input.setTextColor(0xFFFFFFFF);
-        input.setSingleLine(true);
-        input.setBackgroundColor(0xFF16233D);
-        input.setPadding(dp(12), dp(8), dp(12), dp(8));
+        // Ввод + микрофон + отправить
+        LinearLayout rowIn = Ui.row(ctx);
+        rowIn.setPadding(Ui.dp(ctx,14), Ui.dp(ctx,6), Ui.dp(ctx,14), Ui.dp(ctx,10));
+        final EditText input = Ui.edit(ctx, "Задайте вопрос ИИ…", 24);
         rowIn.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView mic = chip("🎤", () -> startVoice());
-        rowIn.addView(mic, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView send = chip("➤", () -> {
+        TextView mic = roundBtn("🎤", () -> startVoice());
+        rowIn.addView(mic, roundLp());
+        TextView send = roundBtn("➤", () -> {
             String t = input.getText().toString().trim();
             input.setText("");
             if (!t.isEmpty()) send(t, false);
         });
-        rowIn.addView(send, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rowIn.addView(send, roundLp());
+
         root.addView(rowIn);
     }
 
-    private TextView chip(String label, Runnable onTap) {
-        TextView c = new TextView(ctx);
-        c.setText(label);
-        c.setTextSize(15);
-        c.setTypeface(Typeface.DEFAULT_BOLD);
-        c.setTextColor(0xFF0B1220);
-        c.setBackgroundColor(0xFFFBBF24);
-        c.setPadding(dp(14), dp(10), dp(14), dp(10));
-        c.setOnClickListener(v -> onTap.run());
-        return c;
+    private View quickCard(String emoji, String label) {
+        LinearLayout card = Ui.col(ctx);
+        card.setGravity(Gravity.CENTER);
+        card.setBackground(Ui.roundGradient(ctx, Ui.SURF2, Ui.SURF3, 18));
+        card.setElevation(Ui.dp(ctx,1));
+        int w = Ui.dp(ctx, 108);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, Ui.dp(ctx,86));
+        lp.setMargins(Ui.dp(ctx,4), Ui.dp(ctx,4), Ui.dp(ctx,4), Ui.dp(ctx,4));
+        card.setLayoutParams(lp);
+
+        TextView em = new TextView(ctx);
+        em.setText(emoji);
+        em.setTextSize(24);
+        em.setGravity(Gravity.CENTER);
+        card.addView(em);
+
+        TextView lb = new TextView(ctx);
+        lb.setText(label);
+        lb.setTextSize(12.5f);
+        lb.setTextColor(Ui.TEXT1);
+        lb.setTypeface(Typeface.DEFAULT_BOLD);
+        lb.setGravity(Gravity.CENTER);
+        lb.setPadding(Ui.dp(ctx,4), Ui.dp(ctx,4), Ui.dp(ctx,4), Ui.dp(ctx,4));
+        card.addView(lb);
+
+        card.setOnClickListener(v -> send(label + ":", true));
+        return card;
+    }
+
+    private TextView roundBtn(String label, Runnable onTap) {
+        TextView b = new TextView(ctx);
+        b.setText(label);
+        b.setTextSize(17);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(Ui.roundGradient(ctx, Ui.SAPPHIRE, Ui.CYAN, 999));
+        b.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(ctx,44), Ui.dp(ctx,44)));
+        b.setOnClickListener(v -> onTap.run());
+        return b;
+    }
+
+    private LinearLayout.LayoutParams roundLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(ctx,44), Ui.dp(ctx,44));
+        lp.setMargins(Ui.dp(ctx,8), 0, 0, 0);
+        return lp;
     }
 
     private void addHistory(String who, String text, boolean mine) {
-        TextView tv = new TextView(ctx);
-        tv.setText(who + "\n" + text);
-        tv.setTextSize(14);
-        tv.setTextColor(mine ? 0xFFFBBF24 : 0xFFFFFFFF);
-        tv.setBackgroundColor(mine ? 0xFF1a243a : 0xFF16233D);
-        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout msg = Ui.col(ctx);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, dp(6), 0, dp(6));
-        tv.setLayoutParams(lp);
-        historyArea.addView(tv);
+        lp.setMargins(0, Ui.dp(ctx,6), 0, Ui.dp(ctx,6));
+        msg.setLayoutParams(lp);
+        msg.setBackground(mine ? Ui.roundGradient(ctx, 0xFF1E2B4D, Ui.SURF3, 18)
+                                : Ui.round(ctx, Ui.SURF2, 18));
+        msg.setGravity(mine ? Gravity.RIGHT : Gravity.LEFT);
+
+        TextView whoTv = new TextView(ctx);
+        whoTv.setText(who);
+        whoTv.setTextSize(11.5f);
+        whoTv.setTextColor(mine ? Ui.GOLD : 0x9CE6F1FF);
+        whoTv.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,6), Ui.dp(ctx,12), 0);
+        msg.addView(whoTv);
+
+        TextView body = new TextView(ctx);
+        body.setText(text);
+        body.setTextSize(14);
+        body.setTextColor(Ui.TEXT1);
+        body.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,2), Ui.dp(ctx,12), Ui.dp(ctx,8));
+        msg.addView(body);
+
+        historyArea.addView(msg);
         scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
     }
 
     private void send(final String text, boolean fromChip) {
         addHistory("Ты", text, true);
-        Net.post(appCtx, "/api/chat", Json.makeBody2("message", text, "model", "gigachat"), (o, ok) -> {
+        Net.post(appCtx, "/api/chat", Json.makeBody2("message", text.trim(), "model", "gigachat"), (o, ok) -> {
             if (ok) {
-                addHistory("АльтСвязь ИИ", Json.safeGet(o, "reply").isEmpty() ? "(пустой ответ)" : Json.safeGet(o, "reply"), false);
+                String reply = Json.safeGet(o, "reply");
+                addHistory("АльтСвязь ИИ", reply.isEmpty() ? "(пустой ответ)" : reply, false);
             } else {
                 addHistory("АльтСвязь ИИ", "Ошибка: " + Json.safeGet(o, "error"), false);
             }
@@ -167,9 +201,7 @@ public class AIPanel extends BasePanel {
         }
     }
 
-    /**
-     * Вызывается MainActivity.onActivityResult при возврате голосового ввода.
-     */
+    /** Вызывается MainActivity.onActivityResult при возврате голосового ввода. */
     public void onVoiceResult(int resultCode, Intent data) {
         if (resultCode == Activity.RESULT_OK && data != null) {
             ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
@@ -180,4 +212,6 @@ public class AIPanel extends BasePanel {
         }
         Toast.makeText(appCtx, "Речь не распознана", Toast.LENGTH_SHORT).show();
     }
+
+    public void onResume() { /* пригодится для авто-обновления */ }
 }

@@ -1,9 +1,14 @@
 package ru.neurorodion.altsvyaz;
 
 import android.app.Activity;
+import android.content.Context;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AlphaAnimation;
+import android.view.animation.Animation;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -12,13 +17,21 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Главная активность АльтСвязь: нативная нижняя панель из 4 вкладок
- * (Чаты, ИИ-Напарник, PRO, Профиль) и переключение экранов без WebView.
+ * Главная активность «АльтСвязь».
+ *
+ * Строгое разделение вкладок по флагу CONFIG.RUSTORE_BUILD:
+ *  - RuStore (RUSTORE_BUILD=true) : 3 чистые вкладки «Чаты», «ИИ-Напарник», «Настройки» — БЕЗ PRO и оплат;
+ *  - Сайт  (RUSTORE_BUILD=false): 4 вкладки «Чаты», «ИИ-Напарник», «PRO», «Настройки».
+ *
+ * Фирменный Splash: логотип «АльтСвязь» на тёмно-сапфировом фоне с плавным AlphaAnimation.
+ * Нижняя навигация — векторные иконки (Canvas Drawables) с овальной подсветкой активной вкладки.
  */
 public class MainActivity extends Activity {
 
     private final List<BasePanel> panels = new ArrayList<>();
-    private final List<TextView> tabs = new ArrayList<>();
+    private final List<LinearLayout> tabCells = new ArrayList<>();
+    private final List<IconView> tabIcons = new ArrayList<>();
+    private final List<TextView> tabLabels = new ArrayList<>();
     private int current = 0;
 
     private String userKey;
@@ -31,25 +44,83 @@ public class MainActivity extends Activity {
         userKey = Prefs.userKey(this);
         deviceFp = Prefs.deviceFp(this);
 
-        // Экран подтверждения возраста 16+ (требование модерации RuStore).
+        // Фирменный Splash c AlphaAnimation (0,4 c), затем переход к AgeGate/Onboarding/основному экрану.
+        showSplash();
+    }
+
+    private void showSplash() {
+        FrameLayout splash = new FrameLayout(this);
+        splash.setBackgroundColor(Ui.BG_DEEP);
+
+        // «Логотип»: золотая искра ИИ + название АльтСвязь по центру.
+        LinearLayout logoBox = new LinearLayout(this);
+        logoBox.setOrientation(LinearLayout.VERTICAL);
+        logoBox.setGravity(Gravity.CENTER);
+
+        IconView icon = new IconView(this, IconView.AI, 64);
+        icon.setColor(Ui.GOLD);
+        logoBox.addView(icon);
+
+        TextView name = new TextView(this);
+        name.setText("АльтСвязь");
+        name.setTextSize(30);
+        name.setTextColor(Ui.TEXT1);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setGravity(Gravity.CENTER);
+        name.setPadding(Ui.dp(this, 0), Ui.dp(this, 16), Ui.dp(this, 0), 0);
+        logoBox.addView(name);
+
+        TextView sub = new TextView(this);
+        sub.setText("настоящий мессенджер с ИИ");
+        sub.setTextSize(14);
+        sub.setTextColor(Ui.TEXT2);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(Ui.dp(this, 0), Ui.dp(this, 6), Ui.dp(this, 0), 0);
+        logoBox.addView(sub);
+
+        splash.addView(logoBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(splash);
+
+        AlphaAnimation in = new AlphaAnimation(0f, 1f);
+        in.setDuration(400);
+        in.setFillAfter(true);
+        logoBox.startAnimation(in);
+
+        logoBox.postDelayed(() -> runOnUiThread(() -> {
+            // плавный уход сплэша
+            AlphaAnimation out = new AlphaAnimation(1f, 0f);
+            out.setDuration(250);
+            out.setFillAfter(true);
+            out.setAnimationListener(new Animation.AnimationListener() {
+                @Override public void onAnimationStart(Animation a) { }
+                @Override public void onAnimationRepeat(Animation a) { }
+                @Override public void onAnimationEnd(Animation a) {
+                    nextAfterSplash();
+                }
+            });
+            splash.startAnimation(out);
+        }), 400);
+    }
+
+    private void nextAfterSplash() {
         if (!Prefs.ageOk(this)) {
             setContentView(new AgeGatePanel(this, () -> {
                 Prefs.setAgeOk(MainActivity.this, true);
-                nextAfterAgeGate();
+                afterAgeGate();
             }).getView());
             return;
         }
-
-        nextAfterAgeGate();
+        afterAgeGate();
     }
 
-    private void nextAfterAgeGate() {
+    private void afterAgeGate() {
         // Первый вход: экран выбора @username
         if (!Prefs.onboarded(this)) {
             launchOnboarding();
             return;
         }
-
         buildMain();
     }
 
@@ -63,10 +134,10 @@ public class MainActivity extends Activity {
     private void buildMain() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF0B1220);
-        root.setFitsSystemWindows(true);
+        root.setBackgroundColor(Ui.BG);
         root.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.setFitsSystemWindows(true);
 
         // Контент
         FrameLayout content = new FrameLayout(this);
@@ -74,18 +145,34 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(content, clp);
 
-        // Нижняя нативная панель вкладок
+        // Нижняя навигация
         LinearLayout bottomBar = buildBottomBar();
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 62));
         root.addView(bottomBar, blp);
 
         setContentView(root);
 
+        // Сборка вкладок строго по флагу RUSTORE_BUILD
+        buildPanels(content);
+    }
+
+    private void buildPanels(FrameLayout content) {
+        panels.clear();
+
+        // 1. Чаты (всегда)
         panels.add(new ChatsPanel(this, userKey, deviceFp));
+
+        // 2. ИИ-Напарник (всегда)
         panels.add(new AIPanel(this, userKey, deviceFp));
-        panels.add(new ProPanel(this, userKey, deviceFp));
-        panels.add(new ProfilePanel(this, userKey, deviceFp));
+
+        // 3. PRO — ТОЛЬКО в версии с сайта (RUSTORE_BUILD=false)
+        if (!Config.RUSTORE_BUILD) {
+            panels.add(new ProPanel(this, userKey, deviceFp));
+        }
+
+        // последняя: Настройки (всегда)
+        panels.add(new SettingsPanel(this, userKey, deviceFp));
 
         for (BasePanel p : panels) {
             content.addView(p.getView(), new FrameLayout.LayoutParams(
@@ -97,22 +184,44 @@ public class MainActivity extends Activity {
     private LinearLayout buildBottomBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(0xFF0E1730);
-        bar.setElevation(dp(8));
+        bar.setBackgroundColor(Ui.SURF);
+        bar.setElevation(Ui.dp(this, 10));
 
-        String[] labels = {"💬 Чат", "✨ ИИ", "👑 PRO", "👤 Я"};
+        // Метки строго по строению вкладок
+        String[] labels = Config.RUSTORE_BUILD
+                ? new String[]{"Чаты", "ИИ-Напарник", "Настройки"}
+                : new String[]{"Чаты", "ИИ-Напарник", "PRO", "Настройки"};
+        int[] iconTypes = Config.RUSTORE_BUILD
+                ? new int[]{IconView.CHAT, IconView.AI, IconView.SETTINGS}
+                : new int[]{IconView.CHAT, IconView.AI, IconView.CROWN, IconView.SETTINGS};
+
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
+
+            // Ячейка: иконка + подпись, овальная подсветка активной
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+            IconView iv = new IconView(this, iconTypes[i], 24);
+            iv.setLayoutParams(new ViewGroup.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
+            cell.addView(iv);
+
             TextView tv = new TextView(this);
             tv.setText(labels[i]);
-            tv.setGravity(android.view.Gravity.CENTER);
-            tv.setTextSize(12);
-            tv.setTextColor(0xFF94A3B8);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            bar.addView(tv, lp);
-            tv.setOnClickListener(v -> showTab(idx));
-            tabs.add(tv);
+            tv.setTextSize(11);
+            tv.setTextColor(Ui.TEXT2);
+            tv.setGravity(Gravity.CENTER);
+            tv.setIncludeFontPadding(false);
+            cell.addView(tv);
+
+            cell.setOnClickListener(v -> showTab(idx));
+            bar.addView(cell);
+            tabIcons.add(iv);
+            tabLabels.add(tv);
+            tabCells.add(cell);
         }
         return bar;
     }
@@ -122,8 +231,20 @@ public class MainActivity extends Activity {
         for (int i = 0; i < panels.size(); i++) {
             panels.get(i).getView().setVisibility(i == idx ? View.VISIBLE : View.GONE);
         }
-        for (int i = 0; i < tabs.size(); i++) {
-            tabs.get(i).setTextColor(i == idx ? 0xFFFBBF24 : 0xFF94A3B8);
+        for (int i = 0; i < tabIcons.size(); i++) {
+            boolean active = (i == idx);
+            tabIcons.get(i).setColor(active ? Ui.GOLD : Ui.TEXT2);
+            tabLabels.get(i).setTextColor(active ? Ui.GOLD : Ui.TEXT2);
+            // овальная подсветка активной вкладки
+            tabCells.get(i).setBackground(active
+                    ? Ui.round(this, 0x1AFBBF24, 18)
+                    : null);
+        }
+        if (idx < panels.size() && panels.get(idx) instanceof AIPanel) {
+            ((AIPanel) panels.get(idx)).onResume();
+        }
+        if (idx < panels.size() && panels.get(idx) instanceof SettingsPanel) {
+            ((SettingsPanel) panels.get(idx)).onResume();
         }
     }
 
@@ -134,8 +255,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == 1001 && !panels.isEmpty() && panels.get(1) instanceof AIPanel) {
+        if (requestCode == 1001 && panels.size() > 1 && panels.get(1) instanceof AIPanel) {
             ((AIPanel) panels.get(1)).onVoiceResult(resultCode, data);
+        } else if (requestCode == 1002 && panels.size() > 0 && panels.get(0) instanceof ChatsPanel) {
+            ((ChatsPanel) panels.get(0)).onVoiceResult(resultCode, data);
         }
     }
 
