@@ -112,6 +112,16 @@ public final class Prefs {
         sp(c).edit().putBoolean(KEY_PROFILE_IS_PRO, v).apply();
     }
 
+    private static final String KEY_SHOW_BATTERY = "show_battery";
+
+    public static boolean showBattery(Context c) {
+        return sp(c).getBoolean(KEY_SHOW_BATTERY, true);
+    }
+
+    public static void setShowBattery(Context c, boolean v) {
+        sp(c).edit().putBoolean(KEY_SHOW_BATTERY, v).apply();
+    }
+
     private static final String KEY_ENC_BANNER = "enc_banner_shown";
 
     public static boolean encBannerShown(Context c) {

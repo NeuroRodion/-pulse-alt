@@ -136,6 +136,14 @@ public class SettingsPanel extends BasePanel {
         inner.addView(card2);
 
         // ---- Карточка 3: Панель создателя ----
+        // ---- Карточка: Показывать заряд батареи собеседникам ----
+        card2 = card();
+        card2.addView(cardRow("🔋 Показывать заряд батареи собеседникам",
+                "Собеседники видят ваш оставшийся заряд в шапке диалога", new Runnable() {
+                    @Override public void run() { toggleBattery(); }
+                }));
+        inner.addView(card2);
+
         LinearLayout card3 = card();
         card3.addView(cardRow("👑 Панель создателя",
                 "вход по мастер-ключу", this::showOwnerPrompt));
@@ -212,6 +220,13 @@ public class SettingsPanel extends BasePanel {
                 Ui.dp(ctx,24), ViewGroup.LayoutParams.WRAP_CONTENT));
         return row;
     }
+
+    private void toggleBattery() {
+        boolean now = !Prefs.showBattery(appCtx);
+        Prefs.setShowBattery(appCtx, now);
+        Toast.makeText(appCtx, now ? "Заряд будет показываться собеседникам" : "Заряд скрыт", Toast.LENGTH_SHORT).show();
+    }
+
 
     // ---------- refresh ----------
     private void refresh() {

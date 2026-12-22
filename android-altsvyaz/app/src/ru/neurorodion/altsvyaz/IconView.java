@@ -24,6 +24,8 @@ public class IconView extends View {
     public static final int SHIELD  = 7;
     public static final int LOGOUT  = 8;
     public static final int CAMERA  = 9;
+    public static final int PENCIL  = 10;
+    public static final int NEWSCAPE= 11;
 
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int type;
@@ -180,6 +182,34 @@ public class IconView extends View {
                 c.drawLine(ax, cy - r * 0.45f, cx + r * 0.7f, cy, stroke);
                 c.drawLine(ax, cy + r * 0.45f, cx + r * 0.7f, cy, stroke);
                 c.drawLine(cx + r * 0.7f, cy, cx + r * 1.05f, cy, stroke);
+                break;
+            }
+            case NEWSCAPE: {
+                // газета/канал: прямоугольник с полосой и строками
+                float w2 = s * 0.85f, h2 = s * 0.72f;
+                c.drawRoundRect(cx - w2, cy - h2 * 0.78f, cx + w2, cy + h2 * 0.78f,
+                        s * 0.1f, s * 0.1f, stroke);
+                c.drawLine(cx - w2 * 0.55f, cy - h2 * 0.35f, cx + w2 * 0.55f, cy - h2 * 0.35f, stroke);
+                c.drawLine(cx - w2 * 0.55f, cy + h2 * 0.02f, cx + w2 * 0.55f, cy + h2 * 0.02f, stroke);
+                c.drawLine(cx - w2 * 0.55f, cy + h2 * 0.38f, cx + w2 * 0.05f, cy + h2 * 0.38f, stroke);
+                break;
+            }
+            case PENCIL: {
+                // карандаш в квадрате (создание)
+                float r = s * 0.82f;
+                c.drawRoundRect(cx - r * 0.92f, cy - r * 0.92f, cx + r * 0.92f, cy + r * 0.92f,
+                        s * 0.18f, s * 0.18f, stroke);
+                // карандаш (диагональный)
+                Path pencil = new Path();
+                float px = cx - r * 0.28f, py = cy + r * 0.28f;
+                float ex = cx + r * 0.34f, ey = cy - r * 0.34f;
+                pencil.moveTo(px - r * 0.18f, py + r * 0.18f);
+                pencil.lineTo(ex - r * 0.06f, ey + r * 0.06f);
+                pencil.lineTo(ex + r * 0.06f, ey - r * 0.06f);
+                pencil.lineTo(px + r * 0.18f, py - r * 0.18f);
+                pencil.close();
+                c.drawPath(pencil, stroke);
+                c.drawLine(ex - r * 0.28f, ey + r * 0.28f, ex + r * 0.02f, ey - r * 0.02f, stroke);
                 break;
             }
             case CAMERA: {

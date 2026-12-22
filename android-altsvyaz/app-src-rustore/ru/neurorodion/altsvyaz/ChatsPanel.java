@@ -36,19 +36,19 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Вкладка «Чаты» (Truba / Telegram, двухэкранная архитектура).
+ * Р’РєР»Р°РґРєР° В«Р§Р°С‚С‹В» (Truba / Telegram, РґРІСѓС…СЌРєСЂР°РЅРЅР°СЏ Р°СЂС…РёС‚РµРєС‚СѓСЂР°).
  *
- * Экран 1 — список чатов (главный): белая чистая шапка 56dp с заголовком «Чаты»
- * и векторной лупой справа (поле поиска скрыто и открывается только по нажатию на
- * лупу, без авто-клавиатуры и большой кнопки «Найти»), компактные пилюли-фильтры
- * (Все / Личные / Каналы / Общий чат), ниже чистый список строк (68dp): закреплённый
- * канал «АльтСвязь · Новости» с синей галочкой, затем «Общий чат», затем все личные
- * диалоги и пользователи с сервера — чтобы список никогда не был пустым.
+ * Р­РєСЂР°РЅ 1 вЂ” СЃРїРёСЃРѕРє С‡Р°С‚РѕРІ (РіР»Р°РІРЅС‹Р№): Р±РµР»Р°СЏ С‡РёСЃС‚Р°СЏ С€Р°РїРєР° 56dp СЃ Р·Р°РіРѕР»РѕРІРєРѕРј В«Р§Р°С‚С‹В»
+ * Рё РІРµРєС‚РѕСЂРЅРѕР№ Р»СѓРїРѕР№ СЃРїСЂР°РІР° (РїРѕР»Рµ РїРѕРёСЃРєР° СЃРєСЂС‹С‚Рѕ Рё РѕС‚РєСЂС‹РІР°РµС‚СЃСЏ С‚РѕР»СЊРєРѕ РїРѕ РЅР°Р¶Р°С‚РёСЋ РЅР°
+ * Р»СѓРїСѓ, Р±РµР· Р°РІС‚Рѕ-РєР»Р°РІРёР°С‚СѓСЂС‹ Рё Р±РѕР»СЊС€РѕР№ РєРЅРѕРїРєРё В«РќР°Р№С‚РёВ»), РєРѕРјРїР°РєС‚РЅС‹Рµ РїРёР»СЋР»Рё-С„РёР»СЊС‚СЂС‹
+ * (Р’СЃРµ / Р›РёС‡РЅС‹Рµ / РљР°РЅР°Р»С‹ / РћР±С‰РёР№ С‡Р°С‚), РЅРёР¶Рµ С‡РёСЃС‚С‹Р№ СЃРїРёСЃРѕРє СЃС‚СЂРѕРє (68dp): Р·Р°РєСЂРµРїР»С‘РЅРЅС‹Р№
+ * РєР°РЅР°Р» В«РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚РёВ» СЃ СЃРёРЅРµР№ РіР°Р»РѕС‡РєРѕР№, Р·Р°С‚РµРј В«РћР±С‰РёР№ С‡Р°С‚В», Р·Р°С‚РµРј РІСЃРµ Р»РёС‡РЅС‹Рµ
+ * РґРёР°Р»РѕРіРё Рё РїРѕР»СЊР·РѕРІР°С‚РµР»Рё СЃ СЃРµСЂРІРµСЂР° вЂ” С‡С‚РѕР±С‹ СЃРїРёСЃРѕРє РЅРёРєРѕРіРґР° РЅРµ Р±С‹Р» РїСѓСЃС‚С‹Рј.
  *
- * Экран 2 — полноэкранная переписка: скрываются пилюли и нижняя панель вкладок, сверху
- * белая шапка диалога 56dp (кнопка ←, круглая аватарка 38dp, название + статус
- * «🔒 AES-256-GCM + TLS», кнопка меню/жалобы), вся высота отдана ленте пузырей на
- * #EDF2F7, внизу компактная панель ввода 46dp (Сообщение, микрофон, синяя кнопка).
+ * Р­РєСЂР°РЅ 2 вЂ” РїРѕР»РЅРѕСЌРєСЂР°РЅРЅР°СЏ РїРµСЂРµРїРёСЃРєР°: СЃРєСЂС‹РІР°СЋС‚СЃСЏ РїРёР»СЋР»Рё Рё РЅРёР¶РЅСЏСЏ РїР°РЅРµР»СЊ РІРєР»Р°РґРѕРє, СЃРІРµСЂС…Сѓ
+ * Р±РµР»Р°СЏ С€Р°РїРєР° РґРёР°Р»РѕРіР° 56dp (РєРЅРѕРїРєР° в†ђ, РєСЂСѓРіР»Р°СЏ Р°РІР°С‚Р°СЂРєР° 38dp, РЅР°Р·РІР°РЅРёРµ + СЃС‚Р°С‚СѓСЃ
+ * В«рџ”’ AES-256-GCM + TLSВ», РєРЅРѕРїРєР° РјРµРЅСЋ/Р¶Р°Р»РѕР±С‹), РІСЃСЏ РІС‹СЃРѕС‚Р° РѕС‚РґР°РЅР° Р»РµРЅС‚Рµ РїСѓР·С‹СЂРµР№ РЅР°
+ * #EDF2F7, РІРЅРёР·Сѓ РєРѕРјРїР°РєС‚РЅР°СЏ РїР°РЅРµР»СЊ РІРІРѕРґР° 46dp (РЎРѕРѕР±С‰РµРЅРёРµ, РјРёРєСЂРѕС„РѕРЅ, СЃРёРЅСЏСЏ РєРЅРѕРїРєР°).
  */
 public class ChatsPanel extends BasePanel {
 
@@ -56,7 +56,7 @@ public class ChatsPanel extends BasePanel {
     private final String deviceFp;
     private final Context appCtx;
 
-    // Пустой клик-листенер по умолчанию; MainActivity подписывает реальный.
+    // РџСѓСЃС‚РѕР№ РєР»РёРє-Р»РёСЃС‚РµРЅРµСЂ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ; MainActivity РїРѕРґРїРёСЃС‹РІР°РµС‚ СЂРµР°Р»СЊРЅС‹Р№.
     private OnChatVisibilityChanged onChatVisibilityChanged = v -> { };
     public interface OnChatVisibilityChanged {
         void onChanged(boolean bottomVisible);
@@ -65,12 +65,46 @@ public class ChatsPanel extends BasePanel {
     private List<String[]> friends = new ArrayList<>();   // {user_key, nick, code}
     private List<String[]> people = new ArrayList<>();    // {user_key, nick, code}
     private List<String[]> messages = new ArrayList<>();  // {nick,text,mine,id,created}
+    private List<String[]> channels = new ArrayList<>();  // {id, title, description, owner_key}
+
+    // РІС‹Р±РѕСЂ / В«РР·Рј.В» СЂРµР¶РёРј
+    private boolean deleteMode = false;
+    private final java.util.Set<String> selectedKeys = new java.util.HashSet<>();
+    private TextView editToggleBtn;
+    private TextView countText;
+    private LinearLayout actionBar;
+    private TextView actionReadAll;
+    private TextView actionDelete;
+
+    // BottomSheet В«РЎРѕР·РґР°С‚СЊВ»
+    private FrameLayout sheetBackdrop;
+    private LinearLayout sheetCard;
+    private TextView sheetClose;
+
+    // СЃС‚Р°С‚СѓСЃ РѕРЅР»Р°Р№РЅ СЃРѕР±РµСЃРµРґРЅРёРєРѕРІ
+    private final java.util.Map<String, long[]> peerStats = new java.util.HashMap<>();
+    private final java.util.Map<String, Boolean> peerTyping = new java.util.HashMap<>();
+    private final java.util.Map<String, Boolean> peerOnlineOverride = new java.util.HashMap<>();
+
+    // СЃС‚Р°С‚СѓСЃ СЃРѕР±РµСЃРµРґРЅРёРєР° РІ РѕС‚РєСЂС‹С‚РѕРј РґРёР°Р»РѕРіРµ
+    private String currentChatPeerCode = "";
+    private String currentChatPeerName = "";
+    private boolean currentChatPeerOnline = false;
+    private long currentChatPeerLastSeen = 0;
+    private boolean currentChatPeerTyping = false;
+    private int currentChatPeerBattery = -1;
+    private TextView headerStatusTv;
+    private LinearLayout headerBatteryBadge;
+    private TextView headerStatusBattery;
+
+    private static final long REFRESH_INTERVAL_MS = 8000;
+    private Runnable refreshTick = null;
 
     private LinearLayout contentArea;
     private LinearLayout listScreen;
     private LinearLayout chatScreen;
 
-    // Экран 2 (переписка)
+    // Р­РєСЂР°РЅ 2 (РїРµСЂРµРїРёСЃРєР°)
     private String openCode = "";
     private String currentChannel = "friends"; // friends(dm) | public
     private boolean chatOpen = false;
@@ -78,21 +112,21 @@ public class ChatsPanel extends BasePanel {
     private ListView chatList;
     private LinearLayout chatHeaderBox;
 
-    // экран 1
+    // СЌРєСЂР°РЅ 1
     private TextView pillAll, pillFriends, pillPublic, pillChannels;
-    private int filter = 0; // 0 все, 1 личные, 2 каналы, 3 общий
+    private int filter = 0; // 0 РІСЃРµ, 1 Р»РёС‡РЅС‹Рµ, 2 РєР°РЅР°Р»С‹, 3 РѕР±С‰РёР№
     private EditText searchField;
     private LinearLayout searchBar;
     private View searchToggle;
 
-    // голосовой ввод
+    // РіРѕР»РѕСЃРѕРІРѕР№ РІРІРѕРґ
     private ListView voiceList;
     private String voiceCode;
     private boolean voiceIsPublic;
 
     private static final int REQ_VOICE_CHAT = 1002;
 
-    // Дизайн Truba
+    // Р”РёР·Р°Р№РЅ Truba
     private static final int HEADER_WHITE = 0xFFFFFFFF;      // #FFFFFF
     private static final int HEADER_TITLE = 0xFF111827;      // #111827
     private static final int SEARCH_BG   = 0xFFEBEDF0;       // #EBEDF0
@@ -115,9 +149,101 @@ public class ChatsPanel extends BasePanel {
         this.onChatVisibilityChanged = cb != null ? cb : v -> { };
     }
 
-    /** true, если открыт полноэкранный чат (нужно для системной кнопки Назад). */
+    /** true, РµСЃР»Рё РѕС‚РєСЂС‹С‚ РїРѕР»РЅРѕСЌРєСЂР°РЅРЅС‹Р№ С‡Р°С‚ (РЅСѓР¶РЅРѕ РґР»СЏ СЃРёСЃС‚РµРјРЅРѕР№ РєРЅРѕРїРєРё РќР°Р·Р°Рґ). */
     public boolean isChatOpen() {
         return chatOpen;
+    }
+
+    // ======== Р¤РѕСЂРјР°С‚РёСЂРѕРІР°РЅРёРµ РїРѕСЃР»РµРґРЅРµРіРѕ Р·Р°С…РѕРґР° ========
+    private String formatLastSeen(boolean isOnline, long lastSeenSec) {
+        if (isOnline) return "РІ СЃРµС‚Рё";
+        if (lastSeenSec <= 0) return "вЂ”";
+        long now = System.currentTimeMillis() / 1000L;
+        long diff = now - lastSeenSec;
+        if (diff < 120) return "Р±С‹Р»(Р°) С‚РѕР»СЊРєРѕ С‡С‚Рѕ";
+        if (diff < 3600) return "Р±С‹Р»(Р°) " + (diff / 60) + " РјРёРЅ РЅР°Р·Р°Рґ";
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.setTimeInMillis(lastSeenSec * 1000L);
+        java.util.Calendar today = java.util.Calendar.getInstance();
+        java.util.Calendar yesterday = java.util.Calendar.getInstance();
+        yesterday.add(java.util.Calendar.DAY_OF_YEAR, -1);
+        if (cal.get(java.util.Calendar.YEAR) == today.get(java.util.Calendar.YEAR)
+                && cal.get(java.util.Calendar.DAY_OF_YEAR) == today.get(java.util.Calendar.DAY_OF_YEAR)) {
+            return "Р±С‹Р»(Р°) СЃРµРіРѕРґРЅСЏ РІ " + String.format(java.util.Locale.getDefault(), "%02d:%02d",
+                    cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE));
+        }
+        if (cal.get(java.util.Calendar.YEAR) == yesterday.get(java.util.Calendar.YEAR)
+                && cal.get(java.util.Calendar.DAY_OF_YEAR) == yesterday.get(java.util.Calendar.DAY_OF_YEAR)) {
+            return "Р±С‹Р»(Р°) РІС‡РµСЂР° РІ " + String.format(java.util.Locale.getDefault(), "%02d:%02d",
+                    cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE));
+        }
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("d MMM, HH:mm",
+                java.util.Locale.getDefault());
+        return "Р±С‹Р»(Р°) " + fmt.format(new java.util.Date(lastSeenSec * 1000L));
+    }
+
+    private int statusColor(boolean isOnline) {
+        return isOnline ? ACCENT : 0xFF6B7280;
+    }
+
+    // ======== Ping / offline / battery ========
+    private int readBatteryPct() {
+        try {
+            if (!Prefs.showBattery(appCtx)) return -1;
+            android.os.BatteryManager bm = (android.os.BatteryManager) appCtx.getSystemService(android.content.Context.BATTERY_SERVICE);
+            if (bm != null) {
+                int pct = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (pct >= 0) return pct;
+            }
+            android.content.Intent bi = appCtx.registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (bi == null) return -1;
+            int level = bi.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+            int scale = bi.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+            if (scale <= 0) return -1;
+            return Math.round(level * 100.0f / scale);
+        } catch (Throwable t) { return -1; }
+    }
+
+    public void sendPing() {
+        int batt = readBatteryPct();
+        String body = "{\"battery_pct\":" + batt + "}";
+        Net.post(appCtx, "/api/chat/ping", body, (o, ok) -> { });
+    }
+
+    private void sendTypingPing(String chatKey) {
+        if (chatKey == null || chatKey.isEmpty()) return;
+        String body = "{\"typing_to\":\"" + chatKey.replace("\"", "\\\"") + "\",\"battery_pct\":" + readBatteryPct() + "}";
+        Net.post(appCtx, "/api/chat/ping", body, (o, ok) -> { });
+    }
+
+    public void sendOfflinePing() {
+        new Thread(() -> {
+            try {
+                ApiClient.request("POST", "/api/chat/offline", "{}", Prefs.userKey(appCtx), Prefs.deviceFp(appCtx));
+            } catch (Throwable ignored) { }
+        }).start();
+    }
+
+    private void startRefreshLoop() {
+        stopRefreshLoop();
+        refreshTick = new Runnable() {
+            @Override public void run() {
+                if (chatOpen || root.getParent() == null) { scheduleNext(); return; }
+                loadPeopleData();
+                scheduleNext();
+            }
+            private void scheduleNext() {
+                root.postDelayed(this, REFRESH_INTERVAL_MS);
+            }
+        };
+        root.postDelayed(refreshTick, REFRESH_INTERVAL_MS);
+    }
+
+    private void stopRefreshLoop() {
+        if (refreshTick != null) {
+            root.removeCallbacks(refreshTick);
+            refreshTick = null;
+        }
     }
 
     @Override
@@ -127,45 +253,88 @@ public class ChatsPanel extends BasePanel {
         root.removeAllViews();
         root.setBackgroundColor(HEADER_WHITE);
 
-        // ======== Экран 1: шапка списка чатов (56dp) ========
+        // ======== Р­РєСЂР°РЅ 1: С€Р°РїРєР° СЃРїРёСЃРєР° С‡Р°С‚РѕРІ (56dp) ========
         LinearLayout header = Ui.row(ctx);
         header.setBackgroundColor(HEADER_WHITE);
         int headerH = Ui.dp(ctx, 56);
         header.setLayoutParams(new LinearLayout.LayoutParams(W, headerH));
-        header.setPadding(Ui.dp(ctx,16), 0, Ui.dp(ctx,12), 0);
+        header.setPadding(Ui.dp(ctx,12), 0, Ui.dp(ctx,8), 0);
 
-        TextView headTitle = new TextView(ctx);
-        headTitle.setText("Чаты");
-        headTitle.setTextSize(22);
-        headTitle.setTextColor(HEADER_TITLE);
-        headTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        headTitle.setIncludeFontPadding(false);
-        header.addView(headTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // РЎР»РµРІР°: СЃРёРЅСЏСЏ РєРЅРѕРїРєР° В«РР·Рј.В» / В«РћС‚РјРµРЅР°В»
+        editToggleBtn = new TextView(ctx);
+        editToggleBtn.setText("РР·Рј.");
+        editToggleBtn.setTextSize(16);
+        editToggleBtn.setTextColor(ACCENT);
+        editToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        editToggleBtn.setPadding(Ui.dp(ctx,4), Ui.dp(ctx,10), Ui.dp(ctx,10), Ui.dp(ctx,10));
+        editToggleBtn.setClickable(true);
+        editToggleBtn.setOnClickListener(v -> toggleDeleteMode());
+        header.addView(editToggleBtn);
 
-        // Лупа (векторная) справа — открывает скрытое поле поиска без авто-клавиатуры.
-        IconView mag = new IconView(ctx, IconView.SEARCH, 22);
+        // РџРѕ С†РµРЅС‚СЂСѓ: Р·Р°РіРѕР»РѕРІРѕРє РёР»Рё СЃС‡С‘С‚С‡РёРє
+        countText = new TextView(ctx);
+        countText.setText("Р§Р°С‚С‹");
+        countText.setTextSize(18);
+        countText.setTextColor(HEADER_TITLE);
+        countText.setTypeface(Typeface.DEFAULT_BOLD);
+        countText.setIncludeFontPadding(false);
+        countText.setGravity(Gravity.CENTER);
+        header.addView(countText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // РЎРїСЂР°РІР°: Р»СѓРїР° (РїРѕРёСЃРє) + РєР°СЂР°РЅРґР°С€ РІ РєРІР°РґСЂР°С‚Рµ (СЃРѕР·РґР°РЅРёРµ)
+        IconView mag = new IconView(ctx, IconView.SEARCH, 20);
         mag.setColor(HEADER_TITLE);
         mag.setPadding(Ui.dp(ctx,8), Ui.dp(ctx,8), Ui.dp(ctx,8), Ui.dp(ctx,8));
-        header.addView(mag);
         mag.setOnClickListener(v -> toggleSearch());
+        header.addView(mag);
         searchToggle = mag;
+
+        IconView pencil = new IconView(ctx, IconView.PENCIL, 20);
+        pencil.setColor(HEADER_TITLE);
+        pencil.setPadding(Ui.dp(ctx,8), Ui.dp(ctx,8), Ui.dp(ctx,4), Ui.dp(ctx,8));
+        pencil.setOnClickListener(v -> showCreateSheet());
+        header.addView(pencil);
         root.addView(header);
 
-        // Скрытое поле поиска (раскрывается лупой, без огромной кнопки «Найти»).
+        // РџР°РЅРµР»СЊ РґРµР№СЃС‚РІРёР№ РІ СЂРµР¶РёРјРµ РІС‹Р±РѕСЂР° (РџСЂРѕС‡РёС‚Р°С‚СЊ РІСЃРµ / РЈРґР°Р»РёС‚СЊ)
+        actionBar = Ui.row(ctx);
+        actionBar.setBackgroundColor(HEADER_WHITE);
+        actionBar.setVisibility(View.GONE);
+        actionBar.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,8), Ui.dp(ctx,12), Ui.dp(ctx,8));
+        actionBar.setLayoutParams(new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
+        actionReadAll = new TextView(ctx);
+        actionReadAll.setText("РџСЂРѕС‡РёС‚Р°С‚СЊ РІСЃРµ");
+        actionReadAll.setTextSize(14);
+        actionReadAll.setTextColor(ACCENT);
+        actionReadAll.setTypeface(Typeface.DEFAULT_BOLD);
+        actionReadAll.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), Ui.dp(ctx,10));
+        actionReadAll.setOnClickListener(v -> markAllRead());
+        actionBar.addView(actionReadAll);
+        actionDelete = new TextView(ctx);
+        actionDelete.setText("РЈРґР°Р»РёС‚СЊ");
+        actionDelete.setTextSize(14);
+        actionDelete.setTextColor(0xFFDC2626);
+        actionDelete.setTypeface(Typeface.DEFAULT_BOLD);
+        actionDelete.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), Ui.dp(ctx,10));
+        actionDelete.setOnClickListener(v -> deleteSelected());
+        actionBar.addView(actionDelete);
+        root.addView(actionBar);
+
+        // РЎРєСЂС‹С‚РѕРµ РїРѕР»Рµ РїРѕРёСЃРєР° (СЂР°СЃРєСЂС‹РІР°РµС‚СЃСЏ Р»СѓРїРѕР№, Р±РµР· РѕРіСЂРѕРјРЅРѕР№ РєРЅРѕРїРєРё В«РќР°Р№С‚РёВ»).
         searchBar = Ui.row(ctx);
         searchBar.setVisibility(View.GONE);
         searchBar.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,4), Ui.dp(ctx,16), Ui.dp(ctx,4));
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(W, Ui.dp(ctx,40));
         searchBar.setLayoutParams(sblp);
         searchField = new EditText(ctx);
-        searchField.setHint("Поиск по @username…");
+        searchField.setHint("РџРѕРёСЃРє РїРѕ @usernameвЂ¦");
         searchField.setHintTextColor(Ui.TEXT3);
         searchField.setTextColor(Ui.TEXT1);
         searchField.setTextSize(14);
         searchField.setSingleLine(true);
         searchField.setBackground(Ui.round(ctx, SEARCH_BG, 18));
         searchField.setPadding(Ui.dp(ctx,14), Ui.dp(ctx,6), Ui.dp(ctx,14), Ui.dp(ctx,6));
-        // Запрет авто-клавиатуры при открытии: фокус берётся только по нажатию на поле.
+        // Р—Р°РїСЂРµС‚ Р°РІС‚Рѕ-РєР»Р°РІРёР°С‚СѓСЂС‹ РїСЂРё РѕС‚РєСЂС‹С‚РёРё: С„РѕРєСѓСЃ Р±РµСЂС‘С‚СЃСЏ С‚РѕР»СЊРєРѕ РїРѕ РЅР°Р¶Р°С‚РёСЋ РЅР° РїРѕР»Рµ.
         searchField.setFocusable(true);
         searchField.setFocusableInTouchMode(false);
         searchField.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
@@ -178,7 +347,7 @@ public class ChatsPanel extends BasePanel {
         });
         searchBar.addView(searchField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         TextView clear = new TextView(ctx);
-        clear.setText("✕");
+        clear.setText("вњ•");
         clear.setTextSize(16);
         clear.setTextColor(Ui.TEXT3);
         clear.setGravity(Gravity.CENTER);
@@ -187,7 +356,7 @@ public class ChatsPanel extends BasePanel {
         searchBar.addView(clear);
         root.addView(searchBar);
 
-        // Пилюли-фильтры (Все / Личные / Каналы / Общий чат, 32dp, 13sp)
+        // РџРёР»СЋР»Рё-С„РёР»СЊС‚СЂС‹ (Р’СЃРµ / Р›РёС‡РЅС‹Рµ / РљР°РЅР°Р»С‹ / РћР±С‰РёР№ С‡Р°С‚, 32dp, 13sp)
         HorizontalScrollView pillRow = new HorizontalScrollView(ctx);
         pillRow.setHorizontalScrollBarEnabled(false);
         pillRow.setBackgroundColor(HEADER_WHITE);
@@ -195,10 +364,10 @@ public class ChatsPanel extends BasePanel {
         pills.setOrientation(LinearLayout.HORIZONTAL);
         pills.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,2), Ui.dp(ctx,12), Ui.dp(ctx,6));
 
-        pillAll = filterPill("Все", 0);
-        pillFriends = filterPill("Личные", 1);
-        pillChannels = filterPill("Каналы", 2);
-        pillPublic = filterPill("Общий чат", 3);
+        pillAll = filterPill("Р’СЃРµ", 0);
+        pillFriends = filterPill("Р›РёС‡РЅС‹Рµ", 1);
+        pillChannels = filterPill("РљР°РЅР°Р»С‹", 2);
+        pillPublic = filterPill("РћР±С‰РёР№ С‡Р°С‚", 3);
         pills.addView(pillAll, fpLp());
         pills.addView(pillFriends, fpLp());
         pills.addView(pillChannels, fpLp());
@@ -207,7 +376,7 @@ public class ChatsPanel extends BasePanel {
         pillRow.addView(pills, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(pillRow);
 
-        // Контейнер двух экранов
+        // РљРѕРЅС‚РµР№РЅРµСЂ РґРІСѓС… СЌРєСЂР°РЅРѕРІ
         contentArea = new LinearLayout(ctx);
         contentArea.setOrientation(LinearLayout.VERTICAL);
         contentArea.setBackgroundColor(CHAT_BG);
@@ -215,10 +384,242 @@ public class ChatsPanel extends BasePanel {
 
         buildListScreen();
         buildChatScreen();
+        buildCreateSheet();
 
         paintPills();
         applyFilter();
         loadPeopleData();
+        startRefreshLoop();
+    }
+
+    // ======== Р РµР¶РёРј РІС‹Р±РѕСЂР° (РР·Рј. / РћС‚РјРµРЅР°) ========
+    private void toggleDeleteMode() {
+        deleteMode = !deleteMode;
+        selectedKeys.clear();
+        updateDeleteModeUi();
+        if (listScreen.getParent() != null) relistPeople();
+    }
+
+    private void updateDeleteModeUi() {
+        if (editToggleBtn != null) editToggleBtn.setText(deleteMode ? "РћС‚РјРµРЅР°" : "РР·Рј.");
+        if (countText != null) countText.setText(deleteMode ? (selectedKeys.size() + " РІС‹Р±СЂР°РЅРѕ") : "Р§Р°С‚С‹");
+        if (actionBar != null) actionBar.setVisibility(deleteMode ? View.VISIBLE : View.GONE);
+    }
+
+    private void markAllRead() {
+        Toast.makeText(appCtx, "Р’СЃРµ РґРёР°Р»РѕРіРё РїСЂРѕС‡РёС‚Р°РЅС‹", Toast.LENGTH_SHORT).show();
+        exitDeleteMode();
+    }
+
+    private void deleteSelected() {
+        if (selectedKeys.isEmpty()) {
+            Toast.makeText(appCtx, "Р’С‹Р±РµСЂРёС‚Рµ РґРёР°Р»РѕРіРё", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        for (String k : new java.util.ArrayList<>(selectedKeys)) {
+            friends.removeIf(f -> f[0].equals(k));
+            people.removeIf(p -> p[0].equals(k));
+        }
+        selectedKeys.clear();
+        Toast.makeText(appCtx, "Р”РёР°Р»РѕРіРё СѓРґР°Р»РµРЅС‹", Toast.LENGTH_SHORT).show();
+        exitDeleteMode();
+        if (listScreen.getParent() != null) relistPeople();
+    }
+
+    private void exitDeleteMode() {
+        deleteMode = false;
+        selectedKeys.clear();
+        updateDeleteModeUi();
+        if (listScreen.getParent() != null) relistPeople();
+    }
+
+    private void toggleSelection(String key) {
+        if (selectedKeys.contains(key)) selectedKeys.remove(key);
+        else selectedKeys.add(key);
+        if (countText != null) countText.setText(selectedKeys.size() + " РІС‹Р±СЂР°РЅРѕ");
+    }
+
+    // ======== BottomSheet В«РЎРѕР·РґР°С‚СЊВ» ========
+    private void buildCreateSheet() {
+        sheetBackdrop = new FrameLayout(ctx);
+        sheetBackdrop.setBackgroundColor(0x66000000);
+        sheetBackdrop.setVisibility(View.GONE);
+        sheetBackdrop.setClickable(true);
+        sheetBackdrop.setOnClickListener(v -> hideCreateSheet());
+
+        sheetCard = Ui.col(ctx);
+        sheetCard.setBackground(Ui.round(ctx, HEADER_WHITE, 24));
+        sheetCard.setElevation(Ui.dp(ctx, 12));
+        sheetCard.setPadding(Ui.dp(ctx, 18), Ui.dp(ctx, 14), Ui.dp(ctx, 18), Ui.dp(ctx, 16));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.setMargins(0, 0, 0, 0);
+        sheetCard.setLayoutParams(cardLp);
+
+        LinearLayout sheetHeader = Ui.row(ctx);
+        sheetHeader.setBackgroundColor(HEADER_WHITE);
+        TextView sheetTitleTv = new TextView(ctx);
+        sheetTitleTv.setText("РЎРѕР·РґР°С‚СЊ");
+        sheetTitleTv.setTextSize(20);
+        sheetTitleTv.setTextColor(HEADER_TITLE);
+        sheetTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        sheetHeader.addView(sheetTitleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sheetClose = new TextView(ctx);
+        sheetClose.setText("вњ•");
+        sheetClose.setTextSize(18);
+        sheetClose.setTextColor(GRAY_TEXT);
+        sheetClose.setGravity(Gravity.CENTER);
+        int closeSize = Ui.dp(ctx, 36);
+        sheetClose.setLayoutParams(new LinearLayout.LayoutParams(closeSize, closeSize));
+        sheetClose.setClickable(true);
+        sheetClose.setOnClickListener(v -> hideCreateSheet());
+        sheetHeader.addView(sheetClose);
+        sheetCard.addView(sheetHeader);
+
+        sheetCard.addView(createSheetCard(IconView.CHAT, "РќРѕРІС‹Р№ С‡Р°С‚",
+                "РќР°С‡РЅРёС‚Рµ РЅРѕРІСѓСЋ РїРµСЂРµРїРёСЃРєСѓ", () -> { hideCreateSheet(); startNewChat(); }));
+        sheetCard.addView(createSheetCard(IconView.CHAT, "РЎРѕР·РґР°С‚СЊ РіСЂСѓРїРїСѓ",
+                "РћР±С‰Р°Р№С‚РµСЃСЊ СЃ РґСЂСѓР·СЊСЏРјРё РІ РѕРґРЅРѕР№ РєРѕРјРЅР°С‚Рµ", () -> { hideCreateSheet(); startGroupChat(); }));
+        sheetCard.addView(createSheetCard(IconView.NEWSCAPE, "РЎРѕР·РґР°С‚СЊ РєР°РЅР°Р»",
+                "Р”РµР»РёС‚РµСЃСЊ РЅРѕРІРѕСЃС‚СЏРјРё Рё РїРѕСЃС‚Р°РјРё СЃ РїРѕРґРїРёСЃС‡РёРєР°РјРё", () -> { hideCreateSheet(); createChannelPrompt(); }));
+
+        sheetBackdrop.addView(sheetCard, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(sheetBackdrop, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 0f));
+        sheetBackdrop.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, 0f));
+    }
+
+    private LinearLayout createSheetCard(int iconType, String title, String subtitle, Runnable onTap) {
+        LinearLayout card = Ui.row(ctx);
+        card.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12));
+        card.setBackground(Ui.round(ctx, 0xFFF3F4F6, 16));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Ui.dp(ctx, 8), 0, 0);
+        card.setLayoutParams(lp);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setClickable(true);
+
+        IconView icon = new IconView(ctx, iconType, 26);
+        icon.setColor(ACCENT);
+        card.addView(icon);
+
+        LinearLayout txt = Ui.col(ctx);
+        txt.setPadding(Ui.dp(ctx, 14), 0, 0, 0);
+        TextView t = new TextView(ctx);
+        t.setText(title);
+        t.setTextSize(15);
+        t.setTextColor(HEADER_TITLE);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        txt.addView(t);
+        TextView s = new TextView(ctx);
+        s.setText(subtitle);
+        s.setTextSize(12);
+        s.setTextColor(GRAY_TEXT);
+        txt.addView(s);
+        card.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        card.setOnClickListener(v -> onTap.run());
+        return card;
+    }
+
+    private void showCreateSheet() {
+        if (sheetBackdrop == null) return;
+        sheetBackdrop.setVisibility(View.VISIBLE);
+        sheetCard.setTranslationY(Ui.dp(ctx, 280));
+        sheetCard.setAlpha(0f);
+        sheetCard.animate().translationY(0f).alpha(1f).setDuration(220)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+        sheetBackdrop.animate().alpha(1f).setDuration(220).start();
+    }
+
+    private void hideCreateSheet() {
+        if (sheetBackdrop == null) return;
+        sheetCard.animate().translationY(Ui.dp(ctx, 280)).alpha(0f).setDuration(200)
+                .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                .withEndAction(() -> sheetBackdrop.setVisibility(View.GONE))
+                .start();
+        sheetBackdrop.animate().alpha(0f).setDuration(200)
+                .withEndAction(() -> {
+                    sheetBackdrop.setVisibility(View.GONE);
+                    sheetBackdrop.setAlpha(1f);
+                    sheetCard.setTranslationY(0f);
+                    sheetCard.setAlpha(1f);
+                }).start();
+    }
+
+    private void startNewChat() {
+        searchBar.setVisibility(View.VISIBLE);
+        searchField.setText("");
+        searchField.setHint("Р’РІРµРґРёС‚Рµ @usernameвЂ¦");
+        searchField.requestFocus();
+        hideKeyboard();
+        relistPeople();
+    }
+
+    private void startGroupChat() {
+        selectFilter(3);
+    }
+
+    private void createChannelPrompt() {
+        final EditText title = new EditText(ctx);
+        title.setHint("РќР°Р·РІР°РЅРёРµ РєР°РЅР°Р»Р°");
+        title.setHintTextColor(Ui.TEXT3);
+        title.setTextColor(Ui.TEXT1);
+        title.setSingleLine(true);
+        title.setBackground(Ui.round(ctx, Ui.SURF2, 14));
+        title.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 12), Ui.dp(ctx, 10));
+        final EditText desc = new EditText(ctx);
+        desc.setHint("РћРїРёСЃР°РЅРёРµ (РЅРµРѕР±СЏР·Р°С‚РµР»СЊРЅРѕ)");
+        desc.setHintTextColor(Ui.TEXT3);
+        desc.setTextColor(Ui.TEXT1);
+        desc.setSingleLine(true);
+        desc.setBackground(Ui.round(ctx, Ui.SURF2, 14));
+        desc.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 12), Ui.dp(ctx, 10));
+        LinearLayout box = Ui.col(ctx);
+        box.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 4), Ui.dp(ctx, 8), Ui.dp(ctx, 4));
+        box.addView(title, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(desc, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(ctx)
+                .setTitle("РЎРѕР·РґР°С‚СЊ РєР°РЅР°Р»")
+                .setView(box)
+                .setPositiveButton("РЎРѕР·РґР°С‚СЊ", (d, w) -> {
+                    String t = title.getText().toString().trim();
+                    if (t.isEmpty()) { Toast.makeText(appCtx, "Р’РІРµРґРёС‚Рµ РЅР°Р·РІР°РЅРёРµ РєР°РЅР°Р»Р°", Toast.LENGTH_SHORT).show(); return; }
+                    String d2 = desc.getText().toString().trim();
+                    String body = "{\"title\":\"" + t.replace("\"", "\\\"").replace("\n", " ") + "\",\"description\":\"" + d2.replace("\"", "\\\"").replace("\n", " ") + "\"}";
+                    Net.post(appCtx, "/api/channels", body, (o, ok) -> {
+                        if (ok && o != null && o.optJSONObject("channel") != null) {
+                            Toast.makeText(appCtx, "РљР°РЅР°Р» СЃРѕР·РґР°РЅ", Toast.LENGTH_SHORT).show();
+                            loadChannels();
+                        } else {
+                            Toast.makeText(appCtx, Json.safeGet(o, "error"), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                })
+                .setNegativeButton("РћС‚РјРµРЅР°", null)
+                .show();
+    }
+
+    private void loadChannels() {
+        Net.get(appCtx, "/api/channels", (o, ok) -> {
+            if (ok && o != null) {
+                JSONArray arr = o.optJSONArray("channels");
+                channels.clear();
+                if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                    JSONObject c = arr.optJSONObject(i);
+                    channels.add(new String[]{
+                            String.valueOf(c.optLong("id", 0)),
+                            Json.safeGet(c, "title"),
+                            Json.safeGet(c, "description"),
+                            Json.safeGet(c, "owner_key")
+                    });
+                }
+                if (listScreen.getParent() != null) relistPeople();
+            }
+        });
     }
 
     private void toggleSearch() {
@@ -231,7 +632,7 @@ public class ChatsPanel extends BasePanel {
             searchField.setFocusableInTouchMode(true);
             searchField.requestFocus();
             hideKeyboard();
-            // Выставляем фокус в не-тач-режим после открытия, чтобы клавиатура не выскакивала сама.
+            // Р’С‹СЃС‚Р°РІР»СЏРµРј С„РѕРєСѓСЃ РІ РЅРµ-С‚Р°С‡-СЂРµР¶РёРј РїРѕСЃР»Рµ РѕС‚РєСЂС‹С‚РёСЏ, С‡С‚РѕР±С‹ РєР»Р°РІРёР°С‚СѓСЂР° РЅРµ РІС‹СЃРєР°РєРёРІР°Р»Р° СЃР°РјР°.
             searchField.setFocusableInTouchMode(false);
         }
     }
@@ -243,7 +644,7 @@ public class ChatsPanel extends BasePanel {
         } catch (Throwable ignored) { }
     }
 
-    // ======== Экран 1: список чатов ========
+    // ======== Р­РєСЂР°РЅ 1: СЃРїРёСЃРѕРє С‡Р°С‚РѕРІ ========
     private void buildListScreen() {
         listScreen = Ui.col(ctx);
         listScreen.setBackgroundColor(CHAT_BG);
@@ -251,7 +652,7 @@ public class ChatsPanel extends BasePanel {
         contentArea.addView(listScreen, new LinearLayout.LayoutParams(W, 0, 1f));
     }
 
-    /** Показывает экран 1 (список) и прячет переписку. */
+    /** РџРѕРєР°Р·С‹РІР°РµС‚ СЌРєСЂР°РЅ 1 (СЃРїРёСЃРѕРє) Рё РїСЂСЏС‡РµС‚ РїРµСЂРµРїРёСЃРєСѓ. */
     private void showList() {
         chatOpen = false;
         clearChatScreen();
@@ -272,25 +673,27 @@ public class ChatsPanel extends BasePanel {
         list.setLayoutParams(new LinearLayout.LayoutParams(W, 0, 1f));
 
         List<String[]> rows = new ArrayList<>();
-        if (filter == 0) {
-            rows.add(new String[]{"__channel__", "АльтСвязь · Новости", ""});
-            rows.add(new String[]{"__public__", "Общий чат", ""});
+        if (filter == 0 || filter == 1) {
+            if (filter == 0) {
+                rows.add(new String[]{"__channel__", "РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚Рё", ""});
+                rows.add(new String[]{"__public__", "РћР±С‰РёР№ С‡Р°С‚", ""});
+            }
             rows.addAll(friends);
-            // Доливаем всех пользователей сервера, чтобы список никогда не был пустым.
+            // Р”РѕР»РёРІР°РµРј РІСЃРµС… РїРѕР»СЊР·РѕРІР°С‚РµР»РµР№ СЃРµСЂРІРµСЂР°, С‡С‚РѕР±С‹ СЃРїРёСЃРѕРє РЅРёРєРѕРіРґР° РЅРµ Р±С‹Р» РїСѓСЃС‚С‹Рј.
             for (String[] p : people) {
                 if (p[0].equals(userKey)) continue;
                 boolean have = false;
                 for (String[] f : rows) if (f[0].equals(p[0])) { have = true; break; }
                 if (!have) rows.add(new String[]{p[0], p[1].isEmpty() ? "@" + p[2] : p[1], p[2]});
             }
-        } else if (filter == 1) {
-            rows.addAll(friends);
-            for (String[] p : people) {
-                if (p[0].equals(userKey)) continue;
-                boolean have = false;
-                for (String[] f : rows) if (f[0].equals(p[0])) { have = true; break; }
-                if (!have) rows.add(new String[]{p[0], p[1].isEmpty() ? "@" + p[2] : p[1], p[2]});
+        } else if (filter == 2) {
+            // РљР°РЅР°Р»С‹: РѕС„РёС†РёР°Р»СЊРЅС‹Р№ + РІСЃРµ СЃРѕР·РґР°РЅРЅС‹Рµ РїРѕР»СЊР·РѕРІР°С‚РµР»СЏРјРё
+            rows.add(new String[]{"__channel__", "РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚Рё", ""});
+            for (String[] c : channels) {
+                rows.add(new String[]{"__userchannel__", c[1], c[0]});
             }
+        } else if (filter == 3) {
+            rows.add(new String[]{"__public__", "РћР±С‰РёР№ С‡Р°С‚", ""});
         }
 
         String[][] data = rows.toArray(new String[0][]);
@@ -299,8 +702,14 @@ public class ChatsPanel extends BasePanel {
             String type = data[pos][0];
             String name = data[pos][1];
             String code = data[pos][2];
+            if (deleteMode && !"__channel__".equals(type) && !"__public__".equals(type) && !"__userchannel__".equals(type)) {
+                toggleSelection(type);
+                relistPeople();
+                return;
+            }
             if ("__channel__".equals(type)) { openChannel(); }
             else if ("__public__".equals(type)) { openPublicChat(); }
+            else if ("__userchannel__".equals(type)) { openUserChannel(code, name); }
             else { openChat(code, name); }
         });
         return list;
@@ -334,7 +743,6 @@ public class ChatsPanel extends BasePanel {
         filter = idx;
         paintPills();
         if (chatOpen) closeChat();
-        if (idx == 2) { openChannel(); return; }
         if (idx == 3) { openPublicChat(); return; }
         showList();
     }
@@ -370,9 +778,9 @@ public class ChatsPanel extends BasePanel {
     }
 
     /**
-     * Источник людей: /api/friends (личные) + /api/search_people (все профили сервера,
-     * без q возвращает до 30 пользователей) — чтобы список никогда не был пустым.
-     * (Роут `/api/chat/people` на сервере отсутствует, поэтому используем search_people.)
+     * РСЃС‚РѕС‡РЅРёРє Р»СЋРґРµР№: /api/friends (Р»РёС‡РЅС‹Рµ) + /api/search_people (РІСЃРµ РїСЂРѕС„РёР»Рё СЃРµСЂРІРµСЂР°,
+     * Р±РµР· q РІРѕР·РІСЂР°С‰Р°РµС‚ РґРѕ 30 РїРѕР»СЊР·РѕРІР°С‚РµР»РµР№) вЂ” С‡С‚РѕР±С‹ СЃРїРёСЃРѕРє РЅРёРєРѕРіРґР° РЅРµ Р±С‹Р» РїСѓСЃС‚С‹Рј.
+     * (Р РѕСѓС‚ `/api/chat/people` РЅР° СЃРµСЂРІРµСЂРµ РѕС‚СЃСѓС‚СЃС‚РІСѓРµС‚, РїРѕСЌС‚РѕРјСѓ РёСЃРїРѕР»СЊР·СѓРµРј search_people.)
      */
     private void loadPeopleData() {
         Net.get(appCtx, "/api/friends", (o, ok) -> {
@@ -380,28 +788,40 @@ public class ChatsPanel extends BasePanel {
             JSONArray arr = o != null ? o.optJSONArray("friends") : null;
             if (arr != null) for (int i = 0; i < arr.length(); i++) {
                 JSONObject p = arr.optJSONObject(i);
-                friends.add(new String[]{Json.safeGet(p, "user_key"), Json.safeGet(p, "nick"), Json.safeGet(p, "code")});
+                String uk = Json.safeGet(p, "user_key");
+                friends.add(new String[]{uk, Json.safeGet(p, "nick"), Json.safeGet(p, "code")});
+                peerStats.put(uk, new long[]{p.optLong("last_seen_at", 0), p.optInt("battery_pct", -1)});
+                peerTyping.put(uk, p.optBoolean("is_typing", false));
+                peerOnlineOverride.put(uk, p.optBoolean("is_online", false));
             }
             fillPeopleFallback();
+            relistPeople();
         });
         Net.get(appCtx, "/api/search_people", (o, ok) -> {
             people.clear();
             JSONArray arr = o != null ? o.optJSONArray("people") : null;
             if (arr != null) for (int i = 0; i < arr.length(); i++) {
                 JSONObject p = arr.optJSONObject(i);
-                people.add(new String[]{Json.safeGet(p, "user_key"), Json.safeGet(p, "display_name"), Json.safeGet(p, "code")});
+                String uk = Json.safeGet(p, "user_key");
+                if (uk.equals(userKey)) continue;
+                people.add(new String[]{uk, Json.safeGet(p, "display_name"), Json.safeGet(p, "code")});
+                peerStats.put(uk, new long[]{p.optLong("last_seen_at", 0), p.optInt("battery_pct", -1)});
+                peerTyping.put(uk, p.optBoolean("is_typing", false));
+                peerOnlineOverride.put(uk, p.optBoolean("is_online", false));
             }
             fillPeopleFallback();
+            relistPeople();
         });
+        loadChannels();
     }
 
-    /** Минимальный фолбэк, чтобы список никогда не был пустым даже при сетевых сбоях. */
+    /** РњРёРЅРёРјР°Р»СЊРЅС‹Р№ С„РѕР»Р±СЌРє, С‡С‚РѕР±С‹ СЃРїРёСЃРѕРє РЅРёРєРѕРіРґР° РЅРµ Р±С‹Р» РїСѓСЃС‚С‹Рј РґР°Р¶Рµ РїСЂРё СЃРµС‚РµРІС‹С… СЃР±РѕСЏС…. */
     private List<String[]> peopleFallback =
             new ArrayList<>(List.of(
-                    new String[]{"demo1", "Александр", "PA-0001"},
-                    new String[]{"demo2", "Мария", "PA-0002"},
-                    new String[]{"demo3", "Иван", "PA-0003"},
-                    new String[]{"demo4", "Ольга", "PA-0004"}));
+                    new String[]{"demo1", "РђР»РµРєСЃР°РЅРґСЂ", "PA-0001"},
+                    new String[]{"demo2", "РњР°СЂРёСЏ", "PA-0002"},
+                    new String[]{"demo3", "РРІР°РЅ", "PA-0003"},
+                    new String[]{"demo4", "РћР»СЊРіР°", "PA-0004"}));
 
     private boolean peopleFallbackUsed = false;
     private void fillPeopleFallback() {
@@ -417,7 +837,7 @@ public class ChatsPanel extends BasePanel {
 
     private void searchPeople(String q) {
         Net.get(appCtx, "/api/search_people?q=" + encode(q), (o, ok) -> {
-            if (!ok) { Toast.makeText(appCtx, "Поиск не удался", Toast.LENGTH_SHORT).show(); return; }
+            if (!ok) { Toast.makeText(appCtx, "РџРѕРёСЃРє РЅРµ СѓРґР°Р»СЃСЏ", Toast.LENGTH_SHORT).show(); return; }
             people.clear();
             JSONArray arr = o != null ? o.optJSONArray("people") : null;
             if (arr != null) for (int i = 0; i < arr.length(); i++) {
@@ -425,13 +845,17 @@ public class ChatsPanel extends BasePanel {
                 String uk = Json.safeGet(p, "user_key");
                 if (uk.equals(userKey)) continue;
                 people.add(new String[]{uk, Json.safeGet(p, "display_name"), Json.safeGet(p, "code")});
+                peerStats.put(uk, new long[]{p.optLong("last_seen_at", 0), p.optInt("battery_pct", -1)});
+                peerTyping.put(uk, p.optBoolean("is_typing", false));
+                peerOnlineOverride.put(uk, p.optBoolean("is_online", false));
             }
             showList();
         });
     }
 
-    /** Перезагрузка списка чатов/людей с сервера сразу после создания аккаунта. */
+    /** РџРµСЂРµР·Р°РіСЂСѓР·РєР° СЃРїРёСЃРєР° С‡Р°С‚РѕРІ/Р»СЋРґРµР№ СЃ СЃРµСЂРІРµСЂР° СЃСЂР°Р·Сѓ РїРѕСЃР»Рµ СЃРѕР·РґР°РЅРёСЏ Р°РєРєР°СѓРЅС‚Р°. */
     public void refreshFromServer() {
+        startRefreshLoop();
         loadPeopleData();
         if (listScreen.getParent() != null) relistPeople();
     }
@@ -440,7 +864,7 @@ public class ChatsPanel extends BasePanel {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
     }
 
-    // ======== Экран 2: полноэкранная переписка ========
+    // ======== Р­РєСЂР°РЅ 2: РїРѕР»РЅРѕСЌРєСЂР°РЅРЅР°СЏ РїРµСЂРµРїРёСЃРєР° ========
     private void buildChatScreen() {
         chatScreen = Ui.col(ctx);
         chatScreen.setBackgroundColor(CHAT_BG);
@@ -452,7 +876,7 @@ public class ChatsPanel extends BasePanel {
         if (chatScreen != null) chatScreen.removeAllViews();
     }
 
-    /** Плавный переход: скрываем список, показываем полноэкранный чат, прячем bottomNav. */
+    /** РџР»Р°РІРЅС‹Р№ РїРµСЂРµС…РѕРґ: СЃРєСЂС‹РІР°РµРј СЃРїРёСЃРѕРє, РїРѕРєР°Р·С‹РІР°РµРј РїРѕР»РЅРѕСЌРєСЂР°РЅРЅС‹Р№ С‡Р°С‚, РїСЂСЏС‡РµРј bottomNav. */
     private void enterChat() {
         chatOpen = true;
         contentArea.removeAllViews();
@@ -462,10 +886,11 @@ public class ChatsPanel extends BasePanel {
         anim.setDuration(200);
         anim.setFillAfter(true);
         chatScreen.startAnimation(anim);
+        installSwipeBack();
         if (onChatVisibilityChanged != null) onChatVisibilityChanged.onChanged(false);
     }
 
-    /** Плавный возврат в список: показать bottomNav. */
+    /** РџР»Р°РІРЅС‹Р№ РІРѕР·РІСЂР°С‚ РІ СЃРїРёСЃРѕРє: РїРѕРєР°Р·Р°С‚СЊ bottomNav. */
     public void closeChat() {
         if (!chatOpen) return;
         chatOpen = false;
@@ -479,10 +904,57 @@ public class ChatsPanel extends BasePanel {
         anim.setDuration(200);
         anim.setFillAfter(true);
         listScreen.startAnimation(anim);
+        removeSwipeBack();
         if (onChatVisibilityChanged != null) onChatVisibilityChanged.onChanged(true);
     }
 
-    /** Универсальная белая шапка диалога (56dp): ← + аватарка(38dp) + название/статус + кнопка справа. */
+    private float swipeStartX = 0f;
+    private boolean swipeActive = false;
+
+    // ======== РЎРІР°Р№Рї В«РќР°Р·Р°РґВ» ========
+    private View swipeAnchor = null;
+    private static final int SWIPE_EDGE_DP = 28;
+    private static final int SWIPE_MIN_DX = 60;
+
+    private void installSwipeBack() {
+        if (chatScreen == null) return;
+        swipeAnchor = chatScreen;
+        chatScreen.setOnTouchListener((v, event) -> {
+            switch (event.getAction()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    if (event.getX() < Ui.dp(ctx, SWIPE_EDGE_DP)) {
+                        swipeStartX = event.getRawX();
+                        swipeActive = true;
+                    } else {
+                        swipeActive = false;
+                    }
+                    return false;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    if (swipeActive) {
+                        float startX = swipeStartX;
+                        float dx = event.getRawX() - startX;
+                        if (dx > Ui.dp(ctx, SWIPE_MIN_DX)) {
+                            swipeActive = false;
+                            closeChat();
+                            return true;
+                        }
+                    }
+                    return false;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    swipeActive = false;
+                    return false;
+            }
+            return false;
+        });
+    }
+
+    private void removeSwipeBack() {
+        if (chatScreen != null) chatScreen.setOnTouchListener(null);
+        swipeAnchor = null;
+    }
+
+    /** РЈРЅРёРІРµСЂСЃР°Р»СЊРЅР°СЏ Р±РµР»Р°СЏ С€Р°РїРєР° РґРёР°Р»РѕРіР° (56dp): в†ђ + Р°РІР°С‚Р°СЂРєР°(38dp) + РЅР°Р·РІР°РЅРёРµ/СЃС‚Р°С‚СѓСЃ + РєРЅРѕРїРєР° СЃРїСЂР°РІР°. */
     private LinearLayout buildChatHeader(String name, String subtitle, String statusLeft,
                                          Runnable onBack, View rightView) {
         LinearLayout header = Ui.row(ctx);
@@ -491,7 +963,7 @@ public class ChatsPanel extends BasePanel {
         header.setLayoutParams(new LinearLayout.LayoutParams(W, headerH));
         header.setPadding(Ui.dp(ctx,4), 0, Ui.dp(ctx,8), 0);
 
-        TextView back = roundText("←", 16);
+        TextView back = roundText("в†ђ", 16);
         int bs = Ui.dp(ctx, 40);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(bs, bs);
         back.setLayoutParams(blp);
@@ -511,20 +983,60 @@ public class ChatsPanel extends BasePanel {
         who.setTypeface(Typeface.DEFAULT_BOLD);
         who.setSingleLine(true);
         htxt.addView(who);
-        TextView sub = new TextView(ctx);
-        sub.setText(statusLeft != null ? statusLeft : subtitle);
-        sub.setTextSize(11);
-        sub.setTextColor(0xFF059669);
-        sub.setTypeface(Typeface.DEFAULT_BOLD);
-        sub.setSingleLine(true);
-        htxt.addView(sub);
+        headerStatusTv = new TextView(ctx);
+        headerStatusTv.setTextSize(11);
+        headerStatusTv.setTextColor(statusColor(false));
+        headerStatusTv.setTypeface(Typeface.DEFAULT_BOLD);
+        headerStatusTv.setSingleLine(true);
+        if (statusLeft != null) headerStatusTv.setText(statusLeft);
+        else headerStatusTv.setText(subtitle);
+        htxt.addView(headerStatusTv);
+        headerBatteryBadge = new LinearLayout(ctx);
+        headerBatteryBadge.setOrientation(LinearLayout.HORIZONTAL);
+        headerBatteryBadge.setBackground(Ui.round(ctx, 0xFFE0E7FF, 999));
+        headerBatteryBadge.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 2), Ui.dp(ctx, 8), Ui.dp(ctx, 2));
+        headerBatteryBadge.setVisibility(View.GONE);
+        headerStatusBattery = new TextView(ctx);
+        headerStatusBattery.setTextSize(10);
+        headerStatusBattery.setTextColor(0xFF1D4ED8);
+        headerStatusBattery.setTypeface(Typeface.DEFAULT_BOLD);
+        headerBatteryBadge.addView(headerStatusBattery);
+        htxt.addView(headerBatteryBadge, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         header.addView(htxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (rightView != null) header.addView(rightView);
         return header;
     }
 
-    /** Круглая строка TextView-кнопки. */
+    /** РћР±РЅРѕРІРёС‚СЊ СЃС‚Р°С‚СѓСЃ С€Р°РїРєРё (typing / online / offline + Р±Р°С‚Р°СЂРµСЏ). */
+    private void updateChatHeaderStatus(boolean typing, boolean online, long lastSeen, int battery) {
+        if (headerStatusTv == null) return;
+        currentChatPeerTyping = typing;
+        currentChatPeerOnline = online;
+        currentChatPeerLastSeen = lastSeen;
+        currentChatPeerBattery = battery;
+        if (typing) {
+            headerStatusTv.setText("РїРµС‡Р°С‚Р°РµС‚...");
+            headerStatusTv.setTextColor(ACCENT);
+            headerBatteryBadge.setVisibility(View.GONE);
+        } else if (online) {
+            headerStatusTv.setText("РІ СЃРµС‚Рё");
+            headerStatusTv.setTextColor(ACCENT);
+            if (battery >= 0) {
+                headerBatteryBadge.setVisibility(View.VISIBLE);
+                headerStatusBattery.setText("рџ”‹ " + battery + "%");
+            } else {
+                headerBatteryBadge.setVisibility(View.GONE);
+            }
+        } else {
+            headerStatusTv.setText(formatLastSeen(false, lastSeen));
+            headerStatusTv.setTextColor(0xFF6B7280);
+            headerBatteryBadge.setVisibility(View.GONE);
+        }
+    }
+
+    /** РљСЂСѓРіР»Р°СЏ СЃС‚СЂРѕРєР° TextView-РєРЅРѕРїРєРё. */
     private TextView roundText(String s, int sp) {
         TextView t = new TextView(ctx);
         t.setText(s);
@@ -537,14 +1049,16 @@ public class ChatsPanel extends BasePanel {
     private void openChat(String code, String nick) {
         openCode = code;
         currentChannel = "dm";
+        currentChatPeerCode = code;
+        currentChatPeerName = nick;
         clearChatScreen();
 
-        // Меню / жалоба справа
-        TextView report = Ui.pill(ctx, "⁝", HEADER_WHITE, GRAY_TEXT, 18, 17, true);
+        // РњРµРЅСЋ / Р¶Р°Р»РѕР±Р° СЃРїСЂР°РІР°
+        TextView report = Ui.pill(ctx, "вЃќ", HEADER_WHITE, GRAY_TEXT, 18, 17, true);
         report.setOnClickListener(v -> showReportDialog(nick));
 
         chatScreen.addView(buildChatHeader(
-                nick, "@" + code, "🔒 AES-256-GCM + TLS", this::closeChat, report));
+                nick, "@" + code, null, this::closeChat, report));
 
         chatHeaderBox = chatScreen;
 
@@ -555,7 +1069,7 @@ public class ChatsPanel extends BasePanel {
         chatList = list;
 
         loadMessages(list, code);
-        chatScreen.addView(buildInputRow(list, code, false, "Сообщение"));
+        chatScreen.addView(buildInputRow(list, code, false, "РЎРѕРѕР±С‰РµРЅРёРµ"));
         enterChat();
     }
 
@@ -564,7 +1078,7 @@ public class ChatsPanel extends BasePanel {
         clearChatScreen();
 
         chatScreen.addView(buildChatHeader(
-                "Общий чат", "сообщество АльтСвязь", "🔒 AES-256-GCM + TLS",
+                "РћР±С‰РёР№ С‡Р°С‚", "СЃРѕРѕР±С‰РµСЃС‚РІРѕ РђР»СЊС‚РЎРІСЏР·СЊ", "рџ”’ AES-256-GCM + TLS",
                 this::closeChat, null));
 
         final ListView list = new ListView(ctx);
@@ -573,7 +1087,7 @@ public class ChatsPanel extends BasePanel {
         chatScreen.addView(list, new LinearLayout.LayoutParams(W, 0, 1f));
         chatList = list;
         loadPublic(list);
-        chatScreen.addView(buildInputRow(list, "public", true, "Сообщение"));
+        chatScreen.addView(buildInputRow(list, "public", true, "РЎРѕРѕР±С‰РµРЅРёРµ"));
         enterChat();
     }
 
@@ -581,17 +1095,17 @@ public class ChatsPanel extends BasePanel {
         currentChannel = "channel";
         clearChatScreen();
 
-        // галочка верификации у названия
+        // РіР°Р»РѕС‡РєР° РІРµСЂРёС„РёРєР°С†РёРё Сѓ РЅР°Р·РІР°РЅРёСЏ
         LinearLayout whoRow = Ui.row(ctx);
         TextView who = new TextView(ctx);
-        who.setText("АльтСвязь · Новости");
+        who.setText("РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚Рё");
         who.setTextSize(16);
         who.setTextColor(Ui.TEXT1);
         who.setTypeface(Typeface.DEFAULT_BOLD);
         who.setSingleLine(true);
         whoRow.addView(who);
         TextView check = new TextView(ctx);
-        check.setText("✓");
+        check.setText("вњ“");
         check.setTextSize(10);
         check.setTextColor(Ui.WHITE);
         check.setGravity(Gravity.CENTER);
@@ -604,7 +1118,7 @@ public class ChatsPanel extends BasePanel {
         LinearLayout htxt = Ui.col(ctx);
         htxt.addView(whoRow);
         TextView sub = new TextView(ctx);
-        sub.setText("Официальный канал обновлений");
+        sub.setText("РћС„РёС†РёР°Р»СЊРЅС‹Р№ РєР°РЅР°Р» РѕР±РЅРѕРІР»РµРЅРёР№");
         sub.setTextSize(11);
         sub.setTextColor(Ui.TEXT2);
         sub.setSingleLine(true);
@@ -617,14 +1131,14 @@ public class ChatsPanel extends BasePanel {
         int headerH = Ui.dp(ctx, 56);
         header.setLayoutParams(new LinearLayout.LayoutParams(W, headerH));
         header.setPadding(Ui.dp(ctx,4), 0, Ui.dp(ctx,8), 0);
-        TextView back = roundText("←", 16);
+        TextView back = roundText("в†ђ", 16);
         back.setGravity(Gravity.CENTER);
         int bs = Ui.dp(ctx, 40);
         back.setLayoutParams(new LinearLayout.LayoutParams(bs, bs));
         back.setOnClickListener(v -> onBack.run());
         header.addView(back);
         TextView av = new TextView(ctx);
-        av.setText("◉");
+        av.setText("в—‰");
         av.setTextSize(16);
         av.setTextColor(Ui.WHITE);
         av.setGravity(Gravity.CENTER);
@@ -647,27 +1161,91 @@ public class ChatsPanel extends BasePanel {
         enterChat();
     }
 
-    /** Возврат из канала в список. */
+    /** Р’РѕР·РІСЂР°С‚ РёР· РєР°РЅР°Р»Р° РІ СЃРїРёСЃРѕРє. */
     private void closeChannel() {
         filter = 0;
         paintPills();
         closeChat();
     }
 
-    /** Диалог «Пожаловаться / Заблокировать» на собеседника из шапки диалога. */
+    /** РћС‚РєСЂС‹С‚СЊ РїРѕР»СЊР·РѕРІР°С‚РµР»СЊСЃРєРёР№ РєР°РЅР°Р» (СЃРѕР·РґР°РЅРЅС‹Р№ В«РЎРѕР·РґР°С‚СЊ РєР°РЅР°Р»В»). */
+    private void openUserChannel(String idStr, String title) {
+        currentChannel = "channel";
+        clearChatScreen();
+
+        LinearLayout whoRow = Ui.row(ctx);
+        TextView who = new TextView(ctx);
+        who.setText(title);
+        who.setTextSize(16);
+        who.setTextColor(Ui.TEXT1);
+        who.setTypeface(Typeface.DEFAULT_BOLD);
+        who.setSingleLine(true);
+        whoRow.addView(who);
+        LinearLayout htxt = Ui.col(ctx);
+        htxt.addView(whoRow);
+        TextView sub = new TextView(ctx);
+        sub.setText("РљР°РЅР°Р» РђР»СЊС‚РЎРІСЏР·СЊ");
+        sub.setTextSize(11);
+        sub.setTextColor(Ui.TEXT2);
+        sub.setSingleLine(true);
+        htxt.addView(sub);
+
+        Runnable onBack = this::closeChannel;
+        LinearLayout header = Ui.row(ctx);
+        header.setBackgroundColor(HEADER_WHITE);
+        header.setLayoutParams(new LinearLayout.LayoutParams(W, Ui.dp(ctx, 56)));
+        header.setPadding(Ui.dp(ctx,4), 0, Ui.dp(ctx,8), 0);
+        TextView back = roundText("в†ђ", 16);
+        back.setGravity(Gravity.CENTER);
+        int bs = Ui.dp(ctx, 40);
+        back.setLayoutParams(new LinearLayout.LayoutParams(bs, bs));
+        back.setOnClickListener(v -> onBack.run());
+        header.addView(back);
+        TextView av = new TextView(ctx);
+        av.setText("в—‰");
+        av.setTextSize(16);
+        av.setTextColor(Ui.WHITE);
+        av.setGravity(Gravity.CENTER);
+        av.setBackground(Ui.circleGradient(ACCENT, 0xFF0284C7));
+        int avSz = Ui.dp(ctx, 38);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(avSz, avSz);
+        avLp.setMargins(0, 0, Ui.dp(ctx,10), 0);
+        header.addView(av, avLp);
+        header.addView(htxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        chatScreen.addView(header);
+
+        LinearLayout body = Ui.col(ctx);
+        body.setBackgroundColor(CHAT_BG);
+        chatScreen.addView(body, new LinearLayout.LayoutParams(W, 0, 1f));
+
+        LinearLayout feed = Ui.col(ctx);
+        feed.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,6), Ui.dp(ctx,12), Ui.dp(ctx,6));
+        body.addView(feed, new LinearLayout.LayoutParams(W, 0, 1f));
+
+        TextView empty = new TextView(ctx);
+        empty.setText("РљР°РЅР°Р» СЃРѕР·РґР°РЅ. РџСѓР±Р»РёРєР°С†РёСЏ РїРѕСЃС‚РѕРІ вЂ” СЃРєРѕСЂРѕ.");
+        empty.setTextSize(14);
+        empty.setTextColor(Ui.TEXT2);
+        empty.setGravity(Gravity.CENTER);
+        empty.setPadding(Ui.dp(ctx,16), Ui.dp(ctx,24), Ui.dp(ctx,16), Ui.dp(ctx,24));
+        feed.addView(empty, new LinearLayout.LayoutParams(W, ViewGroup.LayoutParams.WRAP_CONTENT));
+        enterChat();
+    }
+
+    /** Р”РёР°Р»РѕРі В«РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ / Р—Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊВ» РЅР° СЃРѕР±РµСЃРµРґРЅРёРєР° РёР· С€Р°РїРєРё РґРёР°Р»РѕРіР°. */
     private void showReportDialog(String nick) {
         new AlertDialog.Builder(ctx)
-                .setTitle("⚑ " + nick + " · защита")
-                .setMessage("Пожаловаться на собеседника или заблокировать? Это поможет защитить переписку от мошенников.")
-                .setNegativeButton("🚫 Заблокировать", (d, w) ->
-                        Toast.makeText(appCtx, "Жалоба на собеседника «" + nick + "» отправлена создателю", Toast.LENGTH_SHORT).show())
-                .setNeutralButton("🚩 Пожаловаться", (d, w) ->
-                        Toast.makeText(appCtx, "Жалоба на собеседника «" + nick + "» отправлена", Toast.LENGTH_SHORT).show())
-                .setPositiveButton("Отмена", null)
+                .setTitle("вљ‘ " + nick + " В· Р·Р°С‰РёС‚Р°")
+                .setMessage("РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ РЅР° СЃРѕР±РµСЃРµРґРЅРёРєР° РёР»Рё Р·Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊ? Р­С‚Рѕ РїРѕРјРѕР¶РµС‚ Р·Р°С‰РёС‚РёС‚СЊ РїРµСЂРµРїРёСЃРєСѓ РѕС‚ РјРѕС€РµРЅРЅРёРєРѕРІ.")
+                .setNegativeButton("рџљ« Р—Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊ", (d, w) ->
+                        Toast.makeText(appCtx, "Р–Р°Р»РѕР±Р° РЅР° СЃРѕР±РµСЃРµРґРЅРёРєР° В«" + nick + "В» РѕС‚РїСЂР°РІР»РµРЅР° СЃРѕР·РґР°С‚РµР»СЋ", Toast.LENGTH_SHORT).show())
+                .setNeutralButton("рџљ© РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ", (d, w) ->
+                        Toast.makeText(appCtx, "Р–Р°Р»РѕР±Р° РЅР° СЃРѕР±РµСЃРµРґРЅРёРєР° В«" + nick + "В» РѕС‚РїСЂР°РІР»РµРЅР°", Toast.LENGTH_SHORT).show())
+                .setPositiveButton("РћС‚РјРµРЅР°", null)
                 .show();
     }
 
-    /** Панель ввода 46dp: поле «Сообщение», микрофон, синяя кнопка отправки. */
+    /** РџР°РЅРµР»СЊ РІРІРѕРґР° 46dp: РїРѕР»Рµ В«РЎРѕРѕР±С‰РµРЅРёРµВ», РјРёРєСЂРѕС„РѕРЅ, СЃРёРЅСЏСЏ РєРЅРѕРїРєР° РѕС‚РїСЂР°РІРєРё. */
     private LinearLayout buildInputRow(final ListView list, String code, boolean publicChat, String hint) {
         LinearLayout row = Ui.row(ctx);
         row.setPadding(Ui.dp(ctx,10), Ui.dp(ctx,3), Ui.dp(ctx,10), Ui.dp(ctx,3));
@@ -677,12 +1255,32 @@ public class ChatsPanel extends BasePanel {
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, Ui.dp(ctx,40), 1f);
         row.addView(input, ilp);
 
-        // Микрофон
-        View mic = roundIconButton("🎤", () -> startVoice(list, publicChat));
+        // РџРёРЅРі В«РїРµС‡Р°С‚Р°РµС‚...В» РїСЂРё РЅР°Р±РѕСЂРµ С‚РµРєСЃС‚Р°
+        input.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus && !publicChat && code != null && !code.isEmpty()) {
+                sendTypingPing(code);
+            }
+        });
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            private long last = 0;
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                if (publicChat) return;
+                long now = System.currentTimeMillis();
+                if (now - last > 2500 && code != null && !code.isEmpty() && s != null && s.length() > 0) {
+                    last = now;
+                    sendTypingPing(code);
+                }
+            }
+        });
+
+        // РњРёРєСЂРѕС„РѕРЅ
+        View mic = roundIconButton("рџЋ¤", () -> startVoice(list, publicChat));
         row.addView(mic, smallIconLp());
 
-        // Синяя кнопка отправки
-        View send = roundIconButton("➤", () -> {
+        // РЎРёРЅСЏСЏ РєРЅРѕРїРєР° РѕС‚РїСЂР°РІРєРё
+        View send = roundIconButton("вћ¤", () -> {
             String t = input.getText().toString().trim();
             if (t.isEmpty()) return;
             if (publicChat) sendPublic(list, t);
@@ -747,6 +1345,20 @@ public class ChatsPanel extends BasePanel {
             list.setAdapter(new MsgAdapter(messages.toArray(new String[0][])));
             list.setOnItemLongClickListener((parent, v, pos, id) -> { onMsgLongPress(messages.get(pos)); return true; });
             if (messages.size() > 0) list.setSelection(messages.size() - 1);
+            if (o != null) {
+                JSONObject peer = o.optJSONObject("peer");
+                if (peer != null) {
+                    boolean online = peer.optBoolean("is_online", false);
+                    long lastSeen = peer.optLong("last_seen_at", 0);
+                    boolean typing = peer.optBoolean("is_typing", false);
+                    int battery = peer.optInt("battery_pct", -1);
+                    currentChatPeerOnline = online;
+                    currentChatPeerLastSeen = lastSeen;
+                    currentChatPeerTyping = typing;
+                    currentChatPeerBattery = battery;
+                    updateChatHeaderStatus(typing, online, lastSeen, battery);
+                }
+            }
         });
     }
 
@@ -757,7 +1369,7 @@ public class ChatsPanel extends BasePanel {
         });
     }
 
-    // ---------- Голосовой ввод (RecognizerIntent) ----------
+    // ---------- Р“РѕР»РѕСЃРѕРІРѕР№ РІРІРѕРґ (RecognizerIntent) ----------
     private void startVoice(ListView list, boolean pub) {
         voiceList = list;
         voiceCode = currentChannel.equals("public") ? "public" : openCode;
@@ -766,14 +1378,14 @@ public class ChatsPanel extends BasePanel {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
-            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Скажите сообщение");
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "РЎРєР°Р¶РёС‚Рµ СЃРѕРѕР±С‰РµРЅРёРµ");
             ((android.app.Activity) ctx).startActivityForResult(intent, REQ_VOICE_CHAT);
         } catch (Exception e) {
-            Toast.makeText(appCtx, "Голосовой ввод недоступен на этом устройстве", Toast.LENGTH_LONG).show();
+            Toast.makeText(appCtx, "Р“РѕР»РѕСЃРѕРІРѕР№ РІРІРѕРґ РЅРµРґРѕСЃС‚СѓРїРµРЅ РЅР° СЌС‚РѕРј СѓСЃС‚СЂРѕР№СЃС‚РІРµ", Toast.LENGTH_LONG).show();
         }
     }
 
-    /** Вызывается из MainActivity.onActivityResult при возврате голосового ввода в чате. */
+    /** Р’С‹Р·С‹РІР°РµС‚СЃСЏ РёР· MainActivity.onActivityResult РїСЂРё РІРѕР·РІСЂР°С‚Рµ РіРѕР»РѕСЃРѕРІРѕРіРѕ РІРІРѕРґР° РІ С‡Р°С‚Рµ. */
     public void onVoiceResult(int resultCode, Intent data) {
         if (resultCode == android.app.Activity.RESULT_OK && data != null) {
             ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
@@ -785,10 +1397,10 @@ public class ChatsPanel extends BasePanel {
                 return;
             }
         }
-        Toast.makeText(appCtx, "Речь не распознана", Toast.LENGTH_SHORT).show();
+        Toast.makeText(appCtx, "Р РµС‡СЊ РЅРµ СЂР°СЃРїРѕР·РЅР°РЅР°", Toast.LENGTH_SHORT).show();
     }
 
-    // ---------- Общий чат ----------
+    // ---------- РћР±С‰РёР№ С‡Р°С‚ ----------
     private void loadPublic(final ListView list) {
         Net.get(appCtx, "/api/chat_public", (o, ok) -> {
             messages.clear();
@@ -812,11 +1424,11 @@ public class ChatsPanel extends BasePanel {
         });
     }
 
-    // ---------- Официальный канал «АльтСвязь · Новости» ----------
+    // ---------- РћС„РёС†РёР°Р»СЊРЅС‹Р№ РєР°РЅР°Р» В«РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚РёВ» ----------
     private void loadChannelPosts(final LinearLayout feed) {
         feed.removeAllViews();
         Net.get(appCtx, "/api/channel/posts", (o, ok) -> {
-            if (!ok) { Toast.makeText(appCtx, "Ошибка загрузки канала", Toast.LENGTH_SHORT).show(); return; }
+            if (!ok) { Toast.makeText(appCtx, "РћС€РёР±РєР° Р·Р°РіСЂСѓР·РєРё РєР°РЅР°Р»Р°", Toast.LENGTH_SHORT).show(); return; }
             JSONArray arr = o != null ? o.optJSONArray("posts") : null;
             if (arr != null && arr.length() > 0) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -825,7 +1437,7 @@ public class ChatsPanel extends BasePanel {
                 }
             } else {
                 TextView empty = new TextView(ctx);
-                empty.setText("Пока нет публикаций");
+                empty.setText("РџРѕРєР° РЅРµС‚ РїСѓР±Р»РёРєР°С†РёР№");
                 empty.setTextSize(14);
                 empty.setTextColor(Ui.TEXT2);
                 empty.setGravity(Gravity.CENTER);
@@ -834,7 +1446,7 @@ public class ChatsPanel extends BasePanel {
             }
         });
         TextView hint = new TextView(ctx);
-        hint.setText("Публиковать новости может только создатель АльтСвязь");
+        hint.setText("РџСѓР±Р»РёРєРѕРІР°С‚СЊ РЅРѕРІРѕСЃС‚Рё РјРѕР¶РµС‚ С‚РѕР»СЊРєРѕ СЃРѕР·РґР°С‚РµР»СЊ РђР»СЊС‚РЎРІСЏР·СЊ");
         hint.setTextSize(12);
         hint.setTextColor(Ui.TEXT3);
         hint.setGravity(Gravity.CENTER);
@@ -853,13 +1465,13 @@ public class ChatsPanel extends BasePanel {
         LinearLayout author = Ui.row(ctx);
         author.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,10), Ui.dp(ctx,12), 0);
         TextView who = new TextView(ctx);
-        who.setText("АльтСвязь · Новости");
+        who.setText("РђР»СЊС‚РЎРІСЏР·СЊ В· РќРѕРІРѕСЃС‚Рё");
         who.setTextSize(13);
         who.setTextColor(ACCENT);
         who.setTypeface(Typeface.DEFAULT_BOLD);
         author.addView(who);
         TextView check = new TextView(ctx);
-        check.setText("✓");
+        check.setText("вњ“");
         check.setTextSize(10);
         check.setTextColor(Ui.WHITE);
         check.setGravity(Gravity.CENTER);
@@ -894,16 +1506,16 @@ public class ChatsPanel extends BasePanel {
         composer.setPadding(Ui.dp(ctx,12), Ui.dp(ctx,8), Ui.dp(ctx,12), Ui.dp(ctx,8));
         composer.setBackgroundColor(Ui.SURF);
 
-        final EditText input = Ui.edit(ctx, "Новое объявление…", 20);
+        final EditText input = Ui.edit(ctx, "РќРѕРІРѕРµ РѕР±СЉСЏРІР»РµРЅРёРµвЂ¦", 20);
         composer.addView(input, new LinearLayout.LayoutParams(0, Ui.dp(ctx,40), 1f));
 
-        TextView send = Ui.pill(ctx, "Опубликовать", ACCENT, Ui.WHITE, 24, 13, true);
+        TextView send = Ui.pill(ctx, "РћРїСѓР±Р»РёРєРѕРІР°С‚СЊ", ACCENT, Ui.WHITE, 24, 13, true);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(Ui.dp(ctx,120), Ui.dp(ctx,40));
         sp.setMargins(Ui.dp(ctx,8), 0, 0, 0);
         composer.addView(send, sp);
         send.setOnClickListener(v -> {
             String t = input.getText().toString().trim();
-            if (t.isEmpty()) { Toast.makeText(appCtx, "Введите текст объявления", Toast.LENGTH_SHORT).show(); return; }
+            if (t.isEmpty()) { Toast.makeText(appCtx, "Р’РІРµРґРёС‚Рµ С‚РµРєСЃС‚ РѕР±СЉСЏРІР»РµРЅРёСЏ", Toast.LENGTH_SHORT).show(); return; }
             publishPost(t);
             input.setText("");
         });
@@ -918,7 +1530,7 @@ public class ChatsPanel extends BasePanel {
     private void publishPost(String text) {
         Net.post(appCtx, "/api/channel/posts", Json.makeBody("text", text), (o, ok) -> {
             if (ok) {
-                Toast.makeText(appCtx, "Объявление опубликовано", Toast.LENGTH_SHORT).show();
+                Toast.makeText(appCtx, "РћР±СЉСЏРІР»РµРЅРёРµ РѕРїСѓР±Р»РёРєРѕРІР°РЅРѕ", Toast.LENGTH_SHORT).show();
                 currentChannel = "channel";
                 openChannel();
             } else {
@@ -938,26 +1550,26 @@ public class ChatsPanel extends BasePanel {
         }
     }
 
-    // ---------- Модерация: долгое нажатие → Пожаловаться / Заблокировать ----------
+    // ---------- РњРѕРґРµСЂР°С†РёСЏ: РґРѕР»РіРѕРµ РЅР°Р¶Р°С‚РёРµ в†’ РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ / Р—Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊ ----------
     private void onMsgLongPress(String[] msg) {
         if ("1".equals(msg[2])) {
-            Toast.makeText(appCtx, "Это ваше сообщение", Toast.LENGTH_SHORT).show();
+            Toast.makeText(appCtx, "Р­С‚Рѕ РІР°С€Рµ СЃРѕРѕР±С‰РµРЅРёРµ", Toast.LENGTH_SHORT).show();
             return;
         }
         final long messageId = msg.length > 3 ? Long.parseLong(msg[3].isEmpty() ? "0" : msg[3]) : 0;
         final String textPreview = msg[1];
         new AlertDialog.Builder(ctx)
-                .setTitle(msg[0] + " · модерация")
-                .setMessage(textPreview.length() > 120 ? textPreview.substring(0, 120) + "…" : textPreview)
-                .setNegativeButton("🚫 Заблокировать", (d, w) -> sendReport(messageId, "🚫 Заблокировать сообщение"))
-                .setNeutralButton("🚩 Пожаловаться", (d, w) -> sendReport(messageId, "🚩 Пожаловаться на сообщение"))
-                .setPositiveButton("Отмена", null)
+                .setTitle(msg[0] + " В· РјРѕРґРµСЂР°С†РёСЏ")
+                .setMessage(textPreview.length() > 120 ? textPreview.substring(0, 120) + "вЂ¦" : textPreview)
+                .setNegativeButton("рџљ« Р—Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊ", (d, w) -> sendReport(messageId, "рџљ« Р—Р°Р±Р»РѕРєРёСЂРѕРІР°С‚СЊ СЃРѕРѕР±С‰РµРЅРёРµ"))
+                .setNeutralButton("рџљ© РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ", (d, w) -> sendReport(messageId, "рџљ© РџРѕР¶Р°Р»РѕРІР°С‚СЊСЃСЏ РЅР° СЃРѕРѕР±С‰РµРЅРёРµ"))
+                .setPositiveButton("РћС‚РјРµРЅР°", null)
                 .show();
     }
 
     private void sendReport(long messageId, String reason) {
         if (messageId <= 0) {
-            Toast.makeText(appCtx, "Не удалось определить сообщение", Toast.LENGTH_SHORT).show();
+            Toast.makeText(appCtx, "РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ СЃРѕРѕР±С‰РµРЅРёРµ", Toast.LENGTH_SHORT).show();
             return;
         }
         String body = Json.makeBody2("message_id", String.valueOf(messageId), "reason", reason);
@@ -972,8 +1584,8 @@ public class ChatsPanel extends BasePanel {
         });
     }
 
-    // ======== Адаптеры ========
-    /** Чистые строки списка чатов (68dp): аватарка 50dp, имя 16sp, превью 14sp, время 12sp. */
+    // ======== РђРґР°РїС‚РµСЂС‹ ========
+    /** Р§РёСЃС‚С‹Рµ СЃС‚СЂРѕРєРё СЃРїРёСЃРєР° С‡Р°С‚РѕРІ (68dp): Р°РІР°С‚Р°СЂРєР° 50dp, РёРјСЏ 16sp, РїСЂРµРІСЊСЋ 14sp, РІСЂРµРјСЏ 12sp. */
     private class ChatRowAdapter extends BaseAdapter {
         final String[][] rows;
         ChatRowAdapter(String[][] rows) { this.rows = rows; }
@@ -993,13 +1605,58 @@ public class ChatsPanel extends BasePanel {
             String code = rows[p][2];
             boolean isChannel = "__channel__".equals(key);
             boolean isPublic = "__public__".equals(key);
+            boolean isUserChannel = "__userchannel__".equals(key);
+            boolean isSelectable = !isChannel && !isPublic && !isUserChannel;
 
-            // Аватарка 50dp
+            // РљСЂСѓРіР»С‹Р№ С‡РµРєР±РѕРєСЃ РІ СЂРµР¶РёРјРµ РІС‹Р±РѕСЂР° (СЃР»РµРІР° РѕС‚ Р°РІР°С‚Р°СЂРєРё)
+            if (deleteMode && isSelectable) {
+                View checkDot = new View(ctx) {
+                    @Override protected void onDraw(android.graphics.Canvas canvas) {
+                        super.onDraw(canvas);
+                        android.graphics.Paint p2 = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        p2.setColor(selectedKeys.contains(key) ? ACCENT : 0xFFD1D5DB);
+                        p2.setStyle(selectedKeys.contains(key) ? android.graphics.Paint.Style.FILL : android.graphics.Paint.Style.STROKE);
+                        p2.setStrokeWidth(Ui.dp(ctx,3));
+                        float r = getWidth() / 2f - Ui.dp(ctx,3);
+                        canvas.drawCircle(getWidth()/2f, getHeight()/2f, r, p2);
+                        if (selectedKeys.contains(key)) {
+                            android.graphics.Paint pp = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                            pp.setColor(Ui.WHITE);
+                            pp.setStyle(android.graphics.Paint.Style.FILL);
+                            pp.setTextSize(Ui.dp(ctx, 11));
+                            pp.setTextAlign(android.graphics.Paint.Align.CENTER);
+                            pp.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                            canvas.drawText("вњ“", getWidth()/2f, getHeight()/2f + Ui.dp(ctx,4), pp);
+                        }
+                    }
+                };
+                int checkSize = Ui.dp(ctx, 24);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(checkSize, checkSize);
+                clp.setMargins(0, 0, Ui.dp(ctx,10), 0);
+                checkDot.setLayoutParams(clp);
+                checkDot.setClickable(true);
+                checkDot.setOnClickListener(v -> { toggleSelection(key); relistPeople(); });
+                row.addView(checkDot, 0);
+            }
+
+            String userKeyForRow = isSelectable ? key : "";
+            boolean online = isSelectable && peerOnlineOverride.getOrDefault(userKeyForRow, false);
+            boolean typing = isSelectable && peerTyping.getOrDefault(userKeyForRow, false);
+            long lastSeen = peerStats.getOrDefault(userKeyForRow, new long[]{0, -1})[0];
+
+            // РђРІР°С‚Р°СЂРєР° 50dp
             TextView av;
             if (isChannel) {
                 av = new TextView(ctx);
-                av.setText("◉");
+                av.setText("в—‰");
                 av.setTextSize(20);
+                av.setTextColor(Ui.WHITE);
+                av.setGravity(Gravity.CENTER);
+                av.setBackground(Ui.circleGradient(ACCENT, 0xFF0284C7));
+            } else if (isUserChannel) {
+                av = new TextView(ctx);
+                av.setText("в—‰");
+                av.setTextSize(18);
                 av.setTextColor(Ui.WHITE);
                 av.setGravity(Gravity.CENTER);
                 av.setBackground(Ui.circleGradient(ACCENT, 0xFF0284C7));
@@ -1010,7 +1667,25 @@ public class ChatsPanel extends BasePanel {
             avLp.setMargins(0, 0, Ui.dp(ctx,12), 0);
             row.addView(av, avLp);
 
-            // Название + галочка верификации + превью + время
+            // Р—РµР»С‘РЅР°СЏ С‚РѕС‡РєР° РѕРЅР»Р°Р№РЅ (СЃ Р±РµР»РѕР№ РѕР±РІРѕРґРєРѕР№) вЂ” РІ РїСЂР°РІРѕРј РЅРёР¶РЅРµРј СѓРіР»Сѓ Р°РІР°С‚Р°СЂРєРё
+            if (online) {
+                View dot = new View(ctx) {
+                    @Override protected void onDraw(android.graphics.Canvas canvas) {
+                        super.onDraw(canvas);
+                        android.graphics.Paint p2 = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        p2.setColor(0xFFFFFFFF);
+                        p2.setStyle(android.graphics.Paint.Style.FILL);
+                        float r = getWidth() / 2f - Ui.dp(ctx,2);
+                        canvas.drawCircle(getWidth()/2f, getHeight()/2f, r, p2);
+                        p2.setColor(0xFF22C55E);
+                        canvas.drawCircle(getWidth()/2f, getHeight()/2f, r - Ui.dp(ctx,2), p2);
+                    }
+                };
+                dot.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(ctx,14), Ui.dp(ctx,14)));
+                row.addView(dot, 1);
+            }
+
+            // РќР°Р·РІР°РЅРёРµ + РіР°Р»РѕС‡РєР° РІРµСЂРёС„РёРєР°С†РёРё + РїСЂРµРІСЊСЋ + РІСЂРµРјСЏ
             LinearLayout mid = Ui.col(ctx);
             mid.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -1024,7 +1699,7 @@ public class ChatsPanel extends BasePanel {
             nameRow.addView(nm);
             if (isChannel) {
                 TextView check = new TextView(ctx);
-                check.setText("✓");
+                check.setText("вњ“");
                 check.setTextSize(10);
                 check.setTextColor(Ui.WHITE);
                 check.setGravity(Gravity.CENTER);
@@ -1038,17 +1713,25 @@ public class ChatsPanel extends BasePanel {
             mid.addView(nameRow);
 
             TextView prev = new TextView(ctx);
-            if (isChannel) prev.setText("Официальный канал обновлений");
-            else if (isPublic) prev.setText("сообщество АльтСвязь");
-            else prev.setText("@" + (code.isEmpty() ? "пользователь" : code));
+            if (isChannel) prev.setText("РћС„РёС†РёР°Р»СЊРЅС‹Р№ РєР°РЅР°Р» РѕР±РЅРѕРІР»РµРЅРёР№");
+            else if (isPublic) prev.setText("СЃРѕРѕР±С‰РµСЃС‚РІРѕ РђР»СЊС‚РЎРІСЏР·СЊ");
+            else if (isUserChannel) prev.setText("РєР°РЅР°Р»");
+            else if (typing) {
+                prev.setText("РїРµС‡Р°С‚Р°РµС‚...");
+                prev.setTextColor(ACCENT);
+                prev.setTypeface(Typeface.DEFAULT_BOLD);
+            } else {
+                String status = formatLastSeen(online, lastSeen);
+                prev.setText("@" + (code.isEmpty() ? "РїРѕР»СЊР·РѕРІР°С‚РµР»СЊ" : code) + " В· " + status);
+                prev.setTextColor(GRAY_TEXT);
+            }
             prev.setTextSize(14);
-            prev.setTextColor(GRAY_TEXT);
             prev.setSingleLine(true);
             mid.addView(prev);
 
             row.addView(mid, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            // Время справа (12sp)
+            // Р’СЂРµРјСЏ СЃРїСЂР°РІР° (12sp)
             TextView time = new TextView(ctx);
             time.setText("");
             time.setTextSize(12);
@@ -1058,7 +1741,7 @@ public class ChatsPanel extends BasePanel {
             tlp.setMargins(Ui.dp(ctx,8), 0, 0, 0);
             row.addView(time, tlp);
 
-            // Нижняя граница-разделитель
+            // РќРёР¶РЅСЏСЏ РіСЂР°РЅРёС†Р°-СЂР°Р·РґРµР»РёС‚РµР»СЊ
             View divider = new View(ctx);
             divider.setBackgroundColor(0xFFF1F5F9);
             row.addView(divider, new LinearLayout.LayoutParams(W, Ui.dp(ctx,1)));
@@ -1092,7 +1775,7 @@ public class ChatsPanel extends BasePanel {
             bubble.setGravity(isMine ? Gravity.RIGHT : Gravity.LEFT);
 
             String who = isMine
-                    ? (Prefs.username(appCtx).isEmpty() ? "вы" : Prefs.username(appCtx))
+                    ? (Prefs.username(appCtx).isEmpty() ? "РІС‹" : Prefs.username(appCtx))
                     : rows[p][0];
             if (!isMine) {
                 TextView whoTv = new TextView(ctx);

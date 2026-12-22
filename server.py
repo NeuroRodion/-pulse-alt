@@ -393,6 +393,8 @@ _MIGRATION_COLUMNS = {
         ("email", "TEXT"),
         ("avatar_b64", "TEXT"),
         ("security_fingerprint", "TEXT"),
+        ("last_seen_at", "INTEGER DEFAULT 0"),
+        ("battery_pct", "INTEGER DEFAULT -1"),
     ],
     # Официальный канал обновлений «СфераЧат · Новости».
     "official_posts": [
@@ -619,7 +621,9 @@ def _db_conn():
                 friend_code TEXT UNIQUE,
                 avatar TEXT,
                 created TEXT,
-                security_fingerprint TEXT
+                security_fingerprint TEXT,
+                last_seen_at INTEGER DEFAULT 0,
+                battery_pct INTEGER DEFAULT -1
             )"""
         )
         # PRO-подписка: is_pro + paid_credits привязываются к @username профиля.
@@ -779,6 +783,28 @@ def _db_conn():
                 text TEXT,
                 created_at INTEGER DEFAULT 0
             )"""
+        )
+        # Пользовательские каналы («Создать канал»).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS channels(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_key TEXT,
+                title TEXT,
+                description TEXT,
+                created_at INTEGER DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS channel_posts(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER,
+                text TEXT,
+                created_at INTEGER DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_channel_posts_channel
+                ON channel_posts(channel_id, id)"""
         )
         # Автомиграция старой базы Bothost: добавление недостающих колонок.
         _run_migrations(conn)
@@ -2138,6 +2164,68 @@ def _grant_package(user_key, pkg):
 # ---------------------------------------------------------------------------
 # Чат и Друзья
 # ---------------------------------------------------------------------------
+_typing_state = {}  # user_key -> (chat_key, timestamp)
+_TYPING_TTL_SEC = 5.0
+
+
+def _typing_set(user_key, chat_key):
+    if not user_key or user_key == "guest":
+        return
+    _typing_state[user_key] = (chat_key, time.time())
+
+
+def _typing_clear(user_key):
+    _typing_state.pop(user_key, None)
+
+
+def _typing_active(user_key, chat_key):
+    entry = _typing_state.get(user_key)
+    if not entry:
+        return False
+    ck, ts = entry
+    if time.time() - ts > _TYPING_TTL_SEC:
+        _typing_state.pop(user_key, None)
+        return False
+    return ck == (chat_key or "")
+
+
+def _is_online(last_seen_at, stealth):
+    try:
+        if int(stealth or 0):
+            return False
+        if int(last_seen_at or 0) <= 0:
+            return False
+        return (time.time() - int(last_seen_at)) <= 60
+    except Exception:
+        return False
+
+
+def _status_for(conn, user_key, chat_key, requester_user_key=None):
+    """Возвращает {is_online, last_seen_at, is_typing, battery_pct} для user_key."""
+    try:
+        row = conn.execute(
+            "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+            (user_key,),
+        ).fetchone()
+    except Exception:
+        return {"is_online": False, "last_seen_at": 0, "is_typing": False, "battery_pct": -1}
+    if row is None:
+        return {"is_online": False, "last_seen_at": 0, "is_typing": False, "battery_pct": -1}
+    last_seen = int(row["last_seen_at"] or 0)
+    battery = int(row["battery_pct"] if row["battery_pct"] is not None else -1)
+    stealth = int(row["stealth_mode"] or 0)
+    online = _is_online(last_seen, stealth)
+    is_typing = False
+    if chat_key:
+        is_typing = _typing_active(user_key, chat_key)
+    return {
+        "is_online": online,
+        "last_seen_at": last_seen,
+        "is_typing": is_typing,
+        "battery_pct": battery if (not stealth and requester_user_key != user_key) else -1,
+    }
+
+
 def _norm_friend_code(code: str) -> str:
     c = (code or "").strip().upper()
     m = re.match(r"^PA-?([A-Z0-9]{4})$", c)
@@ -2169,6 +2257,7 @@ def _send_msg(user_key, to_key, text):
     conn.commit()
     msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
     conn.close()
+    _typing_clear(user_key)
     return {"id": msg_id, "user_key": user_key, "sender_nick": html_escape(sender["nickname"]), "text": text}
 
 
@@ -2882,14 +2971,26 @@ async def api_chat_public_get(request):
             "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages "
             "WHERE to_key IS NULL ORDER BY id DESC LIMIT 60"
         ).fetchall()
+        my_status = _status_for(conn, user_key, "public", user_key)
+        sender_ids = {r["user_key"] for r in rows if r["user_key"] != user_key}
+        online_map = {}
+        for uid in sender_ids:
+            online_map[uid] = _status_for(conn, uid, "public", user_key)
     finally:
         conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
         "text": html_escape(_msg_decrypt(r["text"])), "created": r["created"],
         "mine": r["user_key"] == user_key,
+        "is_typing": online_map.get(r["user_key"], {}).get("is_typing", False),
     } for r in reversed(rows)]
-    return web.json_response({"ok": True, "messages": out})
+    return web.json_response({
+        "ok": True, "messages": out,
+        "you": my_status,
+        "typing": [
+            {"user_key": uid, **online_map[uid]} for uid in sender_ids if online_map[uid].get("is_typing")
+        ],
+    })
 
 
 async def api_search_people(request):
@@ -2923,6 +3024,10 @@ async def api_search_people(request):
         rows = conn.execute(
             "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
         ).fetchall()
+    # Online-статусы для всех найденных людей.
+    status_map = {}
+    for r in rows:
+        status_map[r["user_key"]] = _status_for(conn, r["user_key"], "", user_key)
     conn.close()
     out = [{
         "user_key": r["user_key"],
@@ -2930,6 +3035,10 @@ async def api_search_people(request):
         "username": r["username"] or "",
         "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
         "code": r["friend_code"], "is_friend": False,
+        "is_online": status_map.get(r["user_key"], {}).get("is_online", False),
+        "last_seen_at": status_map.get(r["user_key"], {}).get("last_seen_at", 0),
+        "is_typing": status_map.get(r["user_key"], {}).get("is_typing", False),
+        "battery_pct": status_map.get(r["user_key"], {}).get("battery_pct", -1),
     } for r in rows]
     if user_key != "guest":
         conn2 = _db_conn()
@@ -2983,11 +3092,16 @@ async def api_friends_list(request):
         "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
         (user_key,),
     ).fetchall()
+    out = []
+    for r in rows:
+        st = _status_for(conn, r["user_key"], "", user_key)
+        out.append({
+            "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
+            "is_online": st["is_online"], "last_seen_at": st["last_seen_at"],
+            "is_typing": st["is_typing"], "battery_pct": st["battery_pct"],
+        })
     conn.close()
-    return web.json_response({"ok": True, "friends": [
-        {"user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"]}
-        for r in rows
-    ]})
+    return web.json_response({"ok": True, "friends": out})
 
 
 async def api_dm_post(request):
@@ -3042,6 +3156,8 @@ async def api_dm_get(request):
     ).fetchall()
     my_fp = _security_fingerprint(conn, user_key)
     friend_fp = _security_fingerprint(conn, friend["user_key"])
+    peer_status = _status_for(conn, friend["user_key"], friend["friend_code"], user_key)
+    my_status = _status_for(conn, user_key, friend["friend_code"], friend["user_key"])
     conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
@@ -3053,6 +3169,20 @@ async def api_dm_get(request):
             "fingerprint": my_fp, "peer_fingerprint": friend_fp,
             "encrypted": _CRYPTO_OK,
             "note": "Переписка защищена шифрованием AES-256. Никому не передавайте коды подтверждения.",
+        },
+        "peer": {
+            "user_key": friend["user_key"],
+            "is_online": peer_status["is_online"],
+            "last_seen_at": peer_status["last_seen_at"],
+            "is_typing": peer_status["is_typing"],
+            "battery_pct": peer_status["battery_pct"],
+        },
+        "you": {
+            "user_key": user_key,
+            "is_online": my_status["is_online"],
+            "last_seen_at": my_status["last_seen_at"],
+            "is_typing": my_status["is_typing"],
+            "battery_pct": my_status["battery_pct"],
         },
     })
 
@@ -3170,6 +3300,130 @@ async def api_channel_posts_post(request):
         conn.close()
     return web.json_response({"ok": True, "post": {"id": post_id, "text": html_escape(text),
                                                    "created_at": int(time.time() * 1000)}})
+
+
+# ---------------------------------------------------------------------------
+# Онлайн-статусы + каналы (создание пользовательских каналов)
+# ---------------------------------------------------------------------------
+async def api_chat_ping(request):
+    """Фиксирует заход пользователя: обновляет last_seen_at, battery_pct,
+    typing_state (TTL 5 сек)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    try:
+        battery = int(body.get("battery_pct", -1))
+    except Exception:  # noqa: BLE001
+        battery = -1
+    if battery < -1:
+        battery = -1
+    if battery > 100:
+        battery = 100
+    typing_to = (body.get("typing_to") or "").strip()
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        conn.execute(
+            "UPDATE chat_profiles SET last_seen_at=?, battery_pct=? WHERE user_key=?",
+            (int(time.time()), battery, user_key),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    if typing_to:
+        _typing_set(user_key, typing_to)
+    return web.json_response({"ok": True})
+
+
+async def api_chat_offline(request):
+    """Сброс онлайн-флага: last_seen_at = now - 65, typing_state очищается."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        conn.execute(
+            "UPDATE chat_profiles SET last_seen_at=? WHERE user_key=?",
+            (int(time.time()) - 65, user_key),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _typing_clear(user_key)
+    return web.json_response({"ok": True})
+
+
+def _channel_out(r, conn):
+    posts = conn.execute(
+        "SELECT id,text,created_at FROM channel_posts WHERE channel_id=? ORDER BY id DESC LIMIT 60",
+        (r["id"],),
+    ).fetchall()
+    return {
+        "id": r["id"],
+        "title": html_escape(r["title"] or ""),
+        "description": html_escape(r["description"] or ""),
+        "owner_key": r["owner_key"] or "",
+        "created_at": int(r["created_at"] or 0),
+        "posts": [{"id": p["id"], "text": html_escape(p["text"] or ""),
+                   "created_at": int(p["created_at"] or 0)} for p in posts],
+    }
+
+
+async def api_channels_get(request):
+    """Список всех пользовательских каналов + записи о них."""
+    conn = _db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id,owner_key,title,description,created_at FROM channels ORDER BY id DESC LIMIT 50"
+        ).fetchall()
+        out = [_channel_out(r, conn) for r in rows]
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "channels": out})
+
+
+async def api_channels_post(request):
+    """Создание нового канала от текущего пользователя."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    title = (body.get("title") or "").strip()[:120]
+    desc = (body.get("description") or "").strip()[:400]
+    if not title:
+        return web.json_response({"ok": False, "error": "Заголовок канала обязателен"}, status=400)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        cur = conn.execute(
+            "INSERT INTO channels(owner_key,title,description,created_at) VALUES(?,?,?,?)",
+            (user_key, title, desc, int(time.time() * 1000)),
+        )
+        conn.commit()
+        channel_id = cur.lastrowid
+        row = conn.execute(
+            "SELECT id,owner_key,title,description,created_at FROM channels WHERE id=?",
+            (channel_id,),
+        ).fetchone()
+        out = _channel_out(row, conn)
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "channel": out})
 
 
 async def api_chat_profile_avatar(request):
@@ -3652,6 +3906,11 @@ def _make_app():
     # Официальный канал «СфераЧат · Новости»
     app.router.add_get("/api/channel/posts", api_channel_posts_get)
     app.router.add_post("/api/channel/posts", api_channel_posts_post)
+    # Онлайн-статусы и пользовательские каналы
+    app.router.add_post("/api/chat/ping", api_chat_ping)
+    app.router.add_post("/api/chat/offline", api_chat_offline)
+    app.router.add_get("/api/channels", api_channels_get)
+    app.router.add_post("/api/channels", api_channels_post)
     # Отзывы
     app.router.add_get("/api/reviews", api_reviews_get)
     app.router.add_post("/api/reviews", api_reviews_post)

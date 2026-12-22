@@ -386,6 +386,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (panels.size() > 0 && panels.get(0) instanceof ChatsPanel) {
+            ((ChatsPanel) panels.get(0)).sendPing();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (panels.size() > 0 && panels.get(0) instanceof ChatsPanel) {
+            ((ChatsPanel) panels.get(0)).sendOfflinePing();
+        }
+    }
+
+
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
