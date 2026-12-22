@@ -2232,6 +2232,44 @@ def _norm_friend_code(code: str) -> str:
     return ("PA-" + m.group(1)) if m else ""
 
 
+
+def _avatar_b64_for(conn, user_key):
+    """Возвращает base64-строку JPEG аватара профиля (или пустую)."""
+    try:
+        row = conn.execute(
+            "SELECT avatar_b64 FROM chat_profiles WHERE user_key=?", (user_key,)
+        ).fetchone()
+    except Exception:
+        return ""
+    if not row:
+        return ""
+    raw = row["avatar_b64"]
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    try:
+        base64.b64decode(raw, validate=True)
+        return raw
+    except Exception:
+        try:
+            return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        except Exception:
+            return ""
+
+
+def _has_messages_for(conn, user_key, other_key):
+    """Есть ли хотя бы одно личное сообщение между user_key и other_key."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM community_messages WHERE "
+            "(user_key=? AND to_key=?) OR (user_key=? AND to_key=?) LIMIT 1",
+            (user_key, other_key, other_key, user_key),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
 def _norm_search(q: str) -> str:
     """Нормализует строку поиска людей: без учёта регистра, без ведущего '@'."""
     s = (q or "").strip()
@@ -3029,17 +3067,22 @@ async def api_search_people(request):
     for r in rows:
         status_map[r["user_key"]] = _status_for(conn, r["user_key"], "", user_key)
     conn.close()
-    out = [{
-        "user_key": r["user_key"],
-        "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
-        "username": r["username"] or "",
-        "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
-        "code": r["friend_code"], "is_friend": False,
-        "is_online": status_map.get(r["user_key"], {}).get("is_online", False),
-        "last_seen_at": status_map.get(r["user_key"], {}).get("last_seen_at", 0),
-        "is_typing": status_map.get(r["user_key"], {}).get("is_typing", False),
-        "battery_pct": status_map.get(r["user_key"], {}).get("battery_pct", -1),
-    } for r in rows]
+    out = []
+    for r in rows:
+        av = _avatar_b64_for(conn, r["user_key"])
+        out.append({
+            "user_key": r["user_key"],
+            "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+            "username": r["username"] or "",
+            "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
+            "code": r["friend_code"], "is_friend": False,
+            "is_online": status_map.get(r["user_key"], {}).get("is_online", False),
+            "last_seen_at": status_map.get(r["user_key"], {}).get("last_seen_at", 0),
+            "is_typing": status_map.get(r["user_key"], {}).get("is_typing", False),
+            "battery_pct": status_map.get(r["user_key"], {}).get("battery_pct", -1),
+            "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
+        })
     if user_key != "guest":
         conn2 = _db_conn()
         friend_keys = {f["friend_key"] for f in conn2.execute(
@@ -3083,6 +3126,90 @@ async def api_friends_add(request):
     return web.json_response({"ok": True, "friend": {"user_key": friend["user_key"], "nick": html_escape(friend["nickname"]), "code": code}})
 
 
+async def api_chat_people(request):
+    """Активные личные диалоги: друзья с перепиской + друзья, добавленные пользователем."""
+    user_key = _user_key(request)
+    conn = _db_conn()
+    _ensure_profile(conn, user_key)
+    rows = conn.execute(
+        "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code FROM chat_friends f "
+        "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
+        (user_key,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        st = _status_for(conn, r["user_key"], "", user_key)
+        av = _avatar_b64_for(conn, r["user_key"])
+        out.append({
+            "user_key": r["user_key"],
+            "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+            "username": r["username"] or "",
+            "code": r["friend_code"],
+            "is_online": st["is_online"],
+            "last_seen_at": st["last_seen_at"],
+            "is_typing": st["is_typing"],
+            "battery_pct": st["battery_pct"],
+            "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]),
+        })
+    conn.close()
+    return web.json_response({"ok": True, "people": out})
+
+
+async def api_chat_search(request):
+    """Поиск людей по имени или @username (с аватарами)."""
+    user_key = _user_key(request)
+    q = (request.query.get("q") or "").strip()
+    conn = _db_conn()
+    rows = []
+    if q:
+        code = _norm_friend_code(q)
+        like = f"%{_norm_search(q)}%"
+        if code:
+            rows = conn.execute(
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "WHERE friend_code=? LIMIT 20",
+                (code,),
+            ).fetchall()
+        elif like != "%%":
+            rows = conn.execute(
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
+                "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? LIMIT 20",
+                (like, like, like, like),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+            ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+        ).fetchall()
+    status_map = {}
+    for r in rows:
+        status_map[r["user_key"]] = _status_for(conn, r["user_key"], "", user_key)
+    out = []
+    for r in rows:
+        av = _avatar_b64_for(conn, r["user_key"])
+        st = status_map.get(r["user_key"], {})
+        out.append({
+            "user_key": r["user_key"],
+            "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+            "username": r["username"] or "",
+            "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
+            "code": r["friend_code"],
+            "is_online": st.get("is_online", False),
+            "last_seen_at": st.get("last_seen_at", 0),
+            "is_typing": st.get("is_typing", False),
+            "battery_pct": st.get("battery_pct", -1),
+            "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
+        })
+    conn.close()
+    return web.json_response({"ok": True, "people": out})
+
+
 async def api_friends_list(request):
     user_key, _fp, _ip = _resolve_identity(request)
     conn = _db_conn()
@@ -3095,10 +3222,13 @@ async def api_friends_list(request):
     out = []
     for r in rows:
         st = _status_for(conn, r["user_key"], "", user_key)
+        av = _avatar_b64_for(conn, r["user_key"])
         out.append({
             "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
             "is_online": st["is_online"], "last_seen_at": st["last_seen_at"],
             "is_typing": st["is_typing"], "battery_pct": st["battery_pct"],
+            "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]),
         })
     conn.close()
     return web.json_response({"ok": True, "friends": out})
@@ -3176,6 +3306,7 @@ async def api_dm_get(request):
             "last_seen_at": peer_status["last_seen_at"],
             "is_typing": peer_status["is_typing"],
             "battery_pct": peer_status["battery_pct"],
+            "avatar_url": ("data:image/jpeg;base64," + av) if (av := _avatar_b64_for(conn, friend["user_key"])) else "",
         },
         "you": {
             "user_key": user_key,
@@ -3874,6 +4005,8 @@ def _make_app():
     app.router.add_get("/api/search_people", api_search_people)
     app.router.add_post("/api/friends/add", api_friends_add)
     app.router.add_get("/api/friends", api_friends_list)
+    app.router.add_get("/api/chat/people", api_chat_people)
+    app.router.add_get("/api/chat/search", api_chat_search)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
     # Безопасность диалога: Security Fingerprint (защита от подмены собеседника)
