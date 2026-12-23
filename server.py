@@ -473,6 +473,34 @@ _MIGRATION_COLUMNS = {
     "official_posts": [
         ("text", "TEXT"),
         ("created_at", "INTEGER DEFAULT 0"),
+        ("attachment_b64", "TEXT"),
+        ("attachment_type", "TEXT DEFAULT 'text'"),
+    ],
+    # Истории (Stories) на 24 часа: старые базы могли создаваться без аватарки.
+    "stories": [
+        ("id", "INTEGER"),
+        ("user_id", "TEXT"),
+        ("username", "TEXT"),
+        ("display_name", "TEXT"),
+        ("avatar_b64", "TEXT"),
+        ("image_b64", "TEXT"),
+        ("caption", "TEXT"),
+        ("created_at", "TEXT"),
+        ("expires_at", "TEXT"),
+    ],
+    # Пользовательские каналы и их посты.
+    "channels": [
+        ("id", "INTEGER"),
+        ("owner_key", "TEXT"),
+        ("title", "TEXT"),
+        ("description", "TEXT"),
+        ("created_at", "INTEGER DEFAULT 0"),
+    ],
+    "channel_posts": [
+        ("id", "INTEGER"),
+        ("channel_id", "INTEGER"),
+        ("text", "TEXT"),
+        ("created_at", "INTEGER DEFAULT 0"),
     ],
     "users": [
         ("user_key", "TEXT"),
