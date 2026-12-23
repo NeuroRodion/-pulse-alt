@@ -148,6 +148,11 @@ RATE_WINDOW_SEC = int(os.environ.get("RATE_WINDOW_SEC", "5") or 5)
 RATE_MAX_PER_IP = int(os.environ.get("RATE_MAX_PER_IP", "20") or 20)
 RATE_MAX_PER_KEY = int(os.environ.get("RATE_MAX_PER_KEY", "40") or 40)
 
+# Мягкий антиспам сообщений: не более 15 сообщений за 10 секунд на пользователя.
+MSG_FLOOD_WINDOW_SEC = int(os.environ.get("MSG_FLOOD_WINDOW_SEC", "10") or 10)
+MSG_FLOOD_MAX = int(os.environ.get("MSG_FLOOD_MAX", "15") or 15)
+_MSG_FLOOD = defaultdict(deque)
+
 RELEASE_WINDOWS_URL = os.environ.get(
     "PULSEALT_WINDOWS_URL",
     "https://github.com/NeuroRodion/-pulse-alt/releases/download/v1.0/PulseAlt_Windows.zip",
@@ -408,6 +413,17 @@ _PUBLIC_FIGURES_NORM = frozenset(
 )
 
 _MIGRATION_COLUMNS = {
+    "support_chat": [
+        ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+        ("user_key", "TEXT"),
+        ("username", "TEXT"),
+        ("display_name", "TEXT"),
+        ("sender", "TEXT"),
+        ("text", "TEXT"),
+        ("created", "TEXT"),
+        ("read_by_user", "INTEGER DEFAULT 0"),
+        ("read_by_owner", "INTEGER DEFAULT 0"),
+    ],
     "chat_profiles": [
         ("username", "TEXT"),
         ("display_name", "TEXT"),
@@ -561,7 +577,11 @@ def _db_conn():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    # Турбо-режим SQLite под тысячи пользователей
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-64000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     with _DB_LOCK:
@@ -797,6 +817,22 @@ def _db_conn():
             """CREATE INDEX IF NOT EXISTS idx_support_user
                 ON support_tickets(user_key, id)"""
         )
+        # Живой чат «Помощь и поддержка»
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS support_chat(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT,
+                username TEXT,
+                display_name TEXT,
+                sender TEXT,
+                text TEXT,
+                created TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_support_chat_user
+                ON support_chat(user_key, id)"""
+        )
         # Бесплатное AUTH-подтверждение входа через MAX-бота.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS auth_codes(
@@ -839,7 +875,9 @@ def _db_conn():
             """CREATE TABLE IF NOT EXISTS official_posts(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 text TEXT,
-                created_at INTEGER DEFAULT 0
+                created_at INTEGER DEFAULT 0,
+                attachment_b64 TEXT,
+                attachment_type TEXT DEFAULT 'text'
             )"""
         )
         # Пользовательские каналы («Создать канал»).
@@ -882,6 +920,19 @@ def _db_conn():
             """CREATE INDEX IF NOT EXISTS idx_stories_expires
                 ON stories(expires_at, id)"""
         )
+        # Индексы для тысяч пользователей
+        try:
+            for ddl in (
+                "CREATE INDEX IF NOT EXISTS idx_users_created ON users(created)",
+                "CREATE INDEX IF NOT EXISTS idx_cm_user ON community_messages(user_key, id)",
+                "CREATE INDEX IF NOT EXISTS idx_cm_to_key ON community_messages(to_key, id)",
+                "CREATE INDEX IF NOT EXISTS idx_cm_created ON community_messages(created)",
+                "CREATE INDEX IF NOT EXISTS idx_official_posts_created ON official_posts(created_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_stories_user ON stories(user_id, expires_at)",
+            ):
+                conn.execute(ddl)
+        except sqlite3.Error:
+            pass
         # Автомиграция старой базы Bothost: добавление недостающих колонок.
         _run_migrations(conn)
         conn.commit()
@@ -1903,6 +1954,37 @@ def _record_chat_flood(user_key: str) -> bool:
     return True
 
 
+def _record_msg_flood(user_key: str) -> bool:
+    """Мягкий антиспам: не более MSG_FLOOD_MAX сообщений за MSG_FLOOD_WINDOW_SEC.
+
+    True — можно отправлять; False — пользователь превысил лимит.
+    """
+    if not user_key or user_key == "guest":
+        return True
+    now = time.time()
+    dq = _MSG_FLOOD[user_key]
+    while dq and now - dq[0] > MSG_FLOOD_WINDOW_SEC:
+        dq.popleft()
+    if len(dq) >= MSG_FLOOD_MAX:
+        return False
+    dq.append(now)
+    return True
+
+
+def _purge_expired_stories() -> int:
+    """Автоочистка просроченных историй (expires_at < now)."""
+    now = datetime.now().isoformat()
+    conn = _db_conn()
+    try:
+        cur = conn.execute("DELETE FROM stories WHERE expires_at < ?", (now,))
+        conn.commit()
+        return cur.rowcount or 0
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
 def _rate_limited(request: web.Request) -> str:
     now = time.time()
     ip = _client_ip(request)
@@ -2576,6 +2658,9 @@ async def api_chat_public_post(request):
         return web.json_response({"ok": False, "error": "Пустое сообщение"}, status=400)
     if attachment_type != "text" and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нет файла вложения"}, status=400)
+    # Мягкий антиспам: не более 15 сообщений за 10 секунд на пользователя.
+    if not _record_msg_flood(user_key):
+        return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
     # Анти-флуд общего чата: не чаще 1 сообщения в CHAT_MIN_INTERVAL_SEC.
     if not _record_chat_flood(user_key):
         return web.json_response({"ok": False, "error": "Слишком часто. Подождите пару секунд."}, status=429)
@@ -2677,6 +2762,123 @@ async def api_support_history(request):
         }
         for r in rows
     ]})
+
+
+# ---------------------------------------------------------------------------
+# Живой чат «Помощь и поддержка» (/api/support/messages)
+# ---------------------------------------------------------------------------
+_SUPPORT_TOPICS = (
+    "Как получить синюю галочку?",
+    "Проблема с отправкой фото/ГС",
+    "Вопрос по аккаунту",
+    "Предложить идею",
+)
+
+
+def _support_is_owner(request, username: str = "") -> bool:
+    """Создатель (Родион / rod...) или владелец мастер-ключа."""
+    try:
+        if _is_owner_for(request):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    u = (username or "").strip().lower()
+    if u:
+        if u in CREATOR_USERNAMES:
+            return True
+        if u.startswith("rod"):
+            return True
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if owner_key and OWNER_KEY and hmac.compare_digest(owner_key, OWNER_KEY):
+        return True
+    return False
+
+
+def _support_row_out(r) -> dict:
+    return {
+        "id": r["id"],
+        "user_key": r["user_key"] or "",
+        "username": r["username"] or "",
+        "display_name": r["display_name"] or "",
+        "sender": r["sender"] or "user",
+        "text": html_escape(r["text"] or ""),
+        "created": r["created"] or "",
+    }
+
+
+async def api_support_messages_get(request):
+    """Живой диалог поддержки: пользователь видит свою переписку, создатель — все обращения."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    is_owner = False
+    display_name = ""
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        prow = conn.execute("SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        username = (prow["username"] or "") if prow else ""
+        display_name = (prow["display_name"] or prow["nickname"] or "") if prow else ""
+        is_owner = _support_is_owner(request, username)
+        if is_owner:
+            rows = conn.execute(
+                "SELECT id,user_key,username,display_name,sender,text,created FROM support_chat ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+            rows = list(reversed(rows))
+        else:
+            rows = conn.execute(
+                "SELECT id,user_key,username,display_name,sender,text,created FROM support_chat "
+                "WHERE user_key=? ORDER BY id DESC LIMIT 100",
+                (user_key,),
+            ).fetchall()
+            rows = list(reversed(rows))
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "messages": [_support_row_out(r) for r in rows],
+                              "is_owner": bool(is_owner),
+                              "display_name": display_name})
+
+
+async def api_support_messages_post(request):
+    """Отправка сообщения в живой чат поддержки (тема в 1 клик или свободный текст)."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    text = (body.get("text") or "").strip()[:4000]
+    if not text:
+        return web.json_response({"ok": False, "error": "Введите сообщение"}, status=400)
+    if not _record_msg_flood(user_key):
+        return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        prow = conn.execute("SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        username = (prow["username"] or "") if prow else ""
+        display_name = (prow["display_name"] or prow["nickname"] or "") if prow else ""
+        is_owner = _support_is_owner(request, username)
+        sender = "support" if is_owner else "user"
+        target_user_key = user_key
+        if is_owner:
+            # создатель отвечает на обращение: передаёт user_key получателя в теле
+            target_user_key = (body.get("user_key") or "").strip() or user_key
+        now = datetime.now().isoformat()
+        conn.execute(
+            "INSERT INTO support_chat(user_key,username,display_name,sender,text,created) VALUES(?,?,?,?,?,?)",
+            (target_user_key, username, display_name, sender, text, now),
+        )
+        msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "message": {
+        "id": msg_id, "user_key": target_user_key, "username": username,
+        "display_name": display_name, "sender": sender, "text": html_escape(text), "created": now,
+    }})
 
 
 # --- Панель создателя: обращения в поддержку ---
@@ -3537,6 +3739,8 @@ async def api_dm_post(request):
         return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
     if attachment_type != "text" and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нет файла вложения"}, status=400)
+    if not _record_msg_flood(user_key):
+        return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
     conn = _db_conn()
     friend = conn.execute(
         "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
@@ -3676,7 +3880,7 @@ async def api_channel_posts_get(request):
             )
             conn.commit()
         rows = conn.execute(
-            "SELECT id,text,created_at FROM official_posts ORDER BY id DESC"
+            "SELECT id,text,created_at,attachment_b64,attachment_type FROM official_posts ORDER BY id DESC"
         ).fetchall()
     finally:
         conn.close()
@@ -3684,6 +3888,8 @@ async def api_channel_posts_get(request):
         "id": r["id"],
         "text": html_escape(r["text"] or ""),
         "created_at": int(r["created_at"] or 0),
+        "attachment_b64": r["attachment_b64"] or "",
+        "attachment_type": (r["attachment_type"] or "text"),
     } for r in rows]
     return web.json_response({
         "ok": True, "posts": out,
@@ -3705,7 +3911,20 @@ async def api_channel_posts_post(request):
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     text = (body.get("text") or "").strip()
-    if not text:
+    attachment_b64 = (body.get("attachment_b64") or "").strip()
+    attachment_type = (body.get("attachment_type") or "text").strip().lower()
+    if attachment_type not in ("image",):
+        attachment_type = "text"
+    if attachment_type == "image":
+        if attachment_b64.startswith("data:") and "," in attachment_b64:
+            attachment_b64 = attachment_b64.partition(",")[2].strip()
+        if not attachment_b64:
+            attachment_type = "text"
+        elif len(attachment_b64) > 180000:
+            return web.json_response({"ok": False, "error": "Фото слишком большое"}, status=413)
+    else:
+        attachment_b64 = ""
+    if not text and not (attachment_type == "image" and attachment_b64):
         return web.json_response({"ok": False, "error": "Пустой текст поста"}, status=400)
     if len(text) > 3000:
         return web.json_response({"ok": False, "error": "Пост слишком длинный (макс. 3000 символов)"}, status=400)
@@ -3718,18 +3937,22 @@ async def api_channel_posts_post(request):
         return web.json_response(
             {"ok": False, "error": "Публиковать новости может только создатель АльтСвязь"}, status=403)
 
+    now_ms = int(time.time() * 1000)
     conn = _db_conn()
     try:
+        _run_migrations(conn)
         conn.execute(
-            "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
-            (text, int(time.time() * 1000)),
+            "INSERT INTO official_posts(text,created_at,attachment_b64,attachment_type) VALUES(?,?,?,?)",
+            (text, now_ms, attachment_b64, attachment_type),
         )
         conn.commit()
         post_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
     finally:
         conn.close()
     return web.json_response({"ok": True, "post": {"id": post_id, "text": html_escape(text),
-                                                   "created_at": int(time.time() * 1000)}})
+                                                   "created_at": now_ms,
+                                                   "attachment_b64": attachment_b64,
+                                                   "attachment_type": attachment_type}})
 
 
 # ---------------------------------------------------------------------------
@@ -4534,6 +4757,11 @@ async def api_ai_assist(request):
 async def api_stories_get(request):
     """Список активных историй (24ч), непросроченные, от новых к старым."""
     user_key, _fp, _ip = _resolve_identity(request)
+    # Автоочистка просроченных историй перед выдачей
+    try:
+        _purge_expired_stories()
+    except Exception:  # noqa: BLE001
+        pass
     now = datetime.now().isoformat()
     conn = _db_conn()
     try:
@@ -4578,8 +4806,11 @@ async def api_stories_post(request):
         _ensure_profile(conn, user_key)
         mode = _app_build_mode(request)
         if mode != "rustore" and not _profile_pro_active(conn, user_key):
-            conn.close()
-            return web.json_response({"ok": False, "error": "pro_required", "pro_required": True}, status=403)
+            prow = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+            creator_username = (prow["username"] or "").strip().lower() if prow else ""
+            if creator_username not in CREATOR_USERNAMES:
+                conn.close()
+                return web.json_response({"ok": False, "error": "pro_required", "pro_required": True}, status=403)
         b64 = (body.get("image_b64") or body.get("image") or "").strip()
         if b64.startswith("data:") and "," in b64:
             _, _, b64 = b64.partition(",")
@@ -4629,11 +4860,36 @@ async def api_stories_post(request):
     }})
 
 
+async def _stories_cleanup_loop(app):
+    """Фоновая автоочистка просроченных историй (каждые 5 минут)."""
+    try:
+        while True:
+            try:
+                _purge_expired_stories()
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(300)
+    except asyncio.CancelledError:
+        pass
+
+
+async def _on_app_startup(app):
+    app["stories_cleanup_task"] = asyncio.ensure_future(_stories_cleanup_loop(app))
+
+
+async def _on_app_cleanup(app):
+    task = app.get("stories_cleanup_task")
+    if task is not None:
+        task.cancel()
+
+
 def _make_app():
     app = web.Application(
         middlewares=[_cors_middleware, _security_headers_middleware],
         client_max_size=CLIENT_MAX_SIZE,
     )
+    app.on_startup.append(_on_app_startup)
+    app.on_cleanup.append(_on_app_cleanup)
     app.router.add_get("/", root_ping)
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/models", api_models)
@@ -4661,6 +4917,8 @@ def _make_app():
     app.router.add_post("/api/chat/report", api_chat_report)
     app.router.add_post("/api/support/send", api_support_send)
     app.router.add_get("/api/support/history", api_support_history)
+    app.router.add_get("/api/support/messages", api_support_messages_get)
+    app.router.add_post("/api/support/messages", api_support_messages_post)
     app.router.add_get("/api/admin/support/list", api_admin_support_list)
     app.router.add_post("/api/admin/support/answer", api_admin_support_answer)
     # Бесплатное AUTH-подтверждение через MAX-бота (Альт ID)
