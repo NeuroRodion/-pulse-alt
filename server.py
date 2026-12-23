@@ -432,6 +432,10 @@ _PUBLIC_FIGURES_NORM = frozenset(
 )
 
 _MIGRATION_COLUMNS = {
+    # Публичный ключ устройства для сквозного шифрования личных переписок (E2EE).
+    "users": [
+        ("public_key", "TEXT DEFAULT ''"),
+    ],
     "support_chat": [
         ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
         ("user_key", "TEXT"),
@@ -660,7 +664,8 @@ def _db_conn():
                 last_day TEXT,
                 created TEXT,
                 is_verified INTEGER NOT NULL DEFAULT 0,
-                verify_code TEXT DEFAULT ''
+                verify_code TEXT DEFAULT '',
+                public_key TEXT DEFAULT ''
             )"""
         )
         conn.execute(
@@ -3061,6 +3066,38 @@ def _norm_friend_code(code: str) -> str:
 
 
 
+def _public_key_for(conn, user_key):
+    """Возвращает опубликованный публичный ключ E2EE устройства пользователя (или '')."""
+    try:
+        row = conn.execute("SELECT public_key FROM users WHERE user_key=?", (user_key,)).fetchone()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not row or not row["public_key"]:
+        return ""
+    return str(row["public_key"]).strip()
+
+
+def _public_keys_map(conn, user_keys):
+    """Пакетно подтягивает public_key из таблицы users: {user_key: public_key}."""
+    keys = [k for k in dict.fromkeys(user_keys) if k]
+    if not keys:
+        return {}
+    out = {}
+    try:
+        placeholders = ",".join("?" for _ in keys)
+        rows = conn.execute(
+            f"SELECT user_key, public_key FROM users WHERE user_key IN ({placeholders})",
+            tuple(keys),
+        ).fetchall()
+        for r in rows:
+            pk = (r["public_key"] or "").strip()
+            if pk:
+                out[r["user_key"]] = pk
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _avatar_b64_for(conn, user_key):
     """Возвращает base64-строку JPEG аватара профиля (или пустую)."""
     try:
@@ -3146,14 +3183,21 @@ def _norm_search(q: str) -> str:
     return s.lower()
 
 
+# Ограничение размера вложения в base64: видео-кружочки (до 30 сек) крупнее
+# фото/голосовых, поэтому для attachment_type='video_note' действует отдельный лимит.
+MAX_ATTACHMENT_B64 = 180000
+MAX_VIDEO_NOTE_B64 = 4000000
+
+
 def _send_msg(user_key, to_key, text, attachment_b64=None, attachment_type=None, duration_ms=0):
     # Храним текст в зашифрованном виде (AES-256-GCM); XSS-экранирование выполняется
     # ровно один раз при отдаче сообщений наружу (в геттерах).
     text = (text or "").strip()[:3000]
-    attachment_b64 = (attachment_b64 or "").strip()[:180000]
     attachment_type = (attachment_type or "text").strip().lower()
-    if attachment_type not in ("text", "image", "audio"):
+    if attachment_type not in ("text", "image", "audio", "video_note"):
         attachment_type = "text"
+    att_limit = MAX_VIDEO_NOTE_B64 if attachment_type == "video_note" else MAX_ATTACHMENT_B64
+    attachment_b64 = (attachment_b64 or "").strip()[:att_limit]
     if attachment_type == "text":
         attachment_b64 = ""
     if attachment_type != "text" and not attachment_b64:
@@ -3207,10 +3251,11 @@ async def api_chat_public_post(request):
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     user_key, _fp, _ip = _resolve_identity(request)
     text = (body.get("text") or "").strip()
-    attachment_b64 = (body.get("attachment_b64") or "").strip()[:180000]
     attachment_type = (body.get("attachment_type") or "text").strip().lower()
-    if attachment_type not in ("image", "audio"):
+    if attachment_type not in ("image", "audio", "video_note"):
         attachment_type = "text"
+    att_limit = MAX_VIDEO_NOTE_B64 if attachment_type == "video_note" else MAX_ATTACHMENT_B64
+    attachment_b64 = (body.get("attachment_b64") or "").strip()[:att_limit]
     try:
         duration_ms = int(body.get("duration_ms") or 0)
     except (TypeError, ValueError):  # noqa: BLE001
@@ -4261,19 +4306,21 @@ async def api_chat_people(request):
             continue
         out.append({
             "user_key": r["user_key"],
-            "nick": html_escape(nick_raw),
+            "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
             "username": r["username"] or "",
+            "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
             "code": r["friend_code"],
-            "is_online": st["is_online"],
+            "public_key": _public_key_for(conn, r["user_key"]),
+            "is_online": st.get("is_online", False),
             "online_label": st.get("online_label", ""),
-            "last_seen_at": st["last_seen_at"],
+            "last_seen_at": st.get("last_seen_at", 0),
             "last_seen_ts": st.get("last_seen_ts", 0),
-            "is_typing": st["is_typing"],
-            "battery_pct": st["battery_pct"],
+            "is_typing": st.get("is_typing", False),
+            "battery_pct": st.get("battery_pct", -1),
             "verified": bool(r["is_verified"]),
             "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
-            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]),
+            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
         })
     conn.close()
     return web.json_response({"ok": True, "people": out})
@@ -4325,6 +4372,7 @@ async def api_chat_search(request):
             "username": r["username"] or "",
             "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
             "code": r["friend_code"],
+            "public_key": _public_key_for(conn, r["user_key"]),
             "is_online": st.get("is_online", False),
             "online_label": st.get("online_label", ""),
             "last_seen_at": st.get("last_seen_at", 0),
@@ -4355,6 +4403,7 @@ async def api_friends_list(request):
         av = _avatar_b64_for(conn, r["user_key"])
         out.append({
             "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
+            "public_key": _public_key_for(conn, r["user_key"]),
             "is_online": st["is_online"], "online_label": st.get("online_label", ""),
             "last_seen_at": st["last_seen_at"], "last_seen_ts": st.get("last_seen_ts", 0),
             "is_typing": st["is_typing"], "battery_pct": st["battery_pct"],
@@ -4377,10 +4426,11 @@ async def api_dm_post(request):
     user_key, _fp, _ip = _resolve_identity(request)
     code = _norm_friend_code(body.get("code") or "")
     text = (body.get("text") or "").strip()
-    attachment_b64 = (body.get("attachment_b64") or "").strip()[:180000]
     attachment_type = (body.get("attachment_type") or "text").strip().lower()
-    if attachment_type not in ("image", "audio"):
+    if attachment_type not in ("image", "audio", "video_note"):
         attachment_type = "text"
+    att_limit = MAX_VIDEO_NOTE_B64 if attachment_type == "video_note" else MAX_ATTACHMENT_B64
+    attachment_b64 = (body.get("attachment_b64") or "").strip()[:att_limit]
     try:
         duration_ms = int(body.get("duration_ms") or 0)
     except (TypeError, ValueError):  # noqa: BLE001
@@ -4434,6 +4484,8 @@ async def api_dm_get(request):
     friend_fp = _security_fingerprint(conn, friend["user_key"])
     peer_status = _status_for(conn, friend["user_key"], friend["friend_code"], user_key)
     my_status = _status_for(conn, user_key, friend["friend_code"], friend["user_key"])
+    peer_public_key = _public_key_for(conn, friend["user_key"])
+    peer_avatar = _avatar_b64_for(conn, friend["user_key"])
     conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
@@ -4460,7 +4512,8 @@ async def api_dm_get(request):
             "last_seen_ts": peer_status.get("last_seen_ts", 0),
             "is_typing": peer_status["is_typing"],
             "battery_pct": peer_status["battery_pct"],
-            "avatar_url": ("data:image/jpeg;base64," + av) if (av := _avatar_b64_for(conn, friend["user_key"])) else "",
+            "public_key": peer_public_key,
+            "avatar_url": ("data:image/jpeg;base64," + peer_avatar) if peer_avatar else "",
         },
         "you": {
             "user_key": user_key,
@@ -4472,6 +4525,46 @@ async def api_dm_get(request):
             "battery_pct": my_status["battery_pct"],
         },
     })
+
+
+async def api_keys_publish(request):
+    """POST /api/keys/publish — сохраняет публичный ключ устройства пользователя
+    для сквозного шифрования личных переписок (ECDH P-256 + AES-256-GCM).
+    Тело: {public_key: base64(X.509 SubjectPublicKeyInfo)}. Закрытый ключ
+    никогда не покидает устройство."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Нужен вход в аккаунт"}, status=401)
+    public_key = (body.get("public_key") or "").strip()
+    if not public_key or len(public_key) > 1024:
+        return web.json_response({"ok": False, "error": "Некорректный публичный ключ"}, status=400)
+    # Допускаем только base64 (X.509 SPKI для EC P-256 обычно ~124 символа).
+    if not re.match(r"^[A-Za-z0-9+/=]+$", public_key):
+        return web.json_response({"ok": False, "error": "Некорректный формат ключа"}, status=400)
+    try:
+        raw = base64.b64decode(public_key)
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Ключ не декодируется"}, status=400)
+    if len(raw) < 32 or len(raw) > 512:
+        return web.json_response({"ok": False, "error": "Недопустимая длина ключа"}, status=400)
+    conn = _db_conn()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO users(user_key, created) VALUES(?,?)",
+            (user_key, datetime.now().isoformat()),
+        )
+        conn.execute("UPDATE users SET public_key=? WHERE user_key=?", (public_key, user_key))
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "public_key": public_key})
 
 
 async def api_security_fingerprint(request):
@@ -6013,6 +6106,8 @@ def _make_app():
     app.router.add_get("/api/chat/search", api_chat_search)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
+    # Сквозное шифрование (E2EE): публикация публичного ключа устройства
+    app.router.add_post("/api/keys/publish", api_keys_publish)
     # Безопасность диалога: Security Fingerprint (защита от подмены собеседника)
     app.router.add_get("/api/security/fingerprint", api_security_fingerprint)
     # Модерация и поддержка (АльтСвязь)
