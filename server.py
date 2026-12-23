@@ -505,6 +505,7 @@ _MIGRATION_COLUMNS = {
         ("caption", "TEXT"),
         ("created_at", "TEXT"),
         ("expires_at", "TEXT"),
+        ("privacy", "TEXT DEFAULT 'public'"),
     ],
     # Пользовательские каналы и их посты.
     "channels": [
@@ -983,7 +984,8 @@ def _db_conn():
                 image_b64 TEXT,
                 caption TEXT,
                 created_at TEXT,
-                expires_at TEXT
+                expires_at TEXT,
+                privacy TEXT DEFAULT 'public'
             )"""
         )
         conn.execute(
@@ -3082,6 +3084,28 @@ def _avatar_b64_for(conn, user_key):
             return base64.b64encode(raw.encode("utf-8")).decode("ascii")
         except Exception:
             return ""
+
+
+def _story_visible_to(conn, viewer_key, author_key):
+    """Приватная история видна автору и тем, у кого с ним есть диалог/контакт."""
+    if not viewer_key or viewer_key == "guest":
+        return False
+    if viewer_key == author_key:
+        return True
+    try:
+        if _has_messages_for(conn, viewer_key, author_key):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM chat_friends WHERE (user_key=? AND friend_key=?) "
+            "OR (user_key=? AND friend_key=?) LIMIT 1",
+            (viewer_key, author_key, author_key, viewer_key),
+        ).fetchone()
+        return bool(row)
+    except sqlite3.Error:
+        return False
 
 
 def _has_messages_for(conn, user_key, other_key):
@@ -5755,6 +5779,68 @@ async def api_ai_assist(request):
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
+async def api_room_members(request):
+    """Живой список участников сообщества / подписчиков официального канала."""
+    room_raw = (request.query.get("room") or "general").strip().lower()
+    if room_raw in ("channel", "news", "official", "altsvyaz", "новости"):
+        room_key = "channel"
+        room_label = "Подписчики"
+    else:
+        room_key = "general"
+        room_label = "Участники"
+    requester_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, requester_key)
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        rows = conn.execute(
+            "SELECT user_key, username, display_name, nickname, friend_code, is_verified "
+            "FROM chat_profiles WHERE user_key IS NOT NULL AND user_key != '' "
+            "ORDER BY COALESCE(NULLIF(display_name,''), NULLIF(nickname,''), username, '') COLLATE NOCASE"
+        ).fetchall()
+        members = []
+        online_count = 0
+        for r in rows:
+            uk = r["user_key"]
+            try:
+                st = _status_for(conn, uk, "", requester_key)
+            except Exception:  # noqa: BLE001
+                st = {"is_online": False, "online_label": "был(а) давно"}
+            is_online = bool(st.get("is_online", False))
+            if is_online:
+                online_count += 1
+            av = _avatar_b64_for(conn, uk)
+            display = (r["display_name"] or r["nickname"] or r["username"] or "Пользователь").strip()
+            members.append({
+                "user_key": uk,
+                "username": r["username"] or "",
+                "display_name": html_escape(display),
+                "friend_code": r["friend_code"] or "",
+                "code": r["friend_code"] or "",
+                "avatar_b64": av,
+                "verified": bool(r["is_verified"]),
+                "is_verified": bool(r["is_verified"]),
+                "is_online": is_online,
+                "online_label": st.get("online_label", "") or ("в сети" if is_online else "был(а) давно"),
+            })
+        total_count = len(members)
+        # Онлайн-участники — в начале списка.
+        members.sort(key=lambda m: (not m["is_online"], m["display_name"].lower()))
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "room": room_key,
+        "room_label": room_label,
+        "total_count": total_count,
+        "online_count": online_count,
+        "members": members[:500],
+    })
+
+
 async def api_stories_get(request):
     """Список активных историй (24ч), непросроченные, от новых к старым."""
     user_key, _fp, _ip = _resolve_identity(request)
@@ -5764,29 +5850,39 @@ async def api_stories_get(request):
     except Exception:  # noqa: BLE001
         pass
     now = datetime.now().isoformat()
+    out = []
     conn = _db_conn()
     try:
         _run_migrations(conn)
         rows = conn.execute(
-            "SELECT id,user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at "
-            "FROM stories WHERE expires_at > ? ORDER BY id DESC LIMIT 80", (now,)
+            "SELECT id,user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at,privacy "
+            "FROM stories WHERE expires_at > ? ORDER BY id DESC LIMIT 200", (now,)
         ).fetchall()
+        for r in rows:
+            author_key = r["user_id"] or ""
+            privacy = ((r["privacy"] if "privacy" in r.keys() else "") or "public").strip().lower()
+            if privacy not in ("public", "private"):
+                privacy = "public"
+            mine = bool(user_key and user_key != "guest" and author_key == user_key)
+            if privacy == "private" and not mine and not _story_visible_to(conn, user_key, author_key):
+                continue
+            out.append({
+                "id": r["id"],
+                "user_id": author_key,
+                "username": r["username"] or "",
+                "display_name": r["display_name"] or "",
+                "avatar_b64": r["avatar_b64"] or "",
+                "image_b64": r["image_b64"] or "",
+                "caption": r["caption"] or "",
+                "created_at": r["created_at"] or "",
+                "expires_at": r["expires_at"] or "",
+                "privacy": privacy,
+                "mine": mine,
+            })
+            if len(out) >= 80:
+                break
     finally:
         conn.close()
-    out = []
-    for r in rows:
-        out.append({
-            "id": r["id"],
-            "user_id": r["user_id"] or "",
-            "username": r["username"] or "",
-            "display_name": r["display_name"] or "",
-            "avatar_b64": r["avatar_b64"] or "",
-            "image_b64": r["image_b64"] or "",
-            "caption": r["caption"] or "",
-            "created_at": r["created_at"] or "",
-            "expires_at": r["expires_at"] or "",
-            "mine": bool(user_key and user_key != "guest" and r["user_id"] == user_key),
-        })
     return web.json_response({"ok": True, "stories": out})
 
 
@@ -5806,6 +5902,9 @@ async def api_stories_post(request):
     try:
         _ensure_profile(conn, user_key)
         mode = _app_build_mode(request)
+        privacy = (body.get("privacy") or "public").strip().lower()
+        if privacy not in ("public", "private"):
+            privacy = "public"
         if mode != "rustore" and not _profile_pro_active(conn, user_key):
             prow = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
             creator_username = (prow["username"] or "").strip().lower() if prow else ""
@@ -5834,8 +5933,8 @@ async def api_stories_post(request):
         now = datetime.now()
         expires = now + timedelta(hours=24)
         cur = conn.execute(
-            "INSERT INTO stories(user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO stories(user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at,privacy) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 user_key,
                 (profile["username"] or "") if profile else "",
@@ -5845,6 +5944,7 @@ async def api_stories_post(request):
                 caption,
                 now.isoformat(),
                 expires.isoformat(),
+                privacy,
             ),
         )
         conn.commit()
@@ -5857,7 +5957,7 @@ async def api_stories_post(request):
             pass
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
     return web.json_response({"ok": True, "story": {
-        "id": story_id, "created_at": datetime.now().isoformat(),
+        "id": story_id, "created_at": datetime.now().isoformat(), "privacy": privacy,
     }})
 
 
@@ -5909,6 +6009,7 @@ def _make_app():
     app.router.add_post("/api/friends/add", api_friends_add)
     app.router.add_get("/api/friends", api_friends_list)
     app.router.add_get("/api/chat/people", api_chat_people)
+    app.router.add_get("/api/room/members", api_room_members)
     app.router.add_get("/api/chat/search", api_chat_search)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
