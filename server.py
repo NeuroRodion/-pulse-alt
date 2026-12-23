@@ -469,6 +469,9 @@ _MIGRATION_COLUMNS = {
         ("to_key", "TEXT"),
         ("text", "TEXT"),
         ("created", "TEXT"),
+        ("attachment_b64", "TEXT"),
+        ("attachment_type", "TEXT DEFAULT 'text'"),
+        ("duration_ms", "INTEGER DEFAULT 0"),
     ],
 }
 
@@ -2278,25 +2281,36 @@ def _norm_search(q: str) -> str:
     return s.lower()
 
 
-def _send_msg(user_key, to_key, text):
+def _send_msg(user_key, to_key, text, attachment_b64=None, attachment_type=None, duration_ms=0):
     # Храним текст в зашифрованном виде (AES-256-GCM); XSS-экранирование выполняется
     # ровно один раз при отдаче сообщений наружу (в геттерах).
     text = (text or "").strip()[:3000]
-    if not text:
+    attachment_b64 = (attachment_b64 or "").strip()[:180000]
+    attachment_type = (attachment_type or "text").strip().lower()
+    if attachment_type not in ("text", "image", "audio"):
+        attachment_type = "text"
+    if attachment_type == "text":
+        attachment_b64 = ""
+    if attachment_type != "text" and not attachment_b64:
+        attachment_type = "text"
+    if not text and not attachment_b64:
         return None
-    enc = _msg_encrypt(text)
+    enc = _msg_encrypt(text) if text else ""
     conn = _db_conn()
     sender = _ensure_profile(conn, user_key)
     _migrate_messages_to_encryption(conn)
     conn.execute(
-        "INSERT INTO community_messages(user_key,sender_nick,to_key,text,created) VALUES(?,?,?,?,?)",
-        (user_key, sender["nickname"], to_key, enc, datetime.now().isoformat()),
+        "INSERT INTO community_messages(user_key,sender_nick,to_key,text,attachment_b64,attachment_type,duration_ms,created) VALUES(?,?,?,?,?,?,?,?)",
+        (user_key, sender["nickname"], to_key, enc, attachment_b64, attachment_type,
+         int(duration_ms or 0), datetime.now().isoformat()),
     )
     conn.commit()
     msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
     conn.close()
     _typing_clear(user_key)
-    return {"id": msg_id, "user_key": user_key, "sender_nick": html_escape(sender["nickname"]), "text": text}
+    return {"id": msg_id, "user_key": user_key, "sender_nick": html_escape(sender["nickname"]),
+            "text": text, "attachment_b64": attachment_b64, "attachment_type": attachment_type,
+            "duration_ms": int(duration_ms or 0)}
 
 
 # ---------------------------------------------------------------------------
@@ -2328,12 +2342,24 @@ async def api_chat_public_post(request):
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     user_key, _fp, _ip = _resolve_identity(request)
     text = (body.get("text") or "").strip()
-    if not text or len(text) > 3000:
-        return web.json_response({"ok": False, "error": "Пустое или слишком длинное сообщение"}, status=400)
+    attachment_b64 = (body.get("attachment_b64") or "").strip()[:180000]
+    attachment_type = (body.get("attachment_type") or "text").strip().lower()
+    if attachment_type not in ("image", "audio"):
+        attachment_type = "text"
+    try:
+        duration_ms = int(body.get("duration_ms") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        duration_ms = 0
+    if len(text) > 3000:
+        return web.json_response({"ok": False, "error": "Слишком длинное сообщение"}, status=400)
+    if not text and not attachment_b64:
+        return web.json_response({"ok": False, "error": "Пустое сообщение"}, status=400)
+    if attachment_type != "text" and not attachment_b64:
+        return web.json_response({"ok": False, "error": "Нет файла вложения"}, status=400)
     # Анти-флуд общего чата: не чаще 1 сообщения в CHAT_MIN_INTERVAL_SEC.
     if not _record_chat_flood(user_key):
         return web.json_response({"ok": False, "error": "Слишком часто. Подождите пару секунд."}, status=429)
-    msg = _send_msg(user_key, None, text)
+    msg = _send_msg(user_key, None, text, attachment_b64, attachment_type, duration_ms)
     if not msg:
         return web.json_response({"ok": False, "error": "Некорректное сообщение"}, status=400)
     return web.json_response({"ok": True, "message": msg})
@@ -3006,7 +3032,7 @@ async def api_chat_public_get(request):
     conn = _db_conn()
     try:
         rows = conn.execute(
-            "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages "
+            "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms FROM community_messages "
             "WHERE to_key IS NULL ORDER BY id DESC LIMIT 60"
         ).fetchall()
         my_status = _status_for(conn, user_key, "public", user_key)
@@ -3021,6 +3047,9 @@ async def api_chat_public_get(request):
         "text": html_escape(_msg_decrypt(r["text"])), "created": r["created"],
         "mine": r["user_key"] == user_key,
         "is_typing": online_map.get(r["user_key"], {}).get("is_typing", False),
+        "attachment_b64": (r["attachment_b64"] or ""),
+        "attachment_type": (r["attachment_type"] or "text"),
+        "duration_ms": int(r["duration_ms"] or 0),
     } for r in reversed(rows)]
     return web.json_response({
         "ok": True, "messages": out,
@@ -3245,8 +3274,20 @@ async def api_dm_post(request):
     user_key, _fp, _ip = _resolve_identity(request)
     code = _norm_friend_code(body.get("code") or "")
     text = (body.get("text") or "").strip()
-    if not code or not text:
-        return web.json_response({"ok": False, "error": "Нужен код друга и текст"}, status=400)
+    attachment_b64 = (body.get("attachment_b64") or "").strip()[:180000]
+    attachment_type = (body.get("attachment_type") or "text").strip().lower()
+    if attachment_type not in ("image", "audio"):
+        attachment_type = "text"
+    try:
+        duration_ms = int(body.get("duration_ms") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        duration_ms = 0
+    if not code:
+        return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
+    if not text and not attachment_b64:
+        return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
+    if attachment_type != "text" and not attachment_b64:
+        return web.json_response({"ok": False, "error": "Нет файла вложения"}, status=400)
     conn = _db_conn()
     friend = conn.execute(
         "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
@@ -3262,7 +3303,7 @@ async def api_dm_post(request):
     conn.close()
     if not is_friend:
         return web.json_response({"ok": False, "error": "Можно писать только друзьям"}, status=403)
-    msg = _send_msg(user_key, friend["user_key"], text)
+    msg = _send_msg(user_key, friend["user_key"], text, attachment_b64, attachment_type, duration_ms)
     return web.json_response({"ok": True, "message": msg})
 
 
@@ -3280,7 +3321,7 @@ async def api_dm_get(request):
         conn.close()
         return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
     rows = conn.execute(
-        "SELECT id,user_key,sender_nick,to_key,text,created FROM community_messages "
+        "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms FROM community_messages "
         "WHERE (user_key=? AND to_key=?) OR (user_key=? AND to_key=?) ORDER BY id DESC LIMIT 80",
         (user_key, friend["user_key"], friend["user_key"], user_key),
     ).fetchall()
@@ -3291,7 +3332,11 @@ async def api_dm_get(request):
     conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
-        "text": html_escape(_msg_decrypt(r["text"])), "created": r["created"], "mine": r["user_key"] == user_key,
+        "text": html_escape(_msg_decrypt(r["text"])) if r["text"] else "",
+        "created": r["created"], "mine": r["user_key"] == user_key,
+        "attachment_b64": (r["attachment_b64"] or ""),
+        "attachment_type": (r["attachment_type"] or "text"),
+        "duration_ms": int(r["duration_ms"] or 0),
     } for r in reversed(rows)]
     return web.json_response({
         "ok": True, "messages": out,
