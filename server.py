@@ -20,6 +20,7 @@ Server-Authoritative. Все счётчики запросов, остаток �
     POST /api/set_owner_key             — активация мастер-ключа владельца
     GET  /api/chat/profile/check?username — публичная проверка @username (факт + имя)
     POST /api/chat/profile/set_username   — первый вход: задать @username и имя
+    POST /api/profile/update              — редактирование профиля: display_name, bio, username, avatar_b64
     GET  /api/pro/status                  — статус PRO по @username
     POST /api/pro/pay                     — оформление PRO/пакета ЮKassa по @username
     GET  /api/pro/payment_result?payment_id — проверка чека ЮKassa (is_pro после succeeded)
@@ -44,6 +45,7 @@ Server-Authoritative. Все счётчики запросов, остаток �
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -465,9 +467,25 @@ _MIGRATION_COLUMNS = {
         ("avatar_b64", "TEXT"),
         ("security_fingerprint", "TEXT"),
         ("last_seen_at", "INTEGER DEFAULT 0"),
+        ("last_seen_ts", "REAL DEFAULT 0"),
         ("battery_pct", "INTEGER DEFAULT -1"),
         ("is_verified", "INTEGER DEFAULT 0"),
         ("verify_code", "TEXT DEFAULT ''"),
+    ],
+    "auth_sessions": [
+        ("token", "TEXT PRIMARY KEY"),
+        ("user_key", "TEXT NOT NULL"),
+        ("username", "TEXT"),
+        ("email", "TEXT"),
+        ("created", "TEXT"),
+        ("expires", "TEXT"),
+        ("revoked", "INTEGER NOT NULL DEFAULT 0"),
+        ("device_fp", "TEXT"),
+        ("device_model", "TEXT"),
+        ("device_os", "TEXT"),
+        ("ip", "TEXT"),
+        ("city", "TEXT"),
+        ("last_active", "REAL DEFAULT 0"),
     ],
     # Официальный канал обновлений «СфераЧат · Новости».
     "official_posts": [
@@ -744,6 +762,7 @@ def _db_conn():
                 created TEXT,
                 security_fingerprint TEXT,
                 last_seen_at INTEGER DEFAULT 0,
+                last_seen_ts REAL DEFAULT 0,
                 battery_pct INTEGER DEFAULT -1,
                 is_verified INTEGER DEFAULT 0,
                 verify_code TEXT DEFAULT ''
@@ -903,7 +922,13 @@ def _db_conn():
                 email TEXT,
                 created TEXT,
                 expires TEXT,
-                revoked INTEGER NOT NULL DEFAULT 0
+                revoked INTEGER NOT NULL DEFAULT 0,
+                device_fp TEXT,
+                device_model TEXT,
+                device_os TEXT,
+                ip TEXT,
+                city TEXT,
+                last_active REAL DEFAULT 0
             )"""
         )
         conn.execute(
@@ -1012,10 +1037,12 @@ def _run_startup_migrations():
 BACKUP_TG_BOT_TOKEN = os.environ.get("BACKUP_TG_BOT_TOKEN", "").strip()
 BACKUP_TG_CHAT_ID = os.environ.get("BACKUP_TG_CHAT_ID", "").strip()
 GH_BACKUP_TOKEN = os.environ.get("GH_BACKUP_TOKEN", "").strip()
-GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "NeuroRodion/altsvyaz-backup").strip()
-GH_BACKUP_PATH = os.environ.get("GH_BACKUP_PATH", "pulsealt-backup.db.b64").strip()
+# Приватный репозиторий вечного хранения базы (аккаунты, пароли, аватарки, посты, чаты).
+GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "NeuroRodion/altsvyaz-db-backup").strip()
+GH_BACKUP_PATH = os.environ.get("GH_BACKUP_PATH", "backup/pulsealt.db.gz").strip()
 GH_GIST_ID = os.environ.get("GH_GIST_ID", "").strip()
-BACKUP_INTERVAL_SEC = int(os.environ.get("BACKUP_INTERVAL_SEC", "900") or 900)
+# Автосохранение каждые 5 минут.
+BACKUP_INTERVAL_SEC = int(os.environ.get("BACKUP_INTERVAL_SEC", "300") or 300)
 
 _BACKUP_LOCK = threading.Lock()
 _BACKUP_STATE = {"last": 0.0, "last_ok": 0.0, "last_error": "", "count": 0}
@@ -1110,9 +1137,16 @@ def _gh_api(method: str, url: str, payload=None, raw_accept: bool = False, timeo
         return resp.read()
 
 
-def _gh_put_backup(b64_text: str) -> bool:
+def _snapshot_db_gz() -> bytes:
+    """Консистентный gzip-снимок SQLite (sqlite3.Connection.backup() + gzip)."""
+    return gzip.compress(_snapshot_db_bytes(), compresslevel=6)
+
+
+def _gh_put_backup(gz_bytes: bytes) -> bool:
+    """Загружает gzip-снимок БД в приватный GitHub-репозиторий (Contents API)."""
     if not GH_BACKUP_TOKEN:
         return False
+    b64_text = base64.b64encode(gz_bytes).decode("ascii")
     if GH_GIST_ID:
         _gh_api("PATCH", f"https://api.github.com/gists/{GH_GIST_ID}", {
             "files": {GH_BACKUP_PATH: {"content": b64_text}},
@@ -1137,20 +1171,35 @@ def _gh_put_backup(b64_text: str) -> bool:
 
 
 def _gh_get_backup() -> bytes:
+    """Скачивает gzip-снимок БД из GitHub и возвращает байты SQLite."""
     if not GH_BACKUP_TOKEN:
         return b""
     try:
         if GH_GIST_ID:
             meta = json.loads(_gh_api("GET", f"https://api.github.com/gists/{GH_GIST_ID}").decode("utf-8"))
-            f = (meta.get("files") or {}).get(GH_BACKUP_PATH) or {}
+            files = meta.get("files") or {}
+            f = files.get(GH_BACKUP_PATH) or files.get(os.path.basename(GH_BACKUP_PATH)) or {}
             content = f.get("content") or ""
             if not content and f.get("raw_url"):
                 content = _gh_api("GET", f["raw_url"]).decode("utf-8", "ignore")
-            return base64.b64decode(content.strip()) if content.strip() else b""
-        url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{quote(GH_BACKUP_PATH)}"
-        raw = _gh_api("GET", url, raw_accept=True)
+            raw = base64.b64decode(content.strip()) if content.strip() else b""
+        else:
+            url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{quote(GH_BACKUP_PATH)}"
+            raw = _gh_api("GET", url, raw_accept=True)
+        if raw[:2] == b"\x1f\x8b":
+            try:
+                return gzip.decompress(raw)
+            except Exception:  # noqa: BLE001
+                return b""
+        if raw[:16] == b"SQLite format 3\x00":
+            return raw
         text = raw.decode("utf-8", "ignore").strip()
-        return base64.b64decode(text) if text else b""
+        if text:
+            try:
+                return base64.b64decode(text)
+            except Exception:  # noqa: BLE001
+                return b""
+        return b""
     except Exception as exc:  # noqa: BLE001
         _BACKUP_STATE["last_error"] = f"gh_get: {exc}"
         return b""
@@ -1190,9 +1239,10 @@ def upload_backup_now(force: bool = False) -> bool:
             return False
         _BACKUP_STATE["last"] = now
         data = _snapshot_db_bytes()
+        gz_data = gzip.compress(data, compresslevel=6)
         ok = False
         try:
-            if _gh_put_backup(base64.b64encode(data).decode("ascii")):
+            if _gh_put_backup(gz_data):
                 ok = True
         except Exception as exc:  # noqa: BLE001
             _BACKUP_STATE["last_error"] = f"gh_put: {exc}"
@@ -2788,38 +2838,215 @@ def _typing_active(user_key, chat_key):
     return ck == (chat_key or "")
 
 
+ONLINE_WINDOW_SEC = 45
+_PRESENCE_TOUCH = {}
+_SESSION_CACHE = {}
+_GEO_CACHE = {}
+
+
 def _is_online(last_seen_at, stealth):
     try:
         if int(stealth or 0):
             return False
         if int(last_seen_at or 0) <= 0:
             return False
-        return (time.time() - int(last_seen_at)) <= 60
+        return (time.time() - int(last_seen_at)) <= ONLINE_WINDOW_SEC
     except Exception:
         return False
 
 
+def _online_label_for(last_seen_ts, stealth=False):
+    """Возвращает (is_online, online_label, ts) по last_seen_ts."""
+    try:
+        ts = float(last_seen_ts or 0)
+    except Exception:
+        ts = 0.0
+    now = time.time()
+    online = (ts > 0) and ((now - ts) < ONLINE_WINDOW_SEC) and not int(stealth or 0)
+    if online:
+        return True, "в сети", ts
+    if ts <= 0:
+        return False, "был(а) давно", ts
+    diff = now - ts
+    if diff < 300:
+        return False, "был(а) только что", ts
+    if diff < 3600:
+        return False, f"был(а) {max(1, int(diff // 60))} мин. назад", ts
+    try:
+        return False, "был(а) в " + datetime.fromtimestamp(ts).strftime("%H:%M"), ts
+    except Exception:
+        return False, "был(а) давно", ts
+
+
+def _touch_presence(user_key, ts=None, force=False):
+    """Обновляет last_seen_ts пользователя (с троттлингом 10 сек)."""
+    if not user_key or user_key == "guest":
+        return
+    now = time.time()
+    if ts is None:
+        ts = now
+        if not force and (now - _PRESENCE_TOUCH.get(user_key, 0.0)) < 10.0:
+            return
+    _PRESENCE_TOUCH[user_key] = now
+    try:
+        conn = _db_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?",
+                (float(ts), user_key),
+            )
+            if cur.rowcount == 0:
+                try:
+                    _ensure_profile(conn, user_key)
+                    conn.execute(
+                        "UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?",
+                        (float(ts), user_key),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _presence_touch_from_request(request):
+    """Обновляет last_seen_ts при любом запросе пользователя к API."""
+    try:
+        if not request.path.startswith("/api/"):
+            return
+        token = _session_token_from_request(request)
+        uk = _session_user_key(token) if token else ""
+        if not uk:
+            uk = _user_key(request)
+        _touch_presence(uk)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _session_token_from_request(request):
+    token = (request.headers.get("X-Session-Token") or "").strip()
+    if not token:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    return token
+
+
+def _session_user_key(token, touch=False):
+    """Возвращает user_key по действующему session_token (или '')."""
+    if not token or len(token) > 256:
+        return ""
+    th = _session_token_hash(token)
+    now = time.time()
+    cached = _SESSION_CACHE.get(th)
+    if cached and (now - cached[1] < 30) and not touch:
+        return cached[0]
+    try:
+        conn = _db_conn()
+        try:
+            row = conn.execute(
+                "SELECT user_key, expires, revoked FROM auth_sessions WHERE token=?", (th,)
+            ).fetchone()
+            if not row or int(row["revoked"] or 0):
+                _SESSION_CACHE[th] = ("", now)
+                return ""
+            exp = row["expires"] or ""
+            if exp:
+                try:
+                    if datetime.fromisoformat(exp) < datetime.now():
+                        _SESSION_CACHE[th] = ("", now)
+                        return ""
+                except Exception:  # noqa: BLE001
+                    pass
+            if touch:
+                try:
+                    conn.execute("UPDATE auth_sessions SET last_active=? WHERE token=?", (now, th))
+                    conn.commit()
+                except sqlite3.Error:
+                    pass
+            uk = row["user_key"] or ""
+            _SESSION_CACHE[th] = (uk, now)
+            return uk
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _geo_city_for_ip(ip):
+    """Город по IP (best-effort, кэш в памяти; не критично при сбое)."""
+    ip = (ip or "").strip()
+    if not ip:
+        return ""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr.is_private or addr.is_loopback or addr.is_link_local:
+            return "Локальная сеть"
+    except Exception:  # noqa: BLE001
+        return ""
+    if ip in _GEO_CACHE:
+        return _GEO_CACHE[ip]
+    city = ""
+    try:
+        req = urllib.request.Request(
+            f"http://ip-api.com/json/{quote(ip)}?fields=city,country&lang=ru",
+            headers={"User-Agent": "AltSvyaz/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        city = (data.get("city") or "").strip()
+        country = (data.get("country") or "").strip()
+        if city and country:
+            city = f"{city}, {country}"
+        elif not city:
+            city = country
+    except Exception:  # noqa: BLE001
+        city = ""
+    _GEO_CACHE[ip] = city
+    return city
+
+
 def _status_for(conn, user_key, chat_key, requester_user_key=None):
-    """Возвращает {is_online, last_seen_at, is_typing, battery_pct} для user_key."""
+    """Возвращает {is_online, online_label, last_seen_ts, last_seen_at, is_typing, battery_pct}."""
+    empty = {
+        "is_online": False, "online_label": "был(а) давно", "last_seen_at": 0,
+        "last_seen_ts": 0.0, "is_typing": False, "battery_pct": -1,
+    }
     try:
         row = conn.execute(
-            "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+            "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
             (user_key,),
         ).fetchone()
     except Exception:
-        return {"is_online": False, "last_seen_at": 0, "is_typing": False, "battery_pct": -1}
+        try:
+            row = conn.execute(
+                "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+                (user_key,),
+            ).fetchone()
+        except Exception:
+            return empty
     if row is None:
-        return {"is_online": False, "last_seen_at": 0, "is_typing": False, "battery_pct": -1}
+        return empty
+    keys = row.keys()
     last_seen = int(row["last_seen_at"] or 0)
+    try:
+        last_seen_ts = float(row["last_seen_ts"] or 0) if "last_seen_ts" in keys else 0.0
+    except Exception:
+        last_seen_ts = 0.0
+    effective_ts = last_seen_ts if last_seen_ts > 0 else float(last_seen or 0)
     battery = int(row["battery_pct"] if row["battery_pct"] is not None else -1)
     stealth = int(row["stealth_mode"] or 0)
-    online = _is_online(last_seen, stealth)
+    online, label, ts_out = _online_label_for(effective_ts, stealth)
     is_typing = False
     if chat_key:
         is_typing = _typing_active(user_key, chat_key)
     return {
         "is_online": online,
+        "online_label": label,
         "last_seen_at": last_seen,
+        "last_seen_ts": ts_out,
         "is_typing": is_typing,
         "battery_pct": battery if (not stealth and requester_user_key != user_key) else -1,
     }
@@ -3269,20 +3496,66 @@ def _session_token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _issue_session(user_key: str, username: str, email: str) -> str:
+def _issue_session(user_key: str, username: str, email: str, request=None,
+                   device_model: str = "", device_os: str = "") -> str:
     token = _gen_session_token()
     token_hash = _session_token_hash(token)
+    ip = ""
+    city = ""
+    device_fp = ""
+    if request is not None:
+        ip = _client_ip(request)
+        device_fp = _device_fp(request)
+        device_model = (request.headers.get("X-Device-Model") or "").strip()[:120] or device_model
+        device_os = (request.headers.get("X-Device-OS") or "").strip()[:80] or device_os
+        city = (request.headers.get("X-City") or "").strip()[:120] or _geo_city_for_ip(ip)
     conn = _db_conn()
-    conn.execute(
-        "INSERT INTO auth_sessions(token,user_key,username,email,created,expires,revoked) "
-        "VALUES(?,?,?,?,?,?,0)",
-        (token_hash, user_key, username or "", email or "",
-         datetime.now().isoformat(),
-         (datetime.now() + timedelta(days=SESSION_DAYS)).isoformat()),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        conn.execute(
+            "INSERT INTO auth_sessions(token,user_key,username,email,created,expires,revoked,"
+            "device_fp,device_model,device_os,ip,city,last_active) VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?)",
+            (token_hash, user_key, username or "", email or "",
+             datetime.now().isoformat(),
+             (datetime.now() + timedelta(days=SESSION_DAYS)).isoformat(),
+             device_fp, device_model[:120], device_os[:80], ip[:80], city[:120], time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return token
+
+
+def _bind_device_to_user(request, user_key: str):
+    """Привязывает X-Device-FP к профилю, чтобы вход с любого устройства
+    всегда возвращал сохранённый аккаунт (а не новую пустую личность)."""
+    if request is None or not user_key or user_key == "guest":
+        return
+    fp = _device_fp(request)
+    if not fp:
+        return
+    ip = _client_ip(request)
+    try:
+        conn = _db_conn()
+        try:
+            conn.execute(
+                "INSERT INTO devices(device_fp, user_key, ip_hash, ip_subnet, first_seen) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(device_fp) DO UPDATE SET user_key=excluded.user_key",
+                (fp, user_key, _ip_hash(ip), _ip_subnet(ip), datetime.now().isoformat()),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO device_aliases(alias, user_key, device_fp, ip_hash, seen_at) "
+                "VALUES(?,?,?,?,?)",
+                (_user_key(request), user_key, fp, _ip_hash(ip), datetime.now().isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _login_attempt_banned(request) -> bool:
@@ -3338,12 +3611,17 @@ def _profile_payload(conn, user_key):
             until = pro["unlimited_until"] or ""
             is_pro = (not until) or (date.fromisoformat(until) >= date.today())
     vfields = _verification_fields(conn, user_key, display)
+    st = _status_for(conn, user_key, "", user_key)
     return {
         "user_key": user_key,
         "username": username,
         "display_name": display,
+        "bio": (profile["bio"] or "") if "bio" in profile.keys() else "",
         "email": profile["email"] or "",
         "is_pro": is_pro,
+        "is_online": st["is_online"],
+        "online_label": st["online_label"],
+        "last_seen_ts": st["last_seen_ts"],
         **vfields,
     }
 
@@ -3540,10 +3818,12 @@ async def api_auth_register(request):
         conn.commit()
     conn.close()
 
-    token = _issue_session(user_key, username, email)
+    _bind_device_to_user(request, user_key)
+    _touch_presence(user_key, force=True)
+    token = _issue_session(user_key, username, email, request=request)
     _log_activity("register", username, name, "Регистрация по Email/паролю", ip_hash=ip_hash, ref="auth")
     _clear_login_failures(request)
-    schedule_backup(delay=1.0)
+    schedule_backup(delay=0.0)
     vconn = _db_conn()
     vfields = _verification_fields(vconn, user_key, name)
     vconn.close()
@@ -3614,11 +3894,19 @@ async def api_auth_login(request):
     _clear_login_failures(request)
 
     # Сессия выдаётся от имени найденного профиля (не от текущего устройства).
-    token = _issue_session(profile_user_key, row["username"] or "", row["email"] or "")
+    _bind_device_to_user(request, profile_user_key)
+    _touch_presence(profile_user_key, force=True)
+    token = _issue_session(profile_user_key, row["username"] or "", row["email"] or "", request=request)
     payload = _profile_payload(_db_conn(), profile_user_key)
     conn = _db_conn()
     _ensure_profile(conn, profile_user_key)
+    conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?", (time.time(), profile_user_key))
+    conn.commit()
+    av = _avatar_b64_for(conn, profile_user_key)
     payload["session_token"] = token
+    payload["token"] = token
+    payload["avatar"] = av
+    payload["avatar_url"] = ("data:image/jpeg;base64," + av) if av else ""
     payload["ok"] = True
     payload["note"] = "Вход выполнен"
     conn.close()
@@ -3698,26 +3986,34 @@ async def api_auth_quick(request):
                     "WHERE user_key=?",
                     (username, display_name, display_name, username, p_hash, salt, user_key),
                 )
+                conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?", (time.time(), user_key))
                 conn.commit()
-                token = _issue_session(user_key, username, username)
+                _bind_device_to_user(request, user_key)
+                token = _issue_session(user_key, username, username, request=request)
+                _PRESENCE_TOUCH[user_key] = time.time()
                 _log_activity("register", username, display_name,
                               "Регистрация (быстрый вход)", ip_hash=ip_hash, ref="auth")
                 _clear_login_failures(request)
-                schedule_backup(delay=1.0)
+                # Автосохранение всей базы сразу после регистрации любого нового аккаунта.
+                schedule_backup(delay=0.0)
                 vfields = _verification_fields(conn, user_key, display_name)
+                av = _avatar_b64_for(conn, user_key)
                 return web.json_response({
                     "ok": True,
                     "created": True,
                     "user_key": user_key,
                     "session_token": token,
+                    "token": token,
                     "username": username,
                     "display_name": display_name,
                     "email": username + "@altsvyaz.local",
+                    "avatar": av,
+                    "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                     "is_pro": False,
                     **vfields,
                     "profile": {"username": username, "display_name": display_name,
                                 "nickname": display_name, "is_pro": False, "is_banned": False,
-                                **vfields},
+                                "avatar": av, **vfields},
                 })
 
             # ---- Вход по существующему профилю ----
@@ -3738,7 +4034,14 @@ async def api_auth_quick(request):
 
             _clear_login_failures(request)
             profile_user_key = row["user_key"]
-            token = _issue_session(profile_user_key, username, row["email"] or "")
+            # Привязываем это устройство к сохранённому профилю, чтобы вход
+            # с любого смартфона всегда возвращал тот же аккаунт и переписку.
+            _bind_device_to_user(request, profile_user_key)
+            conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?",
+                         (time.time(), profile_user_key))
+            conn.commit()
+            token = _issue_session(profile_user_key, username, row["email"] or "", request=request)
+            _PRESENCE_TOUCH[profile_user_key] = time.time()
             is_pro = False
             pro = conn.execute(
                 "SELECT is_pro, unlimited_until FROM pro_subscriptions WHERE username=?",
@@ -3751,19 +4054,23 @@ async def api_auth_quick(request):
             _log_activity("login", username, display,
                           "Вход (быстрый)", ip_hash=ip_hash, ref="auth")
             vfields = _verification_fields(conn, profile_user_key, display)
+            av = _avatar_b64_for(conn, profile_user_key)
             return web.json_response({
                 "ok": True,
                 "created": False,
                 "user_key": profile_user_key,
                 "session_token": token,
+                "token": token,
                 "username": username,
                 "display_name": display,
                 "email": row["email"] or "",
+                "avatar": av,
+                "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                 "is_pro": is_pro,
                 **vfields,
                 "profile": {"username": username, "display_name": display, "nickname": display,
                             "is_pro": is_pro, "is_banned": bool(row["is_banned"]),
-                            **vfields},
+                            "avatar": av, **vfields},
             })
     except Exception as e:  # noqa: BLE001
         return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
@@ -3857,7 +4164,9 @@ async def api_search_people(request):
             "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
             "code": r["friend_code"], "is_friend": False,
             "is_online": status_map.get(r["user_key"], {}).get("is_online", False),
+            "online_label": status_map.get(r["user_key"], {}).get("online_label", ""),
             "last_seen_at": status_map.get(r["user_key"], {}).get("last_seen_at", 0),
+            "last_seen_ts": status_map.get(r["user_key"], {}).get("last_seen_ts", 0),
             "is_typing": status_map.get(r["user_key"], {}).get("is_typing", False),
             "battery_pct": status_map.get(r["user_key"], {}).get("battery_pct", -1),
             "verified": bool(r["is_verified"]),
@@ -3932,7 +4241,9 @@ async def api_chat_people(request):
             "username": r["username"] or "",
             "code": r["friend_code"],
             "is_online": st["is_online"],
+            "online_label": st.get("online_label", ""),
             "last_seen_at": st["last_seen_at"],
+            "last_seen_ts": st.get("last_seen_ts", 0),
             "is_typing": st["is_typing"],
             "battery_pct": st["battery_pct"],
             "verified": bool(r["is_verified"]),
@@ -3991,7 +4302,9 @@ async def api_chat_search(request):
             "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
             "code": r["friend_code"],
             "is_online": st.get("is_online", False),
+            "online_label": st.get("online_label", ""),
             "last_seen_at": st.get("last_seen_at", 0),
+            "last_seen_ts": st.get("last_seen_ts", 0),
             "is_typing": st.get("is_typing", False),
             "battery_pct": st.get("battery_pct", -1),
             "verified": bool(r["is_verified"]),
@@ -4018,7 +4331,8 @@ async def api_friends_list(request):
         av = _avatar_b64_for(conn, r["user_key"])
         out.append({
             "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
-            "is_online": st["is_online"], "last_seen_at": st["last_seen_at"],
+            "is_online": st["is_online"], "online_label": st.get("online_label", ""),
+            "last_seen_at": st["last_seen_at"], "last_seen_ts": st.get("last_seen_ts", 0),
             "is_typing": st["is_typing"], "battery_pct": st["battery_pct"],
             "verified": bool(r["is_verified"]), "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
@@ -4117,7 +4431,9 @@ async def api_dm_get(request):
             "verified": bool(friend["is_verified"]),
             "is_verified": bool(friend["is_verified"]),
             "is_online": peer_status["is_online"],
+            "online_label": peer_status.get("online_label", ""),
             "last_seen_at": peer_status["last_seen_at"],
+            "last_seen_ts": peer_status.get("last_seen_ts", 0),
             "is_typing": peer_status["is_typing"],
             "battery_pct": peer_status["battery_pct"],
             "avatar_url": ("data:image/jpeg;base64," + av) if (av := _avatar_b64_for(conn, friend["user_key"])) else "",
@@ -4125,7 +4441,9 @@ async def api_dm_get(request):
         "you": {
             "user_key": user_key,
             "is_online": my_status["is_online"],
+            "online_label": my_status.get("online_label", ""),
             "last_seen_at": my_status["last_seen_at"],
+            "last_seen_ts": my_status.get("last_seen_ts", 0),
             "is_typing": my_status["is_typing"],
             "battery_pct": my_status["battery_pct"],
         },
@@ -4294,13 +4612,15 @@ async def api_chat_ping(request):
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
+        now_ts = time.time()
         conn.execute(
-            "UPDATE chat_profiles SET last_seen_at=?, battery_pct=? WHERE user_key=?",
-            (int(time.time()), battery, user_key),
+            "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=?, battery_pct=? WHERE user_key=?",
+            (int(now_ts), now_ts, battery, user_key),
         )
         conn.commit()
     finally:
         conn.close()
+    _PRESENCE_TOUCH[user_key] = time.time()
     if typing_to:
         _typing_set(user_key, typing_to)
     return web.json_response({"ok": True})
@@ -4318,15 +4638,179 @@ async def api_chat_offline(request):
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
+        off_ts = time.time() - 65
         conn.execute(
-            "UPDATE chat_profiles SET last_seen_at=? WHERE user_key=?",
-            (int(time.time()) - 65, user_key),
+            "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=? WHERE user_key=?",
+            (int(off_ts), off_ts, user_key),
         )
         conn.commit()
     finally:
         conn.close()
+    _PRESENCE_TOUCH[user_key] = 0.0
     _typing_clear(user_key)
     return web.json_response({"ok": True})
+
+
+async def api_presence_ping(request):
+    """Живой статус «в сети»: обновляет last_seen_ts авторизованного пользователя."""
+    try:
+        await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    token = _session_token_from_request(request)
+    token_hash = _session_token_hash(token) if token else ""
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать пользователя"}, status=400)
+    now = time.time()
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        conn.execute(
+            "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+            (now, int(now), user_key),
+        )
+        if token_hash:
+            try:
+                conn.execute("UPDATE auth_sessions SET last_active=? WHERE token=?", (now, token_hash))
+            except sqlite3.Error:
+                pass
+        conn.commit()
+    finally:
+        conn.close()
+    _PRESENCE_TOUCH[user_key] = now
+    return web.json_response({
+        "ok": True, "user_key": user_key, "ts": now, "is_online": True, "online_label": "в сети",
+    })
+
+
+async def api_devices_list(request):
+    """Список активных устройств/сеансов текущего пользователя (/api/devices)."""
+    token = _session_token_from_request(request)
+    token_hash = _session_token_hash(token) if token else ""
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    now = time.time()
+    current_model = (request.headers.get("X-Device-Model") or "").strip()[:120]
+    current_os = (request.headers.get("X-Device-OS") or "").strip()[:80]
+    conn = _db_conn()
+    devices = []
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        _ensure_profile(conn, user_key)
+        rows = conn.execute(
+            "SELECT token, device_fp, device_model, device_os, ip, city, created, expires, last_active, revoked "
+            "FROM auth_sessions WHERE user_key=? AND revoked=0",
+            (user_key,),
+        ).fetchall()
+        seen = set()
+        for r in rows:
+            exp = r["expires"] or ""
+            if exp:
+                try:
+                    if datetime.fromisoformat(exp) < datetime.now():
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+            th = r["token"] or ""
+            if not th or th in seen:
+                continue
+            seen.add(th)
+            is_cur = bool(token_hash) and hmac.compare_digest(th, token_hash)
+            last_active = float(r["last_active"] or 0)
+            if is_cur and last_active <= 0:
+                last_active = now
+            online, label, ts_out = _online_label_for(last_active)
+            if is_cur:
+                online, label = True, "в сети"
+            model = (r["device_model"] or "").strip()
+            os_ver = (r["device_os"] or "").strip()
+            if is_cur:
+                if not model:
+                    model = current_model
+                if not os_ver:
+                    os_ver = current_os
+            devices.append({
+                "id": th[:12],
+                "device": model or "Смартфон",
+                "os": os_ver,
+                "ip": (r["ip"] or "").strip() or (_client_ip(request) if is_cur else ""),
+                "city": (r["city"] or "").strip() or (_geo_city_for_ip(_client_ip(request)) if is_cur else ""),
+                "created": r["created"] or "",
+                "last_seen_ts": ts_out or last_active or now,
+                "is_online": online,
+                "online_label": label,
+                "is_current": is_cur,
+                "badge": "Это устройство" if is_cur else "",
+            })
+        if not devices:
+            ip = _client_ip(request)
+            st = _status_for(conn, user_key, "", user_key)
+            devices.append({
+                "id": "current",
+                "device": current_model or "Смартфон",
+                "os": current_os,
+                "ip": ip,
+                "city": _geo_city_for_ip(ip),
+                "created": "",
+                "last_seen_ts": st.get("last_seen_ts") or now,
+                "is_online": True,
+                "online_label": "в сети",
+                "is_current": True,
+                "badge": "Это устройство",
+            })
+    finally:
+        conn.close()
+    devices.sort(key=lambda d: (not d.get("is_current"), -(float(d.get("last_seen_ts") or 0))))
+    return web.json_response({"ok": True, "devices": devices, "count": len(devices)})
+
+
+async def api_devices_terminate_others(request):
+    """Завершает все остальные сеансы пользователя, кроме текущего."""
+    token = _session_token_from_request(request)
+    token_hash = _session_token_hash(token) if token else ""
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if token_hash:
+            cur = conn.execute(
+                "UPDATE auth_sessions SET revoked=1 WHERE user_key=? AND revoked=0 AND token!=?",
+                (user_key, token_hash),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE auth_sessions SET revoked=1 WHERE user_key=? AND revoked=0",
+                (user_key,),
+            )
+        terminated = int(cur.rowcount or 0)
+        conn.commit()
+    finally:
+        conn.close()
+    _SESSION_CACHE.clear()
+    return web.json_response({
+        "ok": True, "terminated": terminated,
+        "note": "Все остальные сеансы завершены",
+    })
 
 
 def _channel_out(r, conn):
@@ -4571,6 +5055,10 @@ async def _cors_middleware(request, handler):
     if shield:
         return web.json_response({"ok": False, "error": shield}, status=429)
     response = await handler(request)
+    try:
+        _presence_touch_from_request(request)
+    except Exception:  # noqa: BLE001
+        pass
     for k, v in _cors_headers(request).items():
         response.headers[k] = v
     return response
@@ -4603,7 +5091,7 @@ def _cors_headers(request):
     return {
         "Access-Control-Allow-Origin": allow,
         "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, X-Session-Token, Authorization",
+        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, X-Session-Token, Authorization, X-Device-Model, X-Device-OS, X-City",
         "Access-Control-Allow-Credentials": "false" if allow == "*" else "true",
     }
 
@@ -4618,8 +5106,9 @@ async def api_profile_check(request):
         return web.json_response({"ok": False, "error": "Некорректный @username"}, status=400)
     conn = _db_conn()
     row = conn.execute(
-        "SELECT username, display_name, is_verified FROM chat_profiles WHERE username=?", (username,)
+        "SELECT user_key, username, display_name, is_verified FROM chat_profiles WHERE username=?", (username,)
     ).fetchone()
+    st = _status_for(conn, row["user_key"], "", "") if row else None
     conn.close()
     if not row:
         return web.json_response({"ok": True, "exists": False})
@@ -4628,6 +5117,9 @@ async def api_profile_check(request):
         "display_name": row["display_name"] or row["username"],
         "verified": bool(row["is_verified"]),
         "is_verified": bool(row["is_verified"]),
+        "is_online": bool(st["is_online"]) if st else False,
+        "online_label": (st["online_label"] if st else "был(а) давно"),
+        "last_seen_ts": (st["last_seen_ts"] if st else 0),
     })
 
 
@@ -4651,6 +5143,80 @@ async def api_set_username(request):
     return web.json_response({"ok": True, "username": username.lower(), "display_name": display_name or username.lower()})
 
 
+async def api_profile_update(request):
+    """Редактирование профиля: display_name, bio («О себе»), @username и avatar_b64."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+
+    display_name = re.sub(r"\s+", " ", (body.get("display_name") or "").strip())[:120]
+    bio = (body.get("bio") or "").strip()
+    if len(bio) > 120:
+        bio = bio[:120]
+    raw_username = (body.get("username") or "").strip().lower()
+    raw_username = re.sub(r"^@+", "", raw_username)
+    raw_username = re.sub(r"\s+", "", raw_username)
+    avatar_b64 = (body.get("avatar_b64") or "").strip()
+    if avatar_b64.startswith("data:") and "," in avatar_b64:
+        avatar_b64 = avatar_b64.partition(",")[2].strip()
+
+    avatar_raw = None
+    if avatar_b64:
+        if len(avatar_b64) > 512 * 1024 + 2048:
+            return web.json_response({"ok": False, "error": "Фото слишком большое (макс. 512 КБ)"}, status=413)
+        try:
+            avatar_raw = base64.b64decode(avatar_b64, validate=False)
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "Некорректные данные фото"}, status=400)
+        if len(avatar_raw) > 512 * 1024:
+            return web.json_response({"ok": False, "error": "Фото слишком большое (макс. 512 КБ)"}, status=413)
+
+    conn = _db_conn()
+    try:
+        with _DB_LOCK:
+            profile = _ensure_profile(conn, user_key)
+            _run_migrations(conn)
+            profile = conn.execute(
+                "SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            cur_username = (profile["username"] or "").strip().lower() if profile else ""
+            new_username = raw_username or cur_username
+            if new_username != cur_username:
+                if not _QUICK_USERNAME_RE.match(new_username):
+                    return web.json_response(
+                        {"ok": False, "error": "Имя пользователя: 3–24 символа (латиница, цифры, _ или .)"},
+                        status=400)
+                taken = conn.execute(
+                    "SELECT user_key FROM chat_profiles WHERE username=? AND user_key<>?",
+                    (new_username, user_key),
+                ).fetchone()
+                if taken:
+                    return web.json_response({"ok": False, "error": "Этот @username уже занят"}, status=400)
+            effective_name = display_name or new_username or (profile["display_name"] if profile else "") or user_key
+            conn.execute(
+                "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, bio=? WHERE user_key=?",
+                (new_username, effective_name, effective_name, bio, user_key),
+            )
+            if avatar_raw is not None:
+                conn.execute("UPDATE chat_profiles SET avatar_b64=? WHERE user_key=?", (avatar_raw, user_key))
+            conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "username": new_username,
+        "display_name": effective_name,
+        "bio": bio,
+    })
+
+
 # ---------------------------------------------------------------------------
 # Автоматическая проверка личности (синяя галочка)
 # ---------------------------------------------------------------------------
@@ -4665,6 +5231,7 @@ async def api_verification_status(request):
         code, verified = _ensure_verify_code(conn, user_key)
         display = (profile["display_name"] or profile["nickname"] or profile["username"] or "").strip()
         username = (profile["username"] or "").strip()
+        st = _status_for(conn, user_key, "", user_key)
     finally:
         conn.close()
     return web.json_response({
@@ -4675,6 +5242,9 @@ async def api_verification_status(request):
         "needs_auto_verify": bool(_is_public_figure(display) and not verified),
         "username": username,
         "display_name": display,
+        "is_online": st["is_online"],
+        "online_label": st["online_label"],
+        "last_seen_ts": st["last_seen_ts"],
     })
 
 
@@ -4814,10 +5384,13 @@ async def api_pro_status(request):
                 "is_pro": active, "plan": row["plan"] or "pro30",
                 "until": until, "starting": not active,
             }
+    st = _status_for(conn, user_key, "", user_key)
     conn.close()
     return web.json_response({
         "ok": True, "username": username,
         "display_name": profile["display_name"] or profile["nickname"],
+        "is_online": st["is_online"], "online_label": st["online_label"],
+        "last_seen_ts": st["last_seen_ts"],
         "pro": pro or {"is_pro": False, "plan": "", "until": "", "starting": True},
         "packages": list(ALTSVYAZ_PRO_PACKAGES.values()),
     })
@@ -5363,6 +5936,7 @@ def _make_app():
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)
     app.router.add_post("/api/chat/profile/avatar", api_chat_profile_avatar)
+    app.router.add_post("/api/profile/update", api_profile_update)
     # Автоматическая проверка личности (синяя галочка)
     app.router.add_post("/api/verification/auto-check", api_verification_auto_check)
     app.router.add_get("/api/verification/status", api_verification_status)
@@ -5380,6 +5954,10 @@ def _make_app():
     # Онлайн-статусы и пользовательские каналы
     app.router.add_post("/api/chat/ping", api_chat_ping)
     app.router.add_post("/api/chat/offline", api_chat_offline)
+    # Живой статус «в сети» и активные устройства
+    app.router.add_post("/api/presence/ping", api_presence_ping)
+    app.router.add_get("/api/devices", api_devices_list)
+    app.router.add_post("/api/devices/terminate-others", api_devices_terminate_others)
     app.router.add_get("/api/channels", api_channels_get)
     app.router.add_post("/api/channels", api_channels_post)
     # Отзывы
