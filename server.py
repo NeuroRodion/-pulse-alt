@@ -80,7 +80,24 @@ from aiohttp import web
 # Конфигурация (только окружение, без хардкода Windows-путей)
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("PULSEALT_DB", os.path.join(BASE_DIR, "data", "pulsealt.db"))
+
+
+def _resolve_db_path() -> str:
+    """Постоянная директория для SQLite: /app/data (Bothost volume), иначе ./data."""
+    env_db = (os.environ.get("PULSEALT_DB") or "").strip()
+    if env_db:
+        return env_db
+    if os.path.isdir("/app") or os.environ.get("PULSEALT_FORCE_APP_DATA") == "1":
+        try:
+            os.makedirs("/app/data", exist_ok=True)
+            if os.access("/app/data", os.W_OK):
+                return "/app/data/pulsealt.db"
+        except OSError:
+            pass
+    return os.path.join(BASE_DIR, "data", "pulsealt.db")
+
+
+DB_PATH = _resolve_db_path()
 SANDBOX_DIR = os.environ.get("PULSEALT_SANDBOX", os.path.join(BASE_DIR, "sandbox"))
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 
@@ -957,7 +974,274 @@ def _run_startup_migrations():
         pass
 
 
+# ---------------------------------------------------------------------------
+# Облачный бэкап и восстановление базы.
+# При запуске пустого контейнера (Bothost) база автоматически подтягивается
+# из GitHub (репозиторий/Gist) — возвращаются все аккаунты, пароли, аватарки,
+# галочки и переписки. Telegram-канал используется как дополнительная копия
+# (отправка снимка файлом в чат BACKUP_TG_CHAT_ID).
+# ---------------------------------------------------------------------------
+BACKUP_TG_BOT_TOKEN = os.environ.get("BACKUP_TG_BOT_TOKEN", "").strip()
+BACKUP_TG_CHAT_ID = os.environ.get("BACKUP_TG_CHAT_ID", "").strip()
+GH_BACKUP_TOKEN = os.environ.get("GH_BACKUP_TOKEN", "").strip()
+GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "NeuroRodion/altsvyaz-backup").strip()
+GH_BACKUP_PATH = os.environ.get("GH_BACKUP_PATH", "pulsealt-backup.db.b64").strip()
+GH_GIST_ID = os.environ.get("GH_GIST_ID", "").strip()
+BACKUP_INTERVAL_SEC = int(os.environ.get("BACKUP_INTERVAL_SEC", "900") or 900)
+
+_BACKUP_LOCK = threading.Lock()
+_BACKUP_STATE = {"last": 0.0, "last_ok": 0.0, "last_error": "", "count": 0}
+_BACKUP_ENABLED = bool(GH_BACKUP_TOKEN or (BACKUP_TG_BOT_TOKEN and BACKUP_TG_CHAT_ID))
+
+
+def _backup_paths() -> list:
+    return [DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm"]
+
+
+def _db_is_empty() -> bool:
+    """Правда, если в базе нет ни одного профиля/пользователя."""
+    try:
+        if not os.path.exists(DB_PATH):
+            return True
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            try:
+                n1 = conn.execute("SELECT COUNT(*) FROM chat_profiles").fetchone()[0]
+            except sqlite3.Error:
+                n1 = 0
+            try:
+                n2 = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            except sqlite3.Error:
+                n2 = 0
+            return (n1 + n2) == 0
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _snapshot_db_bytes() -> bytes:
+    """Консистентный снимок SQLite через backup API (включая WAL-изменения)."""
+    tmp_dir = tempfile.mkdtemp(prefix="pulsealt-backup-")
+    tmp_path = os.path.join(tmp_dir, "snapshot.db")
+    src = sqlite3.connect(DB_PATH, timeout=15)
+    try:
+        dst = sqlite3.connect(tmp_path)
+        try:
+            with _DB_LOCK:
+                src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    try:
+        with open(tmp_path, "rb") as f:
+            data = f.read()
+    finally:
+        try:
+            os.remove(tmp_path)
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+    return data
+
+
+def _restore_db_bytes(data: bytes) -> bool:
+    """Атомарно заменяет локальную БД снимком из облака."""
+    if not data or len(data) < 100 or not data.startswith(b"SQLite format 3\x00"):
+        return False
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    tmp_path = DB_PATH + ".restore.tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(data)
+    with _DB_LOCK:
+        for p in _backup_paths():
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        os.replace(tmp_path, DB_PATH)
+    return True
+
+
+def _gh_api(method: str, url: str, payload=None, raw_accept: bool = False, timeout: int = 25):
+    headers = {
+        "Authorization": "Bearer " + GH_BACKUP_TOKEN,
+        "Accept": "application/vnd.github.raw" if raw_accept else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "AltSvyazBackup/1.0",
+    }
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _gh_put_backup(b64_text: str) -> bool:
+    if not GH_BACKUP_TOKEN:
+        return False
+    if GH_GIST_ID:
+        _gh_api("PATCH", f"https://api.github.com/gists/{GH_GIST_ID}", {
+            "files": {GH_BACKUP_PATH: {"content": b64_text}},
+        })
+        return True
+    url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{quote(GH_BACKUP_PATH)}"
+    sha = ""
+    try:
+        meta = json.loads(_gh_api("GET", url).decode("utf-8"))
+        sha = meta.get("sha") or ""
+    except urllib.error.HTTPError as e:
+        if e.code not in (403, 404):
+            raise
+    except Exception:  # noqa: BLE001
+        pass
+    payload = {"message": "pulsealt db backup " + datetime.now().isoformat(timespec="seconds"),
+               "content": b64_text}
+    if sha:
+        payload["sha"] = sha
+    _gh_api("PUT", url, payload)
+    return True
+
+
+def _gh_get_backup() -> bytes:
+    if not GH_BACKUP_TOKEN:
+        return b""
+    try:
+        if GH_GIST_ID:
+            meta = json.loads(_gh_api("GET", f"https://api.github.com/gists/{GH_GIST_ID}").decode("utf-8"))
+            f = (meta.get("files") or {}).get(GH_BACKUP_PATH) or {}
+            content = f.get("content") or ""
+            if not content and f.get("raw_url"):
+                content = _gh_api("GET", f["raw_url"]).decode("utf-8", "ignore")
+            return base64.b64decode(content.strip()) if content.strip() else b""
+        url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{quote(GH_BACKUP_PATH)}"
+        raw = _gh_api("GET", url, raw_accept=True)
+        text = raw.decode("utf-8", "ignore").strip()
+        return base64.b64decode(text) if text else b""
+    except Exception as exc:  # noqa: BLE001
+        _BACKUP_STATE["last_error"] = f"gh_get: {exc}"
+        return b""
+
+
+def _tg_send_backup(data: bytes) -> bool:
+    if not (BACKUP_TG_BOT_TOKEN and BACKUP_TG_CHAT_ID):
+        return False
+    boundary = "----AltSvyazBackup" + uuid.uuid4().hex
+    parts = []
+    def _field(name, value):
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").encode())
+    _field("chat_id", BACKUP_TG_CHAT_ID)
+    _field("caption", "Бэкап БД pulsealt " + datetime.now().strftime("%Y-%m-%d %H:%M"))
+    parts.append((
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"pulsealt.db\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    url = f"https://api.telegram.org/bot{BACKUP_TG_BOT_TOKEN}/sendDocument"
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        return resp.status == 200
+
+
+def upload_backup_now(force: bool = False) -> bool:
+    """Отправляет свежий снимок БД в облако (GitHub и/или Telegram)."""
+    if not _BACKUP_ENABLED:
+        return False
+    if not _BACKUP_LOCK.acquire(blocking=False):
+        return False
+    try:
+        now = time.time()
+        if not force and now - _BACKUP_STATE["last_ok"] < 60:
+            return False
+        _BACKUP_STATE["last"] = now
+        data = _snapshot_db_bytes()
+        ok = False
+        try:
+            if _gh_put_backup(base64.b64encode(data).decode("ascii")):
+                ok = True
+        except Exception as exc:  # noqa: BLE001
+            _BACKUP_STATE["last_error"] = f"gh_put: {exc}"
+        try:
+            if _tg_send_backup(data):
+                ok = True
+        except Exception as exc:  # noqa: BLE001
+            _BACKUP_STATE["last_error"] = f"tg: {exc}"
+        if ok:
+            _BACKUP_STATE["last_ok"] = now
+            _BACKUP_STATE["count"] += 1
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        _BACKUP_STATE["last_error"] = str(exc)
+        return False
+    finally:
+        _BACKUP_LOCK.release()
+
+
+def schedule_backup(delay: float = 0.0):
+    """Фоновый бэкап после значимых событий (регистрация и т.п.)."""
+    if not _BACKUP_ENABLED:
+        return
+    def _run():
+        try:
+            if delay > 0:
+                time.sleep(delay)
+            upload_backup_now(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        threading.Thread(target=_run, name="pulsealt-backup", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def restore_from_cloud_if_needed(force: bool = False) -> bool:
+    """Если локальная БД пуста — восстанавливает её из облачного бэкапа."""
+    if not GH_BACKUP_TOKEN:
+        return False
+    if not force and not _db_is_empty():
+        return False
+    data = _gh_get_backup()
+    if not data:
+        return False
+    try:
+        if _restore_db_bytes(data):
+            print("  backup          = restored from cloud", flush=True)
+            return True
+    except Exception as exc:  # noqa: BLE001
+        _BACKUP_STATE["last_error"] = f"restore: {exc}"
+    return False
+
+
+def _backup_loop():
+    while True:
+        try:
+            if _BACKUP_ENABLED:
+                upload_backup_now(force=False)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(max(60, BACKUP_INTERVAL_SEC))
+
+
+# Автовосстановление на старте пустого контейнера ДО миграций.
+try:
+    restore_from_cloud_if_needed(force=False)
+except Exception:  # noqa: BLE001
+    pass
+
 _run_startup_migrations()
+
+if _BACKUP_ENABLED:
+    try:
+        threading.Thread(target=_backup_loop, name="pulsealt-backup-loop", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _db_execute_with_migration_retry(conn, fn):
@@ -3231,6 +3515,7 @@ async def api_auth_register(request):
     token = _issue_session(user_key, username, email)
     _log_activity("register", username, name, "Регистрация по Email/паролю", ip_hash=ip_hash, ref="auth")
     _clear_login_failures(request)
+    schedule_backup(delay=1.0)
     vconn = _db_conn()
     vfields = _verification_fields(vconn, user_key, name)
     vconn.close()
@@ -3390,6 +3675,7 @@ async def api_auth_quick(request):
                 _log_activity("register", username, display_name,
                               "Регистрация (быстрый вход)", ip_hash=ip_hash, ref="auth")
                 _clear_login_failures(request)
+                schedule_backup(delay=1.0)
                 vfields = _verification_fields(conn, user_key, display_name)
                 return web.json_response({
                     "ok": True,
@@ -4661,6 +4947,120 @@ async def api_admin_moderate(request):
     return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
 
 
+# ---------------------------------------------------------------------------
+# Панель создателя: экспорт/импорт всех аккаунтов в 1 клик.
+# Доступ: X-Owner-Key == OWNER_KEY либо сессия профиля создателя (rod*/CREATOR).
+# ---------------------------------------------------------------------------
+_BACKUP_TABLES = (
+    "chat_profiles", "users", "community_messages", "chat_friends", "stories",
+    "auth_sessions", "max_bindings", "pro_subscriptions", "channels",
+    "channel_posts", "official_posts", "devices", "device_aliases",
+    "support_tickets", "support_chat", "app_reviews", "chat_reports",
+    "activity_logs", "referrals", "redeemed_refs", "referral_activations",
+    "payments", "processed_payments", "daily_activated_referrals",
+)
+
+
+def _admin_authorized(request) -> bool:
+    owner_key = (request.headers.get("X-Owner-Key") or "").strip()
+    if owner_key and OWNER_KEY and hmac.compare_digest(owner_key, OWNER_KEY):
+        return True
+    token = (request.headers.get("X-Session-Token") or "").strip()
+    if not token:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    if not token:
+        return False
+    try:
+        conn = _db_conn()
+        row = conn.execute(
+            "SELECT p.username FROM auth_sessions s JOIN chat_profiles p ON p.user_key=s.user_key "
+            "WHERE s.token=? AND s.revoked=0",
+            (_session_token_hash(token),),
+        ).fetchone()
+        conn.close()
+        if not row:
+            return False
+        uname = (row["username"] or "").strip().lower()
+        return bool(uname) and (uname in CREATOR_USERNAMES or uname.startswith("rod"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _export_all_users_dict() -> dict:
+    conn = _db_conn()
+    out = {"version": 1, "exported_at": datetime.now().isoformat(), "tables": {}}
+    try:
+        for table in _BACKUP_TABLES:
+            try:
+                rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                out["tables"][table] = [dict(r) for r in rows]
+            except sqlite3.Error:
+                continue
+    finally:
+        conn.close()
+    return out
+
+
+async def api_admin_export_users(request):
+    """Экспорт всех аккаунтов/чатов/постов одним JSON (для переноса/бэкапа)."""
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    data = _export_all_users_dict()
+    return web.json_response({"ok": True, "export": data})
+
+
+async def api_admin_import_users(request):
+    """Импорт всех аккаунтов/чатов/постов из JSON экспорта (1 клик)."""
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    data = body.get("export") if isinstance(body.get("export"), dict) else body
+    tables = data.get("tables") if isinstance(data, dict) else None
+    if not isinstance(tables, dict):
+        return web.json_response({"ok": False, "error": "Нет поля tables"}, status=400)
+    conn = _db_conn()
+    imported = {}
+    errors = []
+    try:
+        with _DB_LOCK:
+            for table, rows in tables.items():
+                if table not in _BACKUP_TABLES or not isinstance(rows, list):
+                    continue
+                try:
+                    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+                except sqlite3.Error:
+                    continue
+                if not cols:
+                    continue
+                count = 0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    keys = [k for k in row.keys() if k in cols]
+                    if not keys:
+                        continue
+                    placeholders = ",".join("?" for _ in keys)
+                    sql = (
+                        f"INSERT OR REPLACE INTO {table}({','.join(keys)}) VALUES({placeholders})"
+                    )
+                    try:
+                        conn.execute(sql, tuple(row[k] for k in keys))
+                        count += 1
+                    except sqlite3.Error as exc:
+                        errors.append(f"{table}: {exc}")
+                imported[table] = count
+            conn.commit()
+    finally:
+        conn.close()
+    schedule_backup(delay=0.5)
+    return web.json_response({"ok": True, "imported": imported, "errors": errors[:10]})
+
+
 def _app_build_mode(request) -> str:
     """Определяет сборку приложения по заголовку X-App-Mode (site|rustore)."""
     raw = (request.headers.get("X-App-Mode") or "").strip().lower()
@@ -4943,6 +5343,9 @@ def _make_app():
     app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
     app.router.add_get("/api/admin/activity", api_admin_activity)
     app.router.add_post("/api/admin/moderate", api_admin_moderate)
+    # Экспорт/импорт всех аккаунтов в 1 клик (создатель)
+    app.router.add_get("/api/admin/export-users", api_admin_export_users)
+    app.router.add_post("/api/admin/import-users", api_admin_import_users)
     # Официальный канал «СфераЧат · Новости»
     app.router.add_get("/api/channel/posts", api_channel_posts_get)
     app.router.add_post("/api/channel/posts", api_channel_posts_post)
