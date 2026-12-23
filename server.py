@@ -64,7 +64,10 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from html import escape as html_escape
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+import urllib.error
+import urllib.request
+from html import unescape as html_unescape
 
 # Тяжёлые модули тянутся на верхнем уровне — это серверный процесс.
 import asyncio
@@ -369,6 +372,41 @@ def _resolve_identity(request: web.Request):
 # CREATE TABLE IF NOT EXISTS не добавляет колонок в уже существующую таблицу,
 # поэтому проверяем текущие колонки через PRAGMA table_info и безопасно
 # добавляем недостающие через ALTER TABLE ADD COLUMN (в try/except).
+# Создатели АльтСвязь и официальный канал подтверждаются автоматически.
+CREATOR_USERNAMES = frozenset({
+    "rod_2026", "rodska_2026", "rodion_dev", "rod_2027", "rod_2025",
+})
+
+# Справочник медийных личностей: при совпадении имени пользователю
+# предлагается автоматическая проверка подлинности (needs_auto_verify).
+PUBLIC_FIGURES_REGISTRY = (
+    "Иван Ургант",
+    "Ксения Собчак",
+    "Олег Тиньков",
+    "Артемий Лебедев",
+    "Хабиб Нурмагомедов",
+    "Алла Пугачёва",
+    "Филипп Киркоров",
+    "Сергей Шнуров",
+    "Ольга Бузова",
+    "Анастасия Ивлеева",
+    "Егор Крид",
+    "Тимати",
+    "Никита Михалков",
+    "Андрей Малахов",
+    "Максим Галкин",
+    "Павел Дуров",
+    "Илья Варламов",
+    "Александр Овечкин",
+    "Данила Козловский",
+    "Константин Хабенский",
+)
+
+_PUBLIC_FIGURES_NORM = frozenset(
+    re.sub(r"\s+", " ", n.strip().lower().replace("ё", "е"))
+    for n in PUBLIC_FIGURES_REGISTRY
+)
+
 _MIGRATION_COLUMNS = {
     "chat_profiles": [
         ("username", "TEXT"),
@@ -395,6 +433,8 @@ _MIGRATION_COLUMNS = {
         ("security_fingerprint", "TEXT"),
         ("last_seen_at", "INTEGER DEFAULT 0"),
         ("battery_pct", "INTEGER DEFAULT -1"),
+        ("is_verified", "INTEGER DEFAULT 0"),
+        ("verify_code", "TEXT DEFAULT ''"),
     ],
     # Официальный канал обновлений «СфераЧат · Новости».
     "official_posts": [
@@ -410,6 +450,8 @@ _MIGRATION_COLUMNS = {
         ("unlimited_until", "TEXT"),
         ("last_day", "TEXT"),
         ("created", "TEXT"),
+        ("is_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("verify_code", "TEXT DEFAULT ''"),
     ],
     "auth_codes": [
         ("code", "TEXT"),
@@ -500,6 +542,15 @@ def _run_migrations(conn):
         )
     except sqlite3.Error:
         pass
+    # Создатели и официальные аккаунты подтверждаются автоматически.
+    try:
+        placeholders = ",".join("?" for _ in CREATOR_USERNAMES)
+        conn.execute(
+            f"UPDATE chat_profiles SET is_verified=1 WHERE LOWER(username) IN ({placeholders})",
+            tuple(CREATOR_USERNAMES),
+        )
+    except sqlite3.Error:
+        pass
     try:
         conn.commit()
     except sqlite3.Error:
@@ -523,7 +574,9 @@ def _db_conn():
                 paid_credits INTEGER NOT NULL DEFAULT 0,
                 unlimited_until TEXT,
                 last_day TEXT,
-                created TEXT
+                created TEXT,
+                is_verified INTEGER NOT NULL DEFAULT 0,
+                verify_code TEXT DEFAULT ''
             )"""
         )
         conn.execute(
@@ -626,7 +679,9 @@ def _db_conn():
                 created TEXT,
                 security_fingerprint TEXT,
                 last_seen_at INTEGER DEFAULT 0,
-                battery_pct INTEGER DEFAULT -1
+                battery_pct INTEGER DEFAULT -1,
+                is_verified INTEGER DEFAULT 0,
+                verify_code TEXT DEFAULT ''
             )"""
         )
         # PRO-подписка: is_pro + paid_credits привязываются к @username профиля.
@@ -808,6 +863,24 @@ def _db_conn():
         conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_channel_posts_channel
                 ON channel_posts(channel_id, id)"""
+        )
+        # Истории (Stories) на 24 часа: кружки в ленте чатов + полноэкранный просмотр.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS stories(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT,
+                username TEXT,
+                display_name TEXT,
+                avatar_b64 TEXT,
+                image_b64 TEXT,
+                caption TEXT,
+                created_at TEXT,
+                expires_at TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_stories_expires
+                ON stories(expires_at, id)"""
         )
         # Автомиграция старой базы Bothost: добавление недостающих колонок.
         _run_migrations(conn)
@@ -1006,8 +1079,137 @@ def _ensure_profile(conn, user_key):
                          datetime.now().isoformat()),
                     )
                     conn.commit()
-        return conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        try:
+            _ensure_verify_code(conn, user_key)
+            row = conn.execute("SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        except Exception:  # noqa: BLE001
+            pass
+        return row
     return _db_execute_with_migration_retry(conn, _do)
+
+
+# ---------------------------------------------------------------------------
+# Автоматическая проверка личности (синяя галочка) — без ручной модерации
+# ---------------------------------------------------------------------------
+def _norm_person_name(name) -> str:
+    s = str(name or "").strip().lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", s)
+
+
+def _is_public_figure(name) -> bool:
+    return _norm_person_name(name) in _PUBLIC_FIGURES_NORM
+
+
+def _gen_verify_code() -> str:
+    """Уникальный формат проверочного кода: ALTSVYAZ-XXXX (4 цифры)."""
+    return f"ALTSVYAZ-{random.randint(0, 9999):04d}"
+
+
+def _ensure_verify_code(conn, user_key):
+    """Гарантирует уникальный проверочный код и авто-галочку для создателей."""
+    def _do():
+        row = conn.execute(
+            "SELECT is_verified, verify_code, username FROM chat_profiles WHERE user_key=?",
+            (user_key,),
+        ).fetchone()
+        if row is None:
+            return "", 0
+        code = (row["verify_code"] or "").strip().upper()
+        verified = int(row["is_verified"] or 0)
+        username = (row["username"] or "").strip().lower()
+        if username in CREATOR_USERNAMES and not verified:
+            verified = 1
+            conn.execute("UPDATE chat_profiles SET is_verified=1 WHERE user_key=?", (user_key,))
+            try:
+                conn.execute("UPDATE users SET is_verified=1 WHERE user_key=?", (user_key,))
+            except sqlite3.Error:
+                pass
+            conn.commit()
+        if not code:
+            for _ in range(200):
+                cand = _gen_verify_code()
+                taken = conn.execute(
+                    "SELECT 1 FROM chat_profiles WHERE verify_code=? AND user_key!=?",
+                    (cand, user_key),
+                ).fetchone()
+                if taken is None:
+                    code = cand
+                    break
+            if code:
+                conn.execute("UPDATE chat_profiles SET verify_code=? WHERE user_key=?", (code, user_key))
+                conn.commit()
+        return code, verified
+    return _db_execute_with_migration_retry(conn, _do)
+
+
+def _verification_fields(conn, user_key, display_name):
+    """Поля проверки личности для ответов регистрации/входа/профиля."""
+    try:
+        code, verified = _ensure_verify_code(conn, user_key)
+    except Exception:  # noqa: BLE001
+        code, verified = "", 0
+    return {
+        "is_verified": bool(verified),
+        "verified": bool(verified),
+        "verify_code": code,
+        "needs_auto_verify": bool(_is_public_figure(display_name) and not verified),
+    }
+
+
+def _safe_public_url(url: str) -> str:
+    """Валидирует внешнюю ссылку и отсекает локальные/приватные адреса (SSRF)."""
+    url = (url or "").strip()
+    if not url:
+        raise ValueError("Укажите ссылку на официальную страницу")
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Ссылка должна начинаться с http:// или https://")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("Некорректная ссылка")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise ValueError("Не удалось открыть ссылку: сайт не найден")
+    if not infos:
+        raise ValueError("Не удалось открыть ссылку: сайт не найден")
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            raise ValueError("Некорректный адрес ссылки")
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            raise ValueError("Ссылка ведёт на недоступный адрес")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: A002
+        safe = _safe_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, safe)
+
+
+def _fetch_public_page(url: str) -> str:
+    """Безопасный HTTP GET (timeout=6 с, лимит 2 МБ) для проверки страницы."""
+    safe_url = _safe_public_url(url)
+    req = urllib.request.Request(safe_url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; AltSvyazVerification/1.0)",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru,en;q=0.8",
+    })
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    with opener.open(req, timeout=6) as resp:
+        raw = resp.read(2 * 1024 * 1024)
+        charset = resp.headers.get_content_charset() or "utf-8"
+    try:
+        return raw.decode(charset, errors="ignore")
+    except LookupError:
+        return raw.decode("utf-8", errors="ignore")
 
 
 # ---------------------------------------------------------------------------
@@ -2273,6 +2475,24 @@ def _has_messages_for(conn, user_key, other_key):
     except Exception:
         return False
 
+def _is_autogenerated_account(nick: str, username: str) -> bool:
+    """Пустой автосгенерированный аккаунт вида "Пользователь-XXXX" без @username."""
+    n = (nick or "").strip()
+    return n.startswith("Пользователь-") and not (username or "").strip()
+
+
+def _should_hide_account(nick: str, username: str, has_conv: bool, query: str, code: str = "") -> bool:
+    """Скрывает пустые авто-аккаунты, если с ними нет переписки и не введён точный тег."""
+    if not _is_autogenerated_account(nick, username):
+        return False
+    if has_conv:
+        return False
+    q = (query or "").strip().lower().lstrip("@")
+    if not q:
+        return True
+    return not (q == (code or "").lower() or q == (username or "").lower() or q == (nick or "").strip().lower())
+
+
 def _norm_search(q: str) -> str:
     """Нормализует строку поиска людей: без учёта регистра, без ведущего '@'."""
     s = (q or "").strip()
@@ -2603,12 +2823,14 @@ def _profile_payload(conn, user_key):
         if pro and pro["is_pro"]:
             until = pro["unlimited_until"] or ""
             is_pro = (not until) or (date.fromisoformat(until) >= date.today())
+    vfields = _verification_fields(conn, user_key, display)
     return {
         "user_key": user_key,
         "username": username,
         "display_name": display,
         "email": profile["email"] or "",
         "is_pro": is_pro,
+        **vfields,
     }
 
 
@@ -2807,6 +3029,9 @@ async def api_auth_register(request):
     token = _issue_session(user_key, username, email)
     _log_activity("register", username, name, "Регистрация по Email/паролю", ip_hash=ip_hash, ref="auth")
     _clear_login_failures(request)
+    vconn = _db_conn()
+    vfields = _verification_fields(vconn, user_key, name)
+    vconn.close()
     return web.json_response({
         "ok": True,
         "session_token": token,
@@ -2815,6 +3040,7 @@ async def api_auth_register(request):
         "display_name": name,
         "email": email,
         "is_pro": False,
+        **vfields,
         "note": "Аккаунт создан",
     })
 
@@ -2962,6 +3188,7 @@ async def api_auth_quick(request):
                 _log_activity("register", username, display_name,
                               "Регистрация (быстрый вход)", ip_hash=ip_hash, ref="auth")
                 _clear_login_failures(request)
+                vfields = _verification_fields(conn, user_key, display_name)
                 return web.json_response({
                     "ok": True,
                     "created": True,
@@ -2971,8 +3198,10 @@ async def api_auth_quick(request):
                     "display_name": display_name,
                     "email": username + "@altsvyaz.local",
                     "is_pro": False,
+                    **vfields,
                     "profile": {"username": username, "display_name": display_name,
-                                "nickname": display_name, "is_pro": False, "is_banned": False},
+                                "nickname": display_name, "is_pro": False, "is_banned": False,
+                                **vfields},
                 })
 
             # ---- Вход по существующему профилю ----
@@ -3005,6 +3234,7 @@ async def api_auth_quick(request):
             display = row["display_name"] or row["nickname"] or username
             _log_activity("login", username, display,
                           "Вход (быстрый)", ip_hash=ip_hash, ref="auth")
+            vfields = _verification_fields(conn, profile_user_key, display)
             return web.json_response({
                 "ok": True,
                 "created": False,
@@ -3014,8 +3244,10 @@ async def api_auth_quick(request):
                 "display_name": display,
                 "email": row["email"] or "",
                 "is_pro": is_pro,
+                **vfields,
                 "profile": {"username": username, "display_name": display, "nickname": display,
-                            "is_pro": is_pro, "is_banned": bool(row["is_banned"])},
+                            "is_pro": is_pro, "is_banned": bool(row["is_banned"]),
+                            **vfields},
             })
     except Exception as e:  # noqa: BLE001
         return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
@@ -3070,7 +3302,7 @@ async def api_search_people(request):
         like = f"%{_norm_search(q)}%"
         if code:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
                 "WHERE friend_code=? LIMIT 20",
                 (code,),
             ).fetchall()
@@ -3078,18 +3310,18 @@ async def api_search_people(request):
             # Поиск без учёта регистра по @username, никнейму и отображаемому имени.
             # Нормализация (в т.ч. отсечение ведущего @) выполнена в Python.
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
                 "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
                 "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? LIMIT 20",
                 (like, like, like, like),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
             ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+            "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
         ).fetchall()
     # Online-статусы для всех найденных людей.
     status_map = {}
@@ -3099,6 +3331,9 @@ async def api_search_people(request):
     out = []
     for r in rows:
         av = _avatar_b64_for(conn, r["user_key"])
+        has_conv = _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False
+        if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, q, r["friend_code"]):
+            continue
         out.append({
             "user_key": r["user_key"],
             "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
@@ -3109,6 +3344,8 @@ async def api_search_people(request):
             "last_seen_at": status_map.get(r["user_key"], {}).get("last_seen_at", 0),
             "is_typing": status_map.get(r["user_key"], {}).get("is_typing", False),
             "battery_pct": status_map.get(r["user_key"], {}).get("battery_pct", -1),
+            "verified": bool(r["is_verified"]),
+            "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
             "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
         })
@@ -3161,7 +3398,7 @@ async def api_chat_people(request):
     conn = _db_conn()
     _ensure_profile(conn, user_key)
     rows = conn.execute(
-        "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code FROM chat_friends f "
+        "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, pf.is_verified FROM chat_friends f "
         "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
         (user_key,),
     ).fetchall()
@@ -3169,15 +3406,21 @@ async def api_chat_people(request):
     for r in rows:
         st = _status_for(conn, r["user_key"], "", user_key)
         av = _avatar_b64_for(conn, r["user_key"])
+        nick_raw = r["nickname"] or r["display_name"] or r["username"] or ""
+        has_conv = _has_messages_for(conn, user_key, r["user_key"])
+        if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, "", r["friend_code"]):
+            continue
         out.append({
             "user_key": r["user_key"],
-            "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+            "nick": html_escape(nick_raw),
             "username": r["username"] or "",
             "code": r["friend_code"],
             "is_online": st["is_online"],
             "last_seen_at": st["last_seen_at"],
             "is_typing": st["is_typing"],
             "battery_pct": st["battery_pct"],
+            "verified": bool(r["is_verified"]),
+            "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
             "has_conversation": _has_messages_for(conn, user_key, r["user_key"]),
         })
@@ -3196,24 +3439,24 @@ async def api_chat_search(request):
         like = f"%{_norm_search(q)}%"
         if code:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
                 "WHERE friend_code=? LIMIT 20",
                 (code,),
             ).fetchall()
         elif like != "%%":
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles "
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
                 "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
                 "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? LIMIT 20",
                 (like, like, like, like),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
             ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT user_key,nickname,username,display_name,friend_code FROM chat_profiles LIMIT 30"
+            "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
         ).fetchall()
     status_map = {}
     for r in rows:
@@ -3222,6 +3465,9 @@ async def api_chat_search(request):
     for r in rows:
         av = _avatar_b64_for(conn, r["user_key"])
         st = status_map.get(r["user_key"], {})
+        has_conv = _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False
+        if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, q, r["friend_code"]):
+            continue
         out.append({
             "user_key": r["user_key"],
             "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
@@ -3232,6 +3478,8 @@ async def api_chat_search(request):
             "last_seen_at": st.get("last_seen_at", 0),
             "is_typing": st.get("is_typing", False),
             "battery_pct": st.get("battery_pct", -1),
+            "verified": bool(r["is_verified"]),
+            "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
             "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
         })
@@ -3244,7 +3492,7 @@ async def api_friends_list(request):
     conn = _db_conn()
     _ensure_profile(conn, user_key)
     rows = conn.execute(
-        "SELECT pf.user_key, pf.nickname, pf.friend_code FROM chat_friends f "
+        "SELECT pf.user_key, pf.nickname, pf.friend_code, pf.is_verified FROM chat_friends f "
         "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
         (user_key,),
     ).fetchall()
@@ -3256,6 +3504,7 @@ async def api_friends_list(request):
             "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
             "is_online": st["is_online"], "last_seen_at": st["last_seen_at"],
             "is_typing": st["is_typing"], "battery_pct": st["battery_pct"],
+            "verified": bool(r["is_verified"]), "is_verified": bool(r["is_verified"]),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
             "has_conversation": _has_messages_for(conn, user_key, r["user_key"]),
         })
@@ -3315,7 +3564,7 @@ async def api_dm_get(request):
     conn = _db_conn()
     _migrate_messages_to_encryption(conn)
     friend = conn.execute(
-        "SELECT user_key, friend_code FROM chat_profiles WHERE friend_code=?", (code,)
+        "SELECT user_key, friend_code, is_verified FROM chat_profiles WHERE friend_code=?", (code,)
     ).fetchone()
     if not friend:
         conn.close()
@@ -3347,6 +3596,8 @@ async def api_dm_get(request):
         },
         "peer": {
             "user_key": friend["user_key"],
+            "verified": bool(friend["is_verified"]),
+            "is_verified": bool(friend["is_verified"]),
             "is_online": peer_status["is_online"],
             "last_seen_at": peer_status["last_seen_at"],
             "is_typing": peer_status["is_typing"],
@@ -3403,7 +3654,7 @@ def _can_publish_channel(request) -> bool:
         finally:
             conn.close()
         if row and row["username"]:
-            if row["username"] in ("rodion_dev", "rod_2027"):
+            if row["username"].strip().lower() in CREATOR_USERNAMES:
                 return True
     return False
 
@@ -3434,7 +3685,10 @@ async def api_channel_posts_get(request):
         "text": html_escape(r["text"] or ""),
         "created_at": int(r["created_at"] or 0),
     } for r in rows]
-    return web.json_response({"ok": True, "posts": out})
+    return web.json_response({
+        "ok": True, "posts": out,
+        "channel": {"title": "АльтСвязь · Новости", "verified": True, "is_verified": True},
+    })
 
 
 async def api_channel_posts_post(request):
@@ -3543,11 +3797,21 @@ def _channel_out(r, conn):
         "SELECT id,text,created_at FROM channel_posts WHERE channel_id=? ORDER BY id DESC LIMIT 60",
         (r["id"],),
     ).fetchall()
+    owner_verified = False
+    try:
+        prow = conn.execute(
+            "SELECT is_verified FROM chat_profiles WHERE user_key=?", (r["owner_key"] or "",)
+        ).fetchone()
+        owner_verified = bool(prow["is_verified"]) if prow else False
+    except sqlite3.Error:
+        owner_verified = False
     return {
         "id": r["id"],
         "title": html_escape(r["title"] or ""),
         "description": html_escape(r["description"] or ""),
         "owner_key": r["owner_key"] or "",
+        "verified": owner_verified,
+        "is_verified": owner_verified,
         "created_at": int(r["created_at"] or 0),
         "posts": [{"id": p["id"], "text": html_escape(p["text"] or ""),
                    "created_at": int(p["created_at"] or 0)} for p in posts],
@@ -3817,7 +4081,7 @@ async def api_profile_check(request):
         return web.json_response({"ok": False, "error": "Некорректный @username"}, status=400)
     conn = _db_conn()
     row = conn.execute(
-        "SELECT username, display_name FROM chat_profiles WHERE username=?", (username,)
+        "SELECT username, display_name, is_verified FROM chat_profiles WHERE username=?", (username,)
     ).fetchone()
     conn.close()
     if not row:
@@ -3825,6 +4089,8 @@ async def api_profile_check(request):
     return web.json_response({
         "ok": True, "exists": True, "username": row["username"],
         "display_name": row["display_name"] or row["username"],
+        "verified": bool(row["is_verified"]),
+        "is_verified": bool(row["is_verified"]),
     })
 
 
@@ -3846,6 +4112,149 @@ async def api_set_username(request):
     if not ok:
         return web.json_response({"ok": False, "error": reason}, status=400)
     return web.json_response({"ok": True, "username": username.lower(), "display_name": display_name or username.lower()})
+
+
+# ---------------------------------------------------------------------------
+# Автоматическая проверка личности (синяя галочка)
+# ---------------------------------------------------------------------------
+async def api_verification_status(request):
+    """Текущий статус проверки личности и персональный код ALTSVYAZ-XXXX."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    conn = _db_conn()
+    try:
+        profile = _ensure_profile(conn, user_key)
+        code, verified = _ensure_verify_code(conn, user_key)
+        display = (profile["display_name"] or profile["nickname"] or profile["username"] or "").strip()
+        username = (profile["username"] or "").strip()
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "verified": bool(verified),
+        "is_verified": bool(verified),
+        "verify_code": code,
+        "needs_auto_verify": bool(_is_public_figure(display) and not verified),
+        "username": username,
+        "display_name": display,
+    })
+
+
+async def api_verification_auto_check(request):
+    """Автоматическая проверка подлинности без администратора.
+
+    Принимает {"url": "https://..."} — ссылку на официальную страницу/канал/сайт.
+    Сервер сам делает HTTP GET (timeout=6 с) и проверяет два условия:
+      1) на странице есть персональный код пользователя ALTSVYAZ-XXXX;
+      2) на странице упоминается имя или @username пользователя.
+    Если оба выполнены — автоматически ставит is_verified=1.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, ip_hash = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+
+    conn = _db_conn()
+    try:
+        profile = _ensure_profile(conn, user_key)
+        code, verified = _ensure_verify_code(conn, user_key)
+        username = (profile["username"] or "").strip().lower()
+        display = (profile["display_name"] or profile["nickname"] or username or "").strip()
+        nickname = (profile["nickname"] or "").strip()
+    finally:
+        conn.close()
+
+    if verified:
+        return web.json_response({
+            "ok": True, "verified": True, "is_verified": True,
+            "verify_code": code, "message": "Профиль уже подтверждён",
+        })
+    if not code:
+        return web.json_response({"ok": False, "verified": False,
+                                  "error": "Не удалось сгенерировать проверочный код"}, status=500)
+    url = (body.get("url") or "").strip()
+    hint_code = (f"Разместите код {code} в описании вашей официальной страницы "
+                 f"и нажмите Проверить")
+    if not url:
+        return web.json_response({"ok": True, "verified": False, "is_verified": False,
+                                  "verify_code": code, "error": hint_code,
+                                  "message": hint_code}, status=400)
+
+    try:
+        loop = asyncio.get_event_loop()
+        page = await loop.run_in_executor(None, _fetch_public_page, url)
+    except ValueError as exc:
+        return web.json_response({
+            "ok": False, "verified": False, "is_verified": False,
+            "verify_code": code, "error": str(exc), "message": str(exc),
+        }, status=400)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError):
+        return web.json_response({
+            "ok": True, "verified": False, "is_verified": False,
+            "verify_code": code, "error": hint_code, "message": hint_code,
+        })
+    except Exception:  # noqa: BLE001
+        return web.json_response({
+            "ok": True, "verified": False, "is_verified": False,
+            "verify_code": code, "error": hint_code, "message": hint_code,
+        })
+
+    text = html_unescape(page).lower()
+
+    # Условие 1: персональный проверочный код на странице.
+    code_ok = code.lower() in text
+
+    # Условие 2: упоминание имени или @username на странице.
+    name_ok = False
+    for candidate in (display, nickname):
+        c = (candidate or "").strip().lower().replace("ё", "е")
+        if len(c) >= 2 and (c in text.replace("ё", "е")):
+            name_ok = True
+            break
+    if not name_ok and username:
+        if ("@" + username) in text:
+            name_ok = True
+        elif len(username) >= 3 and username in text:
+            name_ok = True
+
+    if code_ok and name_ok:
+        conn = _db_conn()
+        with _DB_LOCK:
+            conn.execute("UPDATE chat_profiles SET is_verified=1 WHERE user_key=?", (user_key,))
+            try:
+                conn.execute("UPDATE users SET is_verified=1 WHERE user_key=?", (user_key,))
+            except sqlite3.Error:
+                pass
+            conn.commit()
+        conn.close()
+        _log_activity("verified", username, display,
+                      f"Автоподтверждение по ссылке {url[:120]}", ip_hash=ip_hash, ref="verify")
+        return web.json_response({
+            "ok": True, "verified": True, "is_verified": True,
+            "verify_code": code, "url": url,
+            "checked": {"code_found": True, "name_found": True},
+            "message": "Личность подтверждена — синяя галочка активирована",
+        })
+
+    if not code_ok:
+        hint = hint_code
+    else:
+        uname = ("@" + username) if username else "ваше имя"
+        hint = (f"Код {code} найден, но на странице не найдено ваше имя или {uname}. "
+                f"Добавьте имя или @username в описание страницы и нажмите Проверить")
+    return web.json_response({
+        "ok": True, "verified": False, "is_verified": False,
+        "verify_code": code, "url": url,
+        "checked": {"code_found": code_ok, "name_found": name_ok},
+        "error": hint, "message": hint,
+    })
 
 
 async def api_pro_status(request):
@@ -4029,6 +4438,197 @@ async def api_admin_moderate(request):
     return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
 
 
+def _app_build_mode(request) -> str:
+    """Определяет сборку приложения по заголовку X-App-Mode (site|rustore)."""
+    raw = (request.headers.get("X-App-Mode") or "").strip().lower()
+    return "rustore" if raw == "rustore" else "site"
+
+
+def _profile_pro_active(conn, user_key) -> bool:
+    """PRO активен ли у пользователя (по @username)."""
+    row = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+    if not row or not row["username"]:
+        return False
+    sub = conn.execute("SELECT is_pro, unlimited_until FROM pro_subscriptions WHERE username=?", (row["username"],)).fetchone()
+    if not sub or not sub["is_pro"]:
+        return False
+    until = sub["unlimited_until"] or ""
+    return (not until) or (date.fromisoformat(until) >= date.today())
+
+
+def _history_to_messages(history):
+    out = []
+    for item in (history or [])[-12:]:
+        if not isinstance(item, dict):
+            continue
+        role = (item.get("role") or "user").strip().lower()
+        if role not in ("user", "assistant"):
+            role = "user"
+        content = (item.get("content") or "").strip()
+        if not content:
+            continue
+        out.append({"role": role, "content": content[:4000]})
+    return out
+
+
+async def api_ai_assist(request):
+    """ИИ-помощник в чате: улучшить текст / пересказать / подсказать ответ."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    action = (body.get("action") or "").strip().lower()
+    text = (body.get("text") or "").strip()
+    if action not in ("improve", "recap", "suggest"):
+        return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
+    if not text:
+        return web.json_response({"ok": False, "error": "Нет текста"}, status=400)
+    if len(text) > 12000:
+        return web.json_response({"ok": False, "error": "Текст слишком длинный"}, status=400)
+    if action == "improve" and len(text) < 2:
+        return web.json_response({"ok": False, "error": "Текст слишком короткий"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    owner = _is_owner_for(request)
+    ok, reason = check_quota(user_key, "gigachat", owner)
+    if not ok:
+        return web.json_response({"ok": False, "error": reason}, status=403)
+    if action == "improve":
+        system = (
+            "Ты — редактор текстов. Улучши заданный текст: грамматика, стилистика, ясность. "
+            "Сохрани смысл, язык, тон и длину письма. Верни ТОЛЬКО улучшенный текст без пояснений и кавычек."
+        )
+        user_payload = text
+    elif action == "recap":
+        system = (
+            "Ты — ассистент в мессенджере. Кратко перескажи переписку (2–5 пунктов, русский язык). "
+            "Верни ТОЛЬКО пересказ без пояснений."
+        )
+        user_payload = "Переписка:\n" + text
+    else:
+        system = (
+            "Ты — ассистент в мессенджере. Подскажи ОДИН короткий ответ (1–3 предложения на русском языке), "
+            "который логично продолжит переписку. Верни ТОЛЬКО текст ответа без пояснений."
+        )
+        user_payload = "Переписка:\n" + text
+    messages = _strict_roles([
+        {"role": "user", "content": system},
+        *_history_to_messages(body.get("history")),
+        {"role": "user", "content": user_payload},
+    ])
+    try:
+        answer = await _model_request("gigachat", messages, owner=owner, user_key=user_key)
+        answer = (answer or "").strip().strip("\"«»")
+        _record_usage(user_key, "gigachat", success=True)
+        actualize_referral(user_key)
+        return web.json_response({"ok": True, "action": action, "result": answer})
+    except PermissionError as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
+    except Exception as exc:  # noqa: BLE001
+        _record_usage(user_key, "gigachat", success=False)
+        return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+
+async def api_stories_get(request):
+    """Список активных историй (24ч), непросроченные, от новых к старым."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    now = datetime.now().isoformat()
+    conn = _db_conn()
+    try:
+        _run_migrations(conn)
+        rows = conn.execute(
+            "SELECT id,user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at "
+            "FROM stories WHERE expires_at > ? ORDER BY id DESC LIMIT 80", (now,)
+        ).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        out.append({
+            "id": r["id"],
+            "user_id": r["user_id"] or "",
+            "username": r["username"] or "",
+            "display_name": r["display_name"] or "",
+            "avatar_b64": r["avatar_b64"] or "",
+            "image_b64": r["image_b64"] or "",
+            "caption": r["caption"] or "",
+            "created_at": r["created_at"] or "",
+            "expires_at": r["expires_at"] or "",
+            "mine": bool(user_key and user_key != "guest" and r["user_id"] == user_key),
+        })
+    return web.json_response({"ok": True, "stories": out})
+
+
+async def api_stories_post(request):
+    """Публикация истории (24ч). В режиме site — только PRO, в rustore — всегда."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        mode = _app_build_mode(request)
+        if mode != "rustore" and not _profile_pro_active(conn, user_key):
+            conn.close()
+            return web.json_response({"ok": False, "error": "pro_required", "pro_required": True}, status=403)
+        b64 = (body.get("image_b64") or body.get("image") or "").strip()
+        if b64.startswith("data:") and "," in b64:
+            _, _, b64 = b64.partition(",")
+            b64 = b64.strip()
+        if not b64:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Нет фото"}, status=400)
+        try:
+            raw = base64.b64decode(b64, validate=False)
+        except Exception:  # noqa: BLE001
+            conn.close()
+            return web.json_response({"ok": False, "error": "Некорректные данные фото"}, status=400)
+        if len(raw) > 2 * 1024 * 1024:
+            conn.close()
+            return web.json_response({"ok": False, "error": "Фото слишком большое (макс. 2 МБ)"}, status=413)
+        caption = html_escape((body.get("caption") or "").strip())[:280]
+        profile = conn.execute("SELECT username, display_name, nickname, avatar_b64 FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+        avatar_raw = profile["avatar_b64"] if profile else None
+        avatar_b64_out = base64.b64encode(avatar_raw).decode("ascii") if avatar_raw else ""
+        now = datetime.now()
+        expires = now + timedelta(hours=24)
+        cur = conn.execute(
+            "INSERT INTO stories(user_id,username,display_name,avatar_b64,image_b64,caption,created_at,expires_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                user_key,
+                (profile["username"] or "") if profile else "",
+                (profile["display_name"] or profile["nickname"] or "") if profile else "",
+                avatar_b64_out,
+                b64,
+                caption,
+                now.isoformat(),
+                expires.isoformat(),
+            ),
+        )
+        conn.commit()
+        story_id = cur.lastrowid
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "story": {
+        "id": story_id, "created_at": datetime.now().isoformat(),
+    }})
+
+
 def _make_app():
     app = web.Application(
         middlewares=[_cors_middleware, _security_headers_middleware],
@@ -4038,6 +4638,7 @@ def _make_app():
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/models", api_models)
     app.router.add_post("/api/chat", api_chat)
+    app.router.add_post("/api/ai", api_ai_assist)
     app.router.add_post("/api/build", api_build)
     app.router.add_get("/api/limits", api_limits)
     app.router.add_post("/api/redeem_referral", api_redeem_referral)
@@ -4076,6 +4677,9 @@ def _make_app():
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)
     app.router.add_post("/api/chat/profile/avatar", api_chat_profile_avatar)
+    # Автоматическая проверка личности (синяя галочка)
+    app.router.add_post("/api/verification/auto-check", api_verification_auto_check)
+    app.router.add_get("/api/verification/status", api_verification_status)
     app.router.add_get("/api/pro/status", api_pro_status)
     app.router.add_post("/api/pro/pay", api_pro_pay)
     app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
@@ -4092,6 +4696,9 @@ def _make_app():
     # Отзывы
     app.router.add_get("/api/reviews", api_reviews_get)
     app.router.add_post("/api/reviews", api_reviews_post)
+    # Истории (Stories) на 24 часа
+    app.router.add_get("/api/stories", api_stories_get)
+    app.router.add_post("/api/stories", api_stories_post)
     # статические ссылки на результаты
     app.router.add_get("/download/{tail:.*}", api_download)
     return app
