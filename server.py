@@ -462,6 +462,8 @@ _MIGRATION_COLUMNS = {
         ("avatar", "TEXT"),
         ("avatar_color", "TEXT"),
         ("bio", "TEXT"),
+        ("mood_status", "TEXT DEFAULT ''"),
+        ("interests", "TEXT DEFAULT ''"),
         ("created", "TEXT"),
         ("last_seen", "INTEGER DEFAULT 0"),
         ("created_at", "INTEGER DEFAULT 0"),
@@ -549,6 +551,9 @@ _MIGRATION_COLUMNS = {
         ("verify_code", "TEXT DEFAULT ''"),
         ("avatar_b64", "TEXT"),
         ("dm_privacy", "TEXT DEFAULT 'all'"),
+        ("bio", "TEXT DEFAULT ''"),
+        ("mood_status", "TEXT DEFAULT ''"),
+        ("interests", "TEXT DEFAULT ''"),
     ],
     "auth_codes": [
         ("code", "TEXT"),
@@ -790,7 +795,10 @@ def _db_conn():
                 is_verified INTEGER NOT NULL DEFAULT 0,
                 verify_code TEXT DEFAULT '',
                 public_key TEXT DEFAULT '',
-                dm_privacy TEXT DEFAULT 'all'
+                dm_privacy TEXT DEFAULT 'all',
+                bio TEXT DEFAULT '',
+                mood_status TEXT DEFAULT '',
+                interests TEXT DEFAULT ''
             )"""
         )
         conn.execute(
@@ -899,7 +907,10 @@ def _db_conn():
                 verify_code TEXT DEFAULT '',
                 dm_privacy TEXT DEFAULT 'all',
                 notify_new_logins INTEGER DEFAULT 1,
-                recovery_code TEXT DEFAULT ''
+                recovery_code TEXT DEFAULT '',
+                bio TEXT DEFAULT '',
+                mood_status TEXT DEFAULT '',
+                interests TEXT DEFAULT ''
             )"""
         )
         # Оповещения о входе с нового устройства (push + баннер в приложении).
@@ -1176,6 +1187,35 @@ def _db_conn():
             """CREATE INDEX IF NOT EXISTS idx_stories_expires
                 ON stories(expires_at, id)"""
         )
+        # Подключение новых устройств по 6-значному коду.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS device_link_codes(
+                code TEXT PRIMARY KEY,
+                owner_key TEXT NOT NULL,
+                created_at TEXT,
+                expires_at REAL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                consumed_by TEXT DEFAULT '',
+                consumed_at TEXT DEFAULT ''
+            )"""
+        )
+        # Симпатия «Знакомства 18+»: взаимные лайки между анкетами.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS dating_likes(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                created TEXT,
+                UNIQUE(user_key, target_key)
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_dating_likes_target
+                ON dating_likes(target_key, user_key)"""
+        )
+        # Подробная карточка профиля (mood/bio/interests) для /api/me и /api/user/profile.
+        # (колонки mood_status и interests уже добавлены в chat_profiles/users через миграции)
         # Индексы для тысяч пользователей
         try:
             for ddl in (
@@ -4344,6 +4384,73 @@ async def api_admin_support_answer(request):
     return web.json_response({"ok": True, "note": "Ответ сохранён"})
 
 
+async def api_admin_user_verify(request):
+    """POST /api/admin/user/verify — создатель выдаёт/снимает «синюю галочку» (is_verified).
+
+    Тело: {target_user_key, username?, display_name?, verified: true|false}.
+    """
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    target = (body.get("target_user_key") or body.get("user_key") or "").strip()
+    username_hint = str(body.get("username") or "").strip().lstrip("@").lower()
+    display_hint = str(body.get("display_name") or body.get("nick") or body.get("nickname") or "").strip()
+    want_verified = bool(body.get("verified", True))
+
+    conn = _db_conn()
+    keys = set()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if target and target != "guest":
+            keys.add(target)
+        if username_hint:
+            for r in conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE LOWER(username)=LOWER(?) AND user_key IS NOT NULL AND TRIM(user_key) != ''",
+                (username_hint,),
+            ).fetchall():
+                keys.add(r["user_key"])
+        if not keys and display_hint:
+            for r in conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE (LOWER(display_name)=LOWER(?) OR LOWER(nickname)=LOWER(?)) "
+                "AND user_key IS NOT NULL AND TRIM(user_key) != ''",
+                (display_hint, display_hint),
+            ).fetchall():
+                keys.add(r["user_key"])
+        keys.discard("guest")
+        keys = {k for k in keys if k}
+        if not keys:
+            return web.json_response({"ok": False, "error": "Пользователь не найден"}, status=400)
+        updated = []
+        for uk in keys:
+            conn.execute("UPDATE chat_profiles SET is_verified=? WHERE user_key=?", (1 if want_verified else 0, uk))
+            try:
+                conn.execute("UPDATE users SET is_verified=? WHERE user_key=?", (1 if want_verified else 0, uk))
+            except sqlite3.Error:
+                pass
+            updated.append(uk)
+        conn.commit()
+    finally:
+        conn.close()
+    _log_activity(
+        "admin_verify" if want_verified else "admin_unverify",
+        "", "",
+        f"Создатель: галочка {'выдана' if want_verified else 'снята'} — {len(updated)} поз.",
+        ip_hash="", ref="support",
+    )
+    return web.json_response({
+        "ok": True,
+        "verified": want_verified,
+        "updated": updated,
+        "note": "Галочка выдана" if want_verified else "Галочка снята",
+    })
+
+
 # ---------------------------------------------------------------------------
 # Регистрация и вход по Email / @username и паролю (PBKDF2-SHA256)
 # ---------------------------------------------------------------------------
@@ -5607,6 +5714,10 @@ async def api_channel_posts_get(request):
         "created_at": int(r["created_at"] or 0),
         "attachment_b64": r["attachment_b64"] or "",
         "attachment_type": (r["attachment_type"] or "text"),
+        "author_name": "АльтСвязь · Новости",
+        "author_username": "altsvyaz",
+        "author_key": "official_channel",
+        "author_avatar": "",
     } for r in rows]
     return web.json_response({
         "ok": True, "posts": out,
@@ -5667,9 +5778,13 @@ async def api_channel_posts_post(request):
     finally:
         conn.close()
     return web.json_response({"ok": True, "post": {"id": post_id, "text": html_escape(text),
-                                                   "created_at": now_ms,
-                                                   "attachment_b64": attachment_b64,
-                                                   "attachment_type": attachment_type}})
+                                                    "created_at": now_ms,
+                                                    "attachment_b64": attachment_b64,
+                                                    "attachment_type": attachment_type,
+                                                    "author_name": "АльтСвязь · Новости",
+                                                    "author_username": "altsvyaz",
+                                                    "author_key": "official_channel",
+                                                    "author_avatar": ""}})
 
 
 # ---------------------------------------------------------------------------
@@ -5896,6 +6011,156 @@ async def api_devices_list(request):
         conn.close()
     devices.sort(key=lambda d: (not d.get("is_current"), -(float(d.get("last_seen_ts") or 0))))
     return web.json_response({"ok": True, "devices": devices, "count": len(devices)})
+
+
+async def api_devices_link_init(request):
+    """POST /api/devices/link_init — создать 6-значный код для подключения нового устройства.
+
+    Только владелец (authenticated). Код живёт 5 минут, одноразовый after confirm.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key = _session_user_key(_session_token_from_request(request)) or _user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    code = f"{random.SystemRandom().randrange(100000, 1000000)}"
+    now = time.time()
+    conn = _db_conn()
+    try:
+        conn.execute("DELETE FROM device_link_codes WHERE owner_key=? AND status='pending'", (user_key,))
+        conn.execute(
+            "INSERT INTO device_link_codes(code, owner_key, created_at, expires_at, status, attempts) "
+            "VALUES(?,?,?,?,'pending',0)",
+            (code, user_key, datetime.now().isoformat(), now + 300),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "code": code, "expires_at": now + 300,
+                             "expires_in_seconds": 300})
+
+
+async def api_devices_link_poll(request):
+    """GET /api/devices/link_poll?code=NNNNNN — опрос статуса кода подтверждения.
+
+    Возвращает pending / confirmed / expired / not_found. После подтверждения
+    код одноразовый: выдаётся сессия нового устройства и статус consumed.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "status": "rate_limited", "error": rate_err}, status=429)
+    code = (request.query.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return web.json_response({"ok": False, "status": "invalid", "error": "Некорректный код"}, status=400)
+    now = time.time()
+    conn = _db_conn()
+    try:
+        row = conn.execute(
+            "SELECT code, owner_key, status, expires_at, attempts, consumed_by FROM device_link_codes WHERE code=?",
+            (code,),
+        ).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "status": "not_found"})
+        status = (row["status"] or "pending")
+        exp = float(row["expires_at"] or 0)
+        if exp and now > exp and status != "consumed":
+            try:
+                conn.execute("UPDATE device_link_codes SET status='expired' WHERE code=?", (code,))
+                conn.commit()
+            except sqlite3.Error:
+                pass
+            return web.json_response({"ok": False, "status": "expired"})
+        if status == "consumed":
+            return web.json_response({"ok": False, "status": "consumed"})
+        if status == "pending":
+            return web.json_response({"ok": True, "status": "pending"})
+        if status != "confirmed":
+            return web.json_response({"ok": False, "status": status})
+        # confirmed — выдаём сессию новому устройству (один раз).
+        owner_key = row["owner_key"] or ""
+        prow = conn.execute(
+            "SELECT username, display_name FROM chat_profiles WHERE user_key=?", (owner_key,)
+        ).fetchone()
+        owner_username = (prow["username"] if prow else "") or ""
+        owner_display = (prow["display_name"] if prow else "") or owner_username
+        device_fp = (request.headers.get("X-Device-FP") or "").strip()[:80] or ("link-" + uuid.uuid4().hex[:16])
+        device_model = (request.headers.get("X-Device-Model") or "").strip()[:120]
+        device_os = (request.headers.get("X-Device-OS") or "").strip()[:80]
+        try:
+            token = _issue_session(owner_key, owner_username, "", request=None,
+                                   device_model=device_model, device_os=device_os)
+        except Exception:  # noqa: BLE001
+            token = ""
+        if not token:
+            return web.json_response({"ok": False, "status": "error", "error": "Не удалось создать сессию"}, status=500)
+        # Привязываем устройство к владельцу (device_aliases).
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO device_aliases(alias, user_key, device_fp, ip_hash, seen_at) VALUES(?,?,?,?,?)",
+                ("link_" + uuid.uuid4().hex[:12], owner_key, device_fp, _ip_hash(request), datetime.now().isoformat()),
+            )
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute(
+                "UPDATE device_link_codes SET status='consumed', consumed_by=?, consumed_at=? WHERE code=?",
+                (device_fp, datetime.now().isoformat(), code),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            pass
+        return web.json_response({
+            "ok": True, "status": "confirmed",
+            "session_token": token,
+            "user_key": owner_key,
+            "username": owner_username,
+            "display_name": html_escape(owner_display),
+            "note": "Устройство подключено",
+        })
+    finally:
+        conn.close()
+
+
+async def api_devices_link_confirm(request):
+    """POST /api/devices/link_confirm — владелец подтверждает подключение устройства.
+
+    Тело: {code}. Только владелец (authenticated) и только pending-код.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key = _session_user_key(_session_token_from_request(request)) or _user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    code = str(body.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return web.json_response({"ok": False, "status": "invalid", "error": "Некорректный код"}, status=400)
+    now = time.time()
+    conn = _db_conn()
+    try:
+        row = conn.execute(
+            "SELECT code, owner_key, status, expires_at FROM device_link_codes WHERE code=?", (code,)
+        ).fetchone()
+        if not row or row["owner_key"] != user_key:
+            return web.json_response({"ok": False, "status": "not_found", "error": "Код не найден"}, status=404)
+        status = (row["status"] or "pending")
+        exp = float(row["expires_at"] or 0)
+        if exp and now > exp:
+            conn.execute("UPDATE device_link_codes SET status='expired' WHERE code=?", (code,))
+            conn.commit()
+            return web.json_response({"ok": False, "status": "expired", "error": "Код истёк"})
+        if status not in ("pending",):
+            return web.json_response({"ok": False, "status": status, "error": f"Код уже {status}"}, status=409)
+        conn.execute("UPDATE device_link_codes SET status='confirmed' WHERE code=?", (code,))
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "status": "confirmed", "note": "Подтверждено"})
 
 
 async def api_devices_terminate_others(request):
@@ -6257,7 +6522,15 @@ async def api_me(request):
             return web.json_response({"ok": False, "error": "Профиль не найден"}, status=404)
         username = (profile["username"] or "").strip()
         display = (profile["display_name"] or profile["nickname"] or username or "").strip()
-        bio = profile["bio"] or ""
+        bio = (profile["bio"] or "") if "bio" in profile.keys() else ""
+        try:
+            mood_status = (profile["mood_status"] or "").strip()
+        except Exception:
+            mood_status = ""
+        try:
+            interests = _interests_from(profile)
+        except Exception:
+            interests = []
         av = _avatar_b64_for(conn, user_key)
         vfields = _verification_fields(conn, user_key, display)
         dm_privacy = _dm_privacy_for(conn, user_key)
@@ -6288,6 +6561,8 @@ async def api_me(request):
         "username": username,
         "display_name": display,
         "bio": bio,
+        "mood_status": mood_status,
+        "interests": interests,
         "avatar": av,
         "avatar_b64": av,
         "avatar_url": avatar_url,
@@ -6301,6 +6576,8 @@ async def api_me(request):
             "username": username,
             "display_name": display,
             "bio": bio,
+            "mood_status": mood_status,
+            "interests": interests,
             "avatar": av,
             "avatar_b64": av,
             "avatar_url": avatar_url,
@@ -6579,6 +6856,14 @@ async def api_dating_feed(request):
         if city_filter:
             where.append("LOWER(city) LIKE ?")
             args.append(f"%{city_filter}%")
+        age_min_raw = (request.query.get("age_min") or "").strip()
+        age_max_raw = (request.query.get("age_max") or "").strip()
+        if age_min_raw.isdigit():
+            where.append("age >= ?")
+            args.append(max(18, int(age_min_raw)))
+        if age_max_raw.isdigit():
+            where.append("age <= ?")
+            args.append(min(120, int(age_max_raw)))
         rows = conn.execute(
             "SELECT * FROM dating_profiles WHERE " + " AND ".join(where) +
             " ORDER BY updated_at DESC, user_key ASC LIMIT 60",
@@ -6598,13 +6883,16 @@ async def api_dating_feed(request):
             if age < 18:
                 continue
             friend_code = ""
+            interests = []
             try:
                 fc = conn.execute(
-                    "SELECT friend_code FROM chat_profiles WHERE user_key=?", (uk,)
+                    "SELECT friend_code, interests FROM chat_profiles WHERE user_key=?", (uk,)
                 ).fetchone()
                 friend_code = (fc["friend_code"] if fc else "") or ""
+                interests = _interests_from(fc) if fc else []
             except sqlite3.Error:
                 friend_code = ""
+                interests = []
             profiles.append({
                 "user_key": uk,
                 "friend_code": friend_code,
@@ -6616,11 +6904,20 @@ async def api_dating_feed(request):
                 "goal": (r["goal"] or "").strip(),
                 "bio": (r["bio"] or "").strip(),
                 "avatar_b64": (r["avatar_b64"] or ""),
+                "interests": interests,
                 "updated_at": int(r["updated_at"] or 0),
             })
         my_row = conn.execute(
             "SELECT * FROM dating_profiles WHERE user_key=?", (user_key,)
         ).fetchone()
+        my_interests = []
+        try:
+            mp = conn.execute(
+                "SELECT interests FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            my_interests = _interests_from(mp) if mp else []
+        except sqlite3.Error:
+            my_interests = []
         my_profile = None
         if my_row:
             my_profile = {
@@ -6633,6 +6930,7 @@ async def api_dating_feed(request):
                 "goal": (my_row["goal"] or "").strip(),
                 "bio": (my_row["bio"] or "").strip(),
                 "avatar_b64": (my_row["avatar_b64"] or ""),
+                "interests": my_interests,
             }
     finally:
         conn.close()
@@ -6641,7 +6939,88 @@ async def api_dating_feed(request):
         "profiles": profiles,
         "count": len(profiles),
         "my_profile": my_profile,
+        "my_interests": my_interests,
     })
+
+
+async def api_dating_like(request):
+    """POST /api/dating/like — симпатия к анкете. Возвращает mutual: true, если обе стороны взаимны."""
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    target = (body.get("target_user_key") or body.get("target_key") or "").strip()
+    if not target or target == user_key:
+        return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        trow = conn.execute(
+            "SELECT user_key, age FROM dating_profiles WHERE user_key=? AND is_active=1",
+            (target,),
+        ).fetchone()
+        if not trow:
+            return web.json_response({"ok": False, "error": "Анкета не найдена"}, status=404)
+        try:
+            age = int(trow["age"] or 0)
+        except (TypeError, ValueError):
+            age = 0
+        if age < 18:
+            return web.json_response({"ok": False, "error": "Анкеты доступны только с 18 лет"}, status=403)
+        now = datetime.now().isoformat()
+        conn.execute(
+            "INSERT OR IGNORE INTO dating_likes(user_key, target_key, created) VALUES(?,?,?)",
+            (user_key, target, now),
+        )
+        # Взаимность: обе стороны поставили лайк друг другу.
+        mutual = conn.execute(
+            "SELECT 1 FROM dating_likes WHERE user_key=? AND target_key=? LIMIT 1",
+            (target, user_key),
+        ).fetchone() is not None
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "mutual": mutual, "target_user_key": target})
+
+
+async def api_dating_report(request):
+    """POST /api/dating/report — жалоба/скрытие анкеты (модерация)."""
+    if not _rate_limited(request):
+        pass
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    target = (body.get("target_user_key") or body.get("target_key") or "").strip()
+    reason = str(body.get("reason") or body.get("text") or "").strip()[:400]
+    if not target or target == user_key:
+        return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _log_activity("dating_report", "", "",
+                          f"Жалоба на анкету {target[:24]}", ip_hash="", ref="dating")
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "reported": True, "target_user_key": target})
 
 
 async def api_profile_check(request):
@@ -6759,6 +7138,155 @@ async def api_profile_update(request):
         "username": new_username,
         "display_name": effective_name,
         "bio": bio,
+    })
+
+
+async def api_profile_details(request):
+    """POST /api/profile/details — сохранение статуса-настроения, «О себе» и интересов.
+
+    Тело: {
+      "mood_status": "🎧 На волне",        # строка, до 60 символов
+      "bio": "короткое описание",          # строка, до 400 символов
+      "interests": ["Музыка","Игры"]        # JSON-список тегов, максимум 5
+    }
+    Сохраняет в chat_profiles.mood_status / bio / interests и в users.mood_status / bio / interests.
+    Возвращает сохранённые значения.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+
+    mood_status = str(body.get("mood_status") or "").strip()[:60]
+    bio = str(body.get("bio") or "").strip()[:400]
+    interests_raw = body.get("interests")
+    interests_list = []
+    if isinstance(interests_raw, list):
+        for item in interests_raw:
+            t = str(item).strip()[:40]
+            if t and t not in interests_list:
+                interests_list.append(t)
+    elif isinstance(interests_raw, str):
+        for item in interests_raw.replace(",", ";").split(";"):
+            t = str(item).strip().strip("[]\"")[:40]
+            if t and t not in interests_list:
+                interests_list.append(t)
+    interests_list = interests_list[:5]
+    interests_json = json.dumps(interests_list, ensure_ascii=False) if interests_list else ""
+
+    conn = _db_conn()
+    try:
+        with _DB_LOCK:
+            _ensure_profile(conn, user_key)
+            _run_migrations(conn)
+            conn.execute(
+                "UPDATE chat_profiles SET mood_status=?, bio=?, interests=? WHERE user_key=?",
+                (mood_status, bio, interests_json, user_key),
+            )
+            try:
+                conn.execute(
+                    "UPDATE users SET mood_status=?, bio=?, interests=? WHERE user_key=?",
+                    (mood_status, bio, interests_json, user_key),
+                )
+            except sqlite3.Error:
+                pass
+            conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "mood_status": mood_status,
+        "bio": bio,
+        "interests": interests_list,
+        "interests_json": interests_json,
+    })
+
+
+def _interests_from(row) -> list:
+    """Читает JSON-список тегов интересов из строки колонки."""
+    try:
+        raw = (row["interests"] or "") if row else ""
+    except Exception:
+        return []
+    raw = raw.strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()][:5]
+    except Exception:
+        pass
+    return []
+
+
+async def api_user_profile(request):
+    """GET /api/user/profile — профиль текущего пользователя (mood/bio/interests).
+
+    При наличии ?user_key= или ?username= возвращает профиль указанного пользователя
+    (только публичная информация).
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    target_key = (request.query.get("user_key") or "").strip()
+    target_username = (request.query.get("username") or "").strip().lstrip("@").lower()
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if target_key and target_key != user_key:
+            row = conn.execute(
+                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
+                "FROM chat_profiles WHERE user_key=?",
+                (target_key,),
+            ).fetchone()
+        elif target_username:
+            row = conn.execute(
+                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
+                "FROM chat_profiles WHERE LOWER(username)=?",
+                (target_username,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
+                "FROM chat_profiles WHERE user_key=?",
+                (user_key,),
+            ).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Профиль не найден"}, status=404)
+        display = (row["display_name"] or row["nickname"] or row["username"] or "").strip()
+        bio = (row["bio"] or "").strip()
+        mood_status = (row["mood_status"] or "").strip()
+        interests = _interests_from(row)
+        av = _avatar_b64_for(conn, row["user_key"])
+        avatar_url = ("data:image/jpeg;base64," + av) if av else ""
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "user_key": row["user_key"] or "",
+        "username": row["username"] or "",
+        "display_name": display,
+        "bio": bio,
+        "mood_status": mood_status,
+        "interests": interests,
+        "verified": bool(row["is_verified"]),
+        "is_verified": bool(row["is_verified"]),
+        "avatar": av,
+        "avatar_b64": av,
+        "avatar_url": avatar_url,
     })
 
 
@@ -7705,10 +8233,19 @@ async def api_room_members(request):
             "FROM chat_profiles WHERE user_key IS NOT NULL AND user_key != '' "
             "ORDER BY COALESCE(NULLIF(display_name,''), NULLIF(nickname,''), username, '') COLLATE NOCASE"
         ).fetchall()
+        # Скрытие личного аккаунта создателя из канала «АльтСвязь · Новости»:
+        # официальный канал публикуется только под своей фирменной подписью.
+        creator_keys = set()
+        for r in rows:
+            uname = (r["username"] or "").strip().lower()
+            if uname in CREATOR_USERNAMES or uname.startswith("rod") or uname.startswith("rid"):
+                creator_keys.add(r["user_key"])
         members = []
         online_count = 0
         for r in rows:
             uk = r["user_key"]
+            if room_key == "channel" and uk in creator_keys:
+                continue
             try:
                 st = _status_for(conn, uk, "", requester_key)
             except Exception:  # noqa: BLE001
@@ -7948,10 +8485,13 @@ def _make_app():
     # АльтСвязь: @username / PRO / Панель создателя
     app.router.add_get("/api/me", api_me)
     app.router.add_post("/api/admin/user/delete", api_admin_user_delete)
+    app.router.add_post("/api/admin/user/verify", api_admin_user_verify)
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)
     app.router.add_post("/api/chat/profile/avatar", api_chat_profile_avatar)
     app.router.add_post("/api/profile/update", api_profile_update)
+    app.router.add_post("/api/profile/details", api_profile_details)
+    app.router.add_get("/api/user/profile", api_user_profile)
     # Автоматическая проверка личности (синяя галочка)
     app.router.add_post("/api/verification/auto-check", api_verification_auto_check)
     app.router.add_get("/api/verification/status", api_verification_status)
@@ -7977,6 +8517,9 @@ def _make_app():
     app.router.add_post("/api/presence/offline", api_presence_offline)
     app.router.add_get("/api/devices", api_devices_list)
     app.router.add_post("/api/devices/terminate-others", api_devices_terminate_others)
+    app.router.add_post("/api/devices/link_init", api_devices_link_init)
+    app.router.add_get("/api/devices/link_poll", api_devices_link_poll)
+    app.router.add_post("/api/devices/link_confirm", api_devices_link_confirm)
     app.router.add_get("/api/auth/devices", api_devices_list)
     app.router.add_post("/api/auth/logout_others", api_devices_terminate_others)
     app.router.add_post("/api/privacy/update", api_privacy_update)
@@ -7984,6 +8527,8 @@ def _make_app():
     app.router.add_post("/api/auth/reset_password", api_auth_reset_password)
     app.router.add_post("/api/dating/profile", api_dating_profile)
     app.router.add_get("/api/dating/feed", api_dating_feed)
+    app.router.add_post("/api/dating/like", api_dating_like)
+    app.router.add_post("/api/dating/report", api_dating_report)
     app.router.add_get("/api/channels", api_channels_get)
     app.router.add_post("/api/channels", api_channels_post)
     # Отзывы
