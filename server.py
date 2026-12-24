@@ -3681,6 +3681,97 @@ async def api_support_messages_post(request):
     }})
 
 
+async def api_support_delete(request):
+    """Удаление обращения пользователя из поддержки (только создатель).
+
+    Принимает target_user_key / username (и display_name как подсказку).
+    Удаляет все записи пользователя из support_chat и support_tickets
+    и сразу запускает sync_db_to_github() в фоне.
+    """
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    target = (body.get("target_user_key") or body.get("user_key") or "").strip()
+    username_hint = str(body.get("username") or "").strip().lstrip("@")
+    display_hint = str(body.get("display_name") or body.get("nick") or "").strip()
+
+    conn = _db_conn()
+    keys = set()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if target and target != "guest":
+            keys.add(target)
+        if username_hint:
+            for table in ("support_chat", "support_tickets", "chat_profiles"):
+                try:
+                    for r in conn.execute(
+                        f"SELECT DISTINCT user_key FROM {table} "
+                        "WHERE LOWER(username)=LOWER(?) AND user_key IS NOT NULL "
+                        "AND TRIM(user_key) != '' AND user_key != 'guest'",
+                        (username_hint,),
+                    ).fetchall():
+                        keys.add(r["user_key"])
+                except sqlite3.Error:
+                    pass
+        if display_hint:
+            for table in ("support_chat", "support_tickets"):
+                try:
+                    for r in conn.execute(
+                        f"SELECT DISTINCT user_key FROM {table} "
+                        "WHERE LOWER(display_name)=LOWER(?) AND user_key IS NOT NULL "
+                        "AND TRIM(user_key) != '' AND user_key != 'guest'",
+                        (display_hint,),
+                    ).fetchall():
+                        keys.add(r["user_key"])
+                except sqlite3.Error:
+                    pass
+            try:
+                for r in conn.execute(
+                    "SELECT user_key FROM chat_profiles "
+                    "WHERE (LOWER(display_name)=LOWER(?) OR LOWER(nickname)=LOWER(?)) "
+                    "AND user_key IS NOT NULL AND TRIM(user_key) != ''",
+                    (display_hint, display_hint),
+                ).fetchall():
+                    keys.add(r["user_key"])
+            except sqlite3.Error:
+                pass
+        keys.discard("")
+        keys.discard("guest")
+        if not keys:
+            return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+        deleted_messages = 0
+        deleted_tickets = 0
+        with _DB_LOCK:
+            for uk in keys:
+                try:
+                    cur = conn.execute("DELETE FROM support_chat WHERE user_key=?", (uk,))
+                    deleted_messages += max(int(cur.rowcount or 0), 0)
+                except sqlite3.Error:
+                    pass
+                try:
+                    cur = conn.execute("DELETE FROM support_tickets WHERE user_key=?", (uk,))
+                    deleted_tickets += max(int(cur.rowcount or 0), 0)
+                except sqlite3.Error:
+                    pass
+            conn.commit()
+    finally:
+        conn.close()
+    _start_github_sync()
+    return web.json_response({
+        "ok": True,
+        "deleted_keys": sorted(keys),
+        "deleted_messages": deleted_messages,
+        "deleted_tickets": deleted_tickets,
+        "note": "Обращение удалено",
+    })
+
+
 async def api_support_reply(request):
     """Ответ создателя на обращение конкретного target_user_key.
     Сохраняет sender='support' и сбрасывает unread_count пользователя."""
@@ -4454,6 +4545,25 @@ async def api_chat_public_get(request):
     _ensure_profile(_db_conn(), user_key)
     conn = _db_conn()
     try:
+        # Стартовое приветствие сообщества: если в общем чате ещё нет сообщений.
+        try:
+            has_any = conn.execute(
+                "SELECT 1 FROM community_messages WHERE to_key IS NULL LIMIT 1"
+            ).fetchone()
+            if not has_any:
+                welcome_text = (
+                    "👋 Добро пожаловать в общий чат сообщества АльтСвязь! "
+                    "Делитесь впечатлениями, задавайте вопросы и знакомьтесь."
+                )
+                conn.execute(
+                    "INSERT INTO community_messages(user_key,sender_nick,to_key,text,"
+                    "attachment_b64,attachment_type,duration_ms,created) VALUES(?,?,?,?,?,?,?,?)",
+                    ("community", "АльтСвязь · Сообщество", None, _msg_encrypt(welcome_text),
+                     "", "text", 0, datetime.now().isoformat()),
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
         rows = conn.execute(
             "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms FROM community_messages "
             "WHERE to_key IS NULL ORDER BY id DESC LIMIT 60"
@@ -4957,20 +5067,44 @@ async def api_channel_posts_get(request):
 
     При пустой таблице автоматически создаёт приветственный пост от создателя.
     """
+    # Стартовое наполнение канала: 3 приветственных поста.
+    welcome_posts = (
+        "🚀 Добро пожаловать в АльтСвязь! Быстрый и защищённый мессенджер без привязки к номеру телефона: "
+        "личные диалоги, голосовые и видеокружочки, аудио- и видеозвонки, а также встроенный ИИ-Напарник.",
+        "🔒 Сквозное шифрование E2EE: ваши личные переписки защищены шифрованием ECDH + AES-256-GCM "
+        "прямо на устройствах — доступ к тексту есть только у вас и собеседника.",
+        "💡 Полезные советы: делитесь своим @username или QR-кодом из раздела «Настройки», "
+        "чтобы друзья находили вас за секунду.",
+    )
     conn = _db_conn()
     try:
-        count = conn.execute("SELECT COUNT(*) AS c FROM official_posts").fetchone()["c"]
-        if count == 0:
-            welcome = ("Добро пожаловать в официальный канал «АльтСвязь · Новости»! "
-                       "Здесь публикуются главные обновления, новые возможности и важные анонсы мессенджера.")
-            conn.execute(
-                "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
-                (welcome, int(time.time() * 1000)),
-            )
-            conn.commit()
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         rows = conn.execute(
             "SELECT id,text,created_at,attachment_b64,attachment_type FROM official_posts ORDER BY id DESC"
         ).fetchall()
+        legacy_welcome = (
+            len(rows) == 1
+            and (rows[0]["text"] or "").strip().startswith(
+                "Добро пожаловать в официальный канал «АльтСвязь · Новости»!"
+            )
+        )
+        if not rows or legacy_welcome:
+            if legacy_welcome:
+                conn.execute("DELETE FROM official_posts WHERE id=?", (rows[0]["id"],))
+            now_ms = int(time.time() * 1000)
+            # Вставляем в обратном порядке, чтобы лента (id DESC) начиналась с поста №1.
+            for idx, post_text in enumerate(reversed(welcome_posts)):
+                conn.execute(
+                    "INSERT INTO official_posts(text,created_at,attachment_b64,attachment_type) VALUES(?,?,?,?)",
+                    (post_text, now_ms + idx, "", "text"),
+                )
+            conn.commit()
+            rows = conn.execute(
+                "SELECT id,text,created_at,attachment_b64,attachment_type FROM official_posts ORDER BY id DESC"
+            ).fetchall()
     finally:
         conn.close()
     out = [{
@@ -6131,28 +6265,7 @@ async def api_admin_user_delete(request):
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     target = (body.get("target_user_key") or body.get("user_key") or "").strip()
     username_hint = str(body.get("username") or "").strip().lstrip("@")
-    # Запасной поиск: если user_key пуст (или ошибочно передан невалидный),
-    # находим пользователя по username и удаляем по его реальному user_key.
-    if (not target or target == "guest") and username_hint:
-        conn_u = _db_conn()
-        try:
-            try:
-                _run_migrations(conn_u)
-            except Exception:  # noqa: BLE001
-                pass
-            row_u = conn_u.execute(
-                "SELECT user_key FROM chat_profiles "
-                "WHERE LOWER(username)=LOWER(?) AND user_key IS NOT NULL AND user_key != '' LIMIT 1",
-                (username_hint,),
-            ).fetchone()
-            if row_u and row_u["user_key"]:
-                target = (row_u["user_key"] or "").strip()
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            conn_u.close()
-    if not target or target == "guest":
-        return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+    display_hint = str(body.get("display_name") or body.get("nick") or body.get("nickname") or "").strip()
 
     # Определяем, кто запрашивает (чтобы не позволить удалить собственный аккаунт).
     requester_key = _user_key(request)
@@ -6171,46 +6284,103 @@ async def api_admin_user_delete(request):
                 requester_key = r_t["user_key"] or requester_key
         except Exception:  # noqa: BLE001
             pass
-    if target == requester_key:
-        return web.json_response({"ok": False, "error": "Нельзя удалить собственный аккаунт"}, status=400)
 
     conn = _db_conn()
-    username = ""
+    usernames = []
+    targets = []
     try:
         try:
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        with _DB_LOCK:
-            row = conn.execute(
-                "SELECT username FROM chat_profiles WHERE user_key=?", (target,)
+
+        def _collect_keys(table, where, args):
+            try:
+                for r in conn.execute(
+                    f"SELECT DISTINCT user_key FROM {table} WHERE ({where}) "
+                    "AND user_key IS NOT NULL AND TRIM(user_key) != '' AND user_key != 'guest'",
+                    args,
+                ).fetchall():
+                    uk = (r["user_key"] or "").strip()
+                    if uk and uk not in candidates:
+                        candidates.append(uk)
+            except sqlite3.Error:
+                pass
+
+        candidates = []
+        # 1) Точный target_user_key, если он есть в базе.
+        known_target = False
+        if target and target != "guest":
+            row_t = conn.execute(
+                "SELECT 1 FROM chat_profiles WHERE user_key=? "
+                "UNION ALL SELECT 1 FROM users WHERE user_key=? LIMIT 1",
+                (target, target),
             ).fetchone()
-            username = (row["username"] or "") if row else ""
-            statements = [
-                ("DELETE FROM users WHERE user_key=?", (target,)),
-                ("DELETE FROM user_avatars WHERE user_key=?", (target,)),
-                ("DELETE FROM chat_profiles WHERE user_key=?", (target,)),
-                ("DELETE FROM auth_sessions WHERE user_key=?", (target,)),
-                ("DELETE FROM devices WHERE user_key=?", (target,)),
-                ("DELETE FROM device_aliases WHERE user_key=?", (target,)),
-                ("DELETE FROM community_messages WHERE user_key=? OR to_key=?", (target, target)),
-                ("DELETE FROM chat_friends WHERE user_key=? OR friend_key=?", (target, target)),
-                ("DELETE FROM stories WHERE user_id=?", (target,)),
-                ("DELETE FROM support_chat WHERE user_key=?", (target,)),
-                ("DELETE FROM support_tickets WHERE user_key=?", (target,)),
-                ("DELETE FROM max_bindings WHERE user_key=?", (target,)),
-                ("DELETE FROM chat_reports WHERE reporter_key=? OR target_key=?", (target, target)),
-            ]
-            if username:
-                statements.append(("DELETE FROM pro_subscriptions WHERE username=?", (username,)))
-            for sql, args in statements:
-                try:
-                    conn.execute(sql, args)
-                except sqlite3.Error:
-                    pass
+            known_target = row_t is not None
+
+        if known_target:
+            candidates.append(target)
+        else:
+            # 2) Запасной поиск: по @username.
+            if username_hint:
+                _collect_keys("chat_profiles", "LOWER(username)=LOWER(?)", (username_hint,))
+                _collect_keys("users", "LOWER(nickname)=LOWER(?)", (username_hint,))
+            # 3) По display_name / nickname (например, «Пользователь-UEST»).
+            if display_hint:
+                _collect_keys(
+                    "chat_profiles",
+                    "LOWER(display_name)=LOWER(?) OR LOWER(nickname)=LOWER(?) OR LOWER(username)=LOWER(?)",
+                    (display_hint, display_hint, display_hint),
+                )
+                _collect_keys("users", "LOWER(nickname)=LOWER(?)", (display_hint,))
+            # 4) Если target_user_key пуст — ищем по характерному фрагменту user_key.
+            if not target or target == "guest":
+                _collect_keys("chat_profiles", "LOWER(user_key) LIKE '%uest%'", ())
+                _collect_keys("users", "LOWER(user_key) LIKE '%uest%'", ())
+            # 5) Если ничего не нашли, но валидный target передан — удаляем по нему.
+            if not candidates and target and target != "guest":
+                candidates.append(target)
+
+        targets = [uk for uk in candidates if uk and uk != "guest" and uk != requester_key]
+        if not targets:
+            if target == requester_key and target:
+                return web.json_response({"ok": False, "error": "Нельзя удалить собственный аккаунт"}, status=400)
+            return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+
+        with _DB_LOCK:
+            for uk in targets:
+                row = conn.execute(
+                    "SELECT username FROM chat_profiles WHERE user_key=?", (uk,)
+                ).fetchone()
+                uname = (row["username"] or "") if row else ""
+                if uname:
+                    usernames.append(uname)
+                statements = [
+                    ("DELETE FROM users WHERE user_key=?", (uk,)),
+                    ("DELETE FROM user_avatars WHERE user_key=?", (uk,)),
+                    ("DELETE FROM chat_profiles WHERE user_key=?", (uk,)),
+                    ("DELETE FROM auth_sessions WHERE user_key=?", (uk,)),
+                    ("DELETE FROM devices WHERE user_key=?", (uk,)),
+                    ("DELETE FROM device_aliases WHERE user_key=?", (uk,)),
+                    ("DELETE FROM community_messages WHERE user_key=? OR to_key=?", (uk, uk)),
+                    ("DELETE FROM chat_friends WHERE user_key=? OR friend_key=?", (uk, uk)),
+                    ("DELETE FROM stories WHERE user_id=?", (uk,)),
+                    ("DELETE FROM support_chat WHERE user_key=?", (uk,)),
+                    ("DELETE FROM support_tickets WHERE user_key=?", (uk,)),
+                    ("DELETE FROM max_bindings WHERE user_key=?", (uk,)),
+                    ("DELETE FROM chat_reports WHERE reporter_key=? OR target_key=?", (uk, uk)),
+                ]
+                if uname:
+                    statements.append(("DELETE FROM pro_subscriptions WHERE username=?", (uname,)))
+                for sql, args in statements:
+                    try:
+                        conn.execute(sql, args)
+                    except sqlite3.Error:
+                        pass
             conn.commit()
     finally:
         conn.close()
+    username = usernames[0] if usernames else ""
     _log_activity("moderate", username, "", "Удалён пользователь и его аккаунт", ip_hash="", ref="admin")
     # Сразу синхронизируем БД с GitHub-бэкапом в фоне.
     try:
@@ -6219,7 +6389,8 @@ async def api_admin_user_delete(request):
         pass
     return web.json_response({
         "ok": True,
-        "target_user_key": target,
+        "target_user_key": targets[0],
+        "deleted_keys": targets,
         "username": username,
         "note": "Пользователь и его аккаунт удалены",
     })
@@ -6698,6 +6869,7 @@ def _make_app():
     app.router.add_get("/api/support/messages", api_support_messages_get)
     app.router.add_post("/api/support/messages", api_support_messages_post)
     app.router.add_post("/api/support/reply", api_support_reply)
+    app.router.add_post("/api/support/delete", api_support_delete)
     app.router.add_get("/api/support/tickets", api_support_tickets_get)
     app.router.add_get("/api/admin/support/list", api_admin_support_list)
     app.router.add_post("/api/admin/support/answer", api_admin_support_answer)
