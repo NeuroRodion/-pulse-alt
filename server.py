@@ -444,6 +444,8 @@ _MIGRATION_COLUMNS = {
         ("sender", "TEXT"),
         ("text", "TEXT"),
         ("created", "TEXT"),
+        ("ts", "REAL DEFAULT 0"),
+        ("is_read", "INTEGER DEFAULT 0"),
         ("read_by_user", "INTEGER DEFAULT 0"),
         ("read_by_owner", "INTEGER DEFAULT 0"),
     ],
@@ -526,6 +528,7 @@ _MIGRATION_COLUMNS = {
         ("created_at", "INTEGER DEFAULT 0"),
     ],
     "users": [
+        ("public_key", "TEXT DEFAULT ''"),
         ("user_key", "TEXT"),
         ("nickname", "TEXT"),
         ("daily_requests", "INTEGER NOT NULL DEFAULT 0"),
@@ -568,6 +571,7 @@ _MIGRATION_COLUMNS = {
         ("text", "TEXT"),
         ("answer", "TEXT"),
         ("answered_at", "TEXT"),
+        ("ts", "REAL DEFAULT 0"),
         ("created", "TEXT"),
     ],
     "chat_reports": [
@@ -630,6 +634,12 @@ def _run_migrations(conn):
                 # Колонка уже добавлена конкурентным процессом или ALTER
                 # недопустим для данной схемы — пропускаем.
                 pass
+    # Гарантированно добавляем public_key в users (на случай старой базы,
+    # восстановленной из облачного бэкапа, где колонки ещё нет).
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN public_key TEXT DEFAULT ''")
+    except sqlite3.Error:
+        pass
     # Уникальный индекс @username (только для непустых значений).
     try:
         conn.execute(
@@ -908,6 +918,8 @@ def _db_conn():
                 display_name TEXT,
                 sender TEXT,
                 text TEXT,
+                ts REAL DEFAULT 0,
+                is_read INTEGER DEFAULT 0,
                 created TEXT
             )"""
         )
@@ -1024,6 +1036,10 @@ def _db_conn():
             pass
         # Автомиграция старой базы Bothost: добавление недостающих колонок.
         _run_migrations(conn)
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN public_key TEXT DEFAULT ''")
+        except sqlite3.Error:
+            pass
         conn.commit()
     return conn
 
@@ -1318,6 +1334,18 @@ def restore_from_cloud_if_needed(force: bool = False) -> bool:
     try:
         if _restore_db_bytes(data):
             print("  backup          = restored from cloud", flush=True)
+            # Сразу после восстановления старой базы из облака прогоняем
+            # миграции, чтобы public_key (и все колонки _MIGRATION_COLUMNS)
+            # гарантированно существовали до любого SELECT.
+            try:
+                conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                try:
+                    _run_migrations(conn)
+                finally:
+                    conn.close()
+            except Exception:  # noqa: BLE001
+                pass
             return True
     except Exception as exc:  # noqa: BLE001
         _BACKUP_STATE["last_error"] = f"restore: {exc}"
@@ -2883,26 +2911,43 @@ def _is_online(last_seen_at, stealth):
 
 
 def _online_label_for(last_seen_ts, stealth=False):
-    """Возвращает (is_online, online_label, ts) по last_seen_ts."""
+    """Возвращает (is_online, online_label, ts) по last_seen_ts.
+
+    diff = max(0, time.time() - last_seen_ts):
+      * < 35 сек          -> «в сети»
+      * < 2 мин           -> «был(а) только что»
+      * < 60 мин          -> «был(а) N мин. назад»
+      * < 24 ч            -> «был(а) в HH:MM»
+      * < 48 ч            -> «был(а) вчера в HH:MM»
+      * иначе             -> «был(а) недавно»
+    """
     try:
         ts = float(last_seen_ts or 0)
     except Exception:
         ts = 0.0
     now = time.time()
-    online = (ts > 0) and ((now - ts) < ONLINE_WINDOW_SEC) and not int(stealth or 0)
-    if online:
-        return True, "в сети", ts
     if ts <= 0:
-        return False, "был(а) давно", ts
-    diff = now - ts
-    if diff < 300:
+        return False, "был(а) недавно", ts
+    diff = max(0.0, now - ts)
+    hidden = bool(int(stealth or 0))
+    if diff < 35 and not hidden:
+        return True, "в сети", ts
+    if hidden:
+        return False, "был(а) недавно", ts
+    if diff < 120:
         return False, "был(а) только что", ts
     if diff < 3600:
-        return False, f"был(а) {max(1, int(diff // 60))} мин. назад", ts
+        minutes = max(1, int(diff // 60))
+        return False, f"был(а) {minutes} мин. назад", ts
     try:
-        return False, "был(а) в " + datetime.fromtimestamp(ts).strftime("%H:%M"), ts
+        dt = datetime.fromtimestamp(ts)
+        if diff < 24 * 3600:
+            return False, "был(а) в " + dt.strftime("%H:%M"), ts
+        if diff < 48 * 3600:
+            return False, "был(а) вчера в " + dt.strftime("%H:%M"), ts
     except Exception:
-        return False, "был(а) давно", ts
+        pass
+    return False, "был(а) недавно", ts
 
 
 def _touch_presence(user_key, ts=None, force=False):
@@ -3400,9 +3445,9 @@ async def api_support_send(request):
     conn = _db_conn()
     profile = _ensure_profile(conn, user_key)
     conn.execute(
-        "INSERT INTO support_tickets(user_key,username,display_name,topic,text,created) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO support_tickets(user_key,username,display_name,topic,text,ts,created) VALUES(?,?,?,?,?,?,?)",
         (user_key, profile["username"] or "", profile["display_name"] or profile["nickname"], topic, text,
-         datetime.now().isoformat()),
+         time.time(), datetime.now().isoformat()),
     )
     ticket_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
     conn.commit()
@@ -3444,7 +3489,12 @@ _SUPPORT_TOPICS = (
 
 
 def _support_is_owner(request, username: str = "") -> bool:
-    """Создатель (Родион / rod...) или владелец мастер-ключа."""
+    """Создатель (Родион / rod... / rid...) или владелец мастер-ключа."""
+    try:
+        if _admin_authorized(request):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
     try:
         if _is_owner_for(request):
             return True
@@ -3452,9 +3502,7 @@ def _support_is_owner(request, username: str = "") -> bool:
         pass
     u = (username or "").strip().lower()
     if u:
-        if u in CREATOR_USERNAMES:
-            return True
-        if u.startswith("rod"):
+        if u in CREATOR_USERNAMES or u.startswith("rod") or u.startswith("rid"):
             return True
     owner_key = (request.headers.get("X-Owner-Key") or "").strip()
     if owner_key and OWNER_KEY and hmac.compare_digest(owner_key, OWNER_KEY):
@@ -3462,7 +3510,22 @@ def _support_is_owner(request, username: str = "") -> bool:
     return False
 
 
-def _support_row_out(r) -> dict:
+def _support_ts(r) -> float:
+    """Единая метка времени обращения: колонка ts или разбор created."""
+    try:
+        ts = float(r["ts"] or 0)
+    except Exception:
+        ts = 0.0
+    if ts > 0:
+        return ts
+    try:
+        return datetime.fromisoformat(str(r["created"] or "")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _support_row_out(r, unread_count: int = 0) -> dict:
+    keys = r.keys()
     return {
         "id": r["id"],
         "user_key": r["user_key"] or "",
@@ -3470,45 +3533,92 @@ def _support_row_out(r) -> dict:
         "display_name": r["display_name"] or "",
         "sender": r["sender"] or "user",
         "text": html_escape(r["text"] or ""),
+        "ts": _support_ts(r),
+        "is_read": int(r["is_read"] or 0) if "is_read" in keys else 0,
+        "unread_count": int(unread_count or 0),
         "created": r["created"] or "",
     }
 
 
+def _start_github_sync():
+    try:
+        threading.Thread(target=sync_db_to_github, name="altsvyaz-gh-sync", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_SUPPORT_SELECT = "SELECT id,user_key,username,display_name,sender,text,ts,is_read,created FROM support_chat"
+
+
+def _support_unread_map(conn):
+    try:
+        rows = conn.execute(
+            "SELECT user_key, COUNT(*) AS c FROM support_chat "
+            "WHERE sender='user' AND COALESCE(is_read,0)=0 GROUP BY user_key"
+        ).fetchall()
+        return {r["user_key"]: int(r["c"] or 0) for r in rows}
+    except sqlite3.Error:
+        return {}
+
+
 async def api_support_messages_get(request):
-    """Живой диалог поддержки: пользователь видит свою переписку, создатель — все обращения."""
+    """Живой диалог поддержки: пользователь видит свою переписку,
+    создатель (_admin_authorized) — все обращения, ts DESC, с unread_count."""
     user_key, _fp, _ip = _resolve_identity(request)
     if user_key == "guest":
         return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
     is_owner = False
     display_name = ""
+    unread_map = {}
+    total_unread = 0
     conn = _db_conn()
     try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         _ensure_profile(conn, user_key)
         prow = conn.execute("SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
         username = (prow["username"] or "") if prow else ""
         display_name = (prow["display_name"] or prow["nickname"] or "") if prow else ""
-        is_owner = _support_is_owner(request, username)
+        is_owner = _admin_authorized(request) or _support_is_owner(request, username)
         if is_owner:
+            unread_map = _support_unread_map(conn)
+            total_unread = sum(unread_map.values())
             rows = conn.execute(
-                "SELECT id,user_key,username,display_name,sender,text,created FROM support_chat ORDER BY id DESC LIMIT 200"
+                _SUPPORT_SELECT + " ORDER BY COALESCE(ts,0) DESC, id DESC LIMIT 500"
             ).fetchall()
-            rows = list(reversed(rows))
         else:
             rows = conn.execute(
-                "SELECT id,user_key,username,display_name,sender,text,created FROM support_chat "
-                "WHERE user_key=? ORDER BY id DESC LIMIT 100",
+                _SUPPORT_SELECT + " WHERE user_key=? ORDER BY COALESCE(ts,0) ASC, id ASC LIMIT 200",
                 (user_key,),
             ).fetchall()
-            rows = list(reversed(rows))
+            try:
+                total_unread = int(conn.execute(
+                    "SELECT COUNT(*) AS c FROM support_chat WHERE user_key=? AND sender='support' AND COALESCE(is_read,0)=0",
+                    (user_key,),
+                ).fetchone()["c"] or 0)
+            except sqlite3.Error:
+                total_unread = 0
     finally:
         conn.close()
-    return web.json_response({"ok": True, "messages": [_support_row_out(r) for r in rows],
-                              "is_owner": bool(is_owner),
-                              "display_name": display_name})
+    messages = [
+        _support_row_out(r, unread_map.get(r["user_key"], 0) if is_owner else 0)
+        for r in rows
+    ]
+    return web.json_response({
+        "ok": True,
+        "messages": messages,
+        "is_owner": bool(is_owner),
+        "unread_count": int(total_unread),
+        "display_name": display_name,
+    })
 
 
 async def api_support_messages_post(request):
-    """Отправка сообщения в живой чат поддержки (тема в 1 клик или свободный текст)."""
+    """Отправка сообщения в живой чат поддержки (тема в 1 клик или свободный текст).
+    Сохраняет обращение user_key/username/display_name/sender/text/ts/is_read=0
+    и сразу запускает sync_db_to_github() в фоне."""
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
@@ -3524,29 +3634,156 @@ async def api_support_messages_post(request):
         return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
     conn = _db_conn()
     try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         _ensure_profile(conn, user_key)
         prow = conn.execute("SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
         username = (prow["username"] or "") if prow else ""
         display_name = (prow["display_name"] or prow["nickname"] or "") if prow else ""
-        is_owner = _support_is_owner(request, username)
+        is_owner = _admin_authorized(request) or _support_is_owner(request, username)
         sender = "support" if is_owner else "user"
         target_user_key = user_key
         if is_owner:
             # создатель отвечает на обращение: передаёт user_key получателя в теле
             target_user_key = (body.get("user_key") or "").strip() or user_key
+            if target_user_key != user_key:
+                trow = conn.execute(
+                    "SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?",
+                    (target_user_key,),
+                ).fetchone()
+                if trow:
+                    username = trow["username"] or ""
+                    display_name = trow["display_name"] or trow["nickname"] or ""
+        now_ms = time.time()
         now = datetime.now().isoformat()
+        is_read = 1 if is_owner else 0
         conn.execute(
-            "INSERT INTO support_chat(user_key,username,display_name,sender,text,created) VALUES(?,?,?,?,?,?)",
-            (target_user_key, username, display_name, sender, text, now),
+            "INSERT INTO support_chat(user_key,username,display_name,sender,text,ts,is_read,created) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (target_user_key, username, display_name, sender, text, now_ms, is_read, now),
         )
         msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+        if is_owner:
+            conn.execute(
+                "UPDATE support_chat SET is_read=1 WHERE user_key=? AND sender='user'",
+                (target_user_key,),
+            )
         conn.commit()
     finally:
         conn.close()
+    _start_github_sync()
     return web.json_response({"ok": True, "message": {
         "id": msg_id, "user_key": target_user_key, "username": username,
-        "display_name": display_name, "sender": sender, "text": html_escape(text), "created": now,
+        "display_name": display_name, "sender": sender, "text": html_escape(text),
+        "ts": now_ms, "is_read": is_read, "unread_count": 0, "created": now,
     }})
+
+
+async def api_support_reply(request):
+    """Ответ создателя на обращение конкретного target_user_key.
+    Сохраняет sender='support' и сбрасывает unread_count пользователя."""
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    target_user_key = (body.get("target_user_key") or body.get("user_key") or "").strip()
+    text = (body.get("text") or "").strip()[:4000]
+    if not target_user_key or target_user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+    if not text:
+        return web.json_response({"ok": False, "error": "Введите текст ответа"}, status=400)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        _ensure_profile(conn, target_user_key)
+        trow = conn.execute(
+            "SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?",
+            (target_user_key,),
+        ).fetchone()
+        username = (trow["username"] or "") if trow else ""
+        display_name = (trow["display_name"] or trow["nickname"] or "") if trow else ""
+        now_ms = time.time()
+        now = datetime.now().isoformat()
+        conn.execute(
+            "INSERT INTO support_chat(user_key,username,display_name,sender,text,ts,is_read,created) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (target_user_key, username, display_name, "support", text, now_ms, 1, now),
+        )
+        msg_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+        # Сбрасываем unread_count: все обращения пользователя считаются прочитанными.
+        conn.execute(
+            "UPDATE support_chat SET is_read=1 WHERE user_key=? AND sender='user'",
+            (target_user_key,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _start_github_sync()
+    return web.json_response({"ok": True, "unread_count": 0, "message": {
+        "id": msg_id, "user_key": target_user_key, "username": username,
+        "display_name": display_name, "sender": "support", "text": html_escape(text),
+        "ts": now_ms, "is_read": 1, "unread_count": 0, "created": now,
+    }})
+
+
+async def api_support_tickets_get(request):
+    """Обращения из формы поддержки. Создатель (_admin_authorized) видит все
+    обращения с unread_count, отсортированные по самым свежим (ts DESC)."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    is_owner = False
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        is_owner = _admin_authorized(request)
+        if not is_owner and user_key and user_key != "guest":
+            prow = conn.execute("SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)).fetchone()
+            is_owner = _support_is_owner(request, (prow["username"] or "") if prow else "")
+        unread_map = _support_unread_map(conn)
+        base = ("SELECT id,user_key,username,display_name,topic,text,answer,answered_at,ts,created "
+                "FROM support_tickets ")
+        if is_owner:
+            rows = conn.execute(base + "ORDER BY COALESCE(ts,0) DESC, id DESC LIMIT 300").fetchall()
+        else:
+            rows = conn.execute(
+                base + "WHERE user_key=? ORDER BY COALESCE(ts,0) DESC, id DESC LIMIT 100",
+                (user_key,),
+            ).fetchall()
+    finally:
+        conn.close()
+    tickets = []
+    for r in rows:
+        try:
+            ts = float(r["ts"] or 0)
+        except Exception:
+            ts = 0.0
+        if ts <= 0:
+            try:
+                ts = datetime.fromisoformat(str(r["created"] or "")).timestamp()
+            except Exception:
+                ts = 0.0
+        ukey = r["user_key"] or ""
+        tickets.append({
+            "id": r["id"], "user_key": ukey, "username": r["username"] or "",
+            "display_name": r["display_name"] or "", "topic": r["topic"] or "",
+            "text": html_escape(r["text"] or ""), "answer": r["answer"] or "",
+            "answered": bool(r["answer"]), "answered_at": r["answered_at"] or "",
+            "ts": ts, "unread_count": int(unread_map.get(ukey, 0)) if is_owner else 0,
+            "created": r["created"] or "",
+        })
+    return web.json_response({
+        "ok": True, "tickets": tickets, "is_owner": bool(is_owner),
+        "unread_count": sum(t["unread_count"] for t in tickets),
+    })
 
 
 # --- Панель создателя: обращения в поддержку ---
@@ -4348,21 +4585,54 @@ async def api_friends_add(request):
     return web.json_response({"ok": True, "friend": {"user_key": friend["user_key"], "nick": html_escape(friend["nickname"]), "code": code}})
 
 
+def _dedup_people_rows(rows):
+    """Убирает пустые профили (без username) и дубли по username.strip().lower(),
+    оставляя строго одну самую свежую запись (по last_seen_ts/last_seen_at/created)."""
+    best = {}
+    order = []
+    for r in rows:
+        keys = r.keys()
+        username = (r["username"] or "").strip()
+        if not username:
+            continue
+        key = username.lower()
+        try:
+            freshness = float(r["last_seen_ts"] or 0) if "last_seen_ts" in keys else 0.0
+        except Exception:
+            freshness = 0.0
+        try:
+            freshness = max(freshness, float(r["last_seen_at"] or 0) if "last_seen_at" in keys else 0.0)
+        except Exception:
+            pass
+        try:
+            freshness = max(freshness, float(r["updated_at"] or 0) if "updated_at" in keys else 0.0)
+        except Exception:
+            pass
+        row_key = (freshness, int(r["user_key"] is not None), id(r))
+        if key not in best:
+            best[key] = (freshness, r)
+            order.append(key)
+        elif freshness > best[key][0]:
+            best[key] = (freshness, r)
+    return [best[k][1] for k in order]
+
+
 async def api_chat_people(request):
     """Активные личные диалоги: друзья с перепиской + друзья, добавленные пользователем."""
     user_key = _user_key(request)
     conn = _db_conn()
     _ensure_profile(conn, user_key)
     rows = conn.execute(
-        "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, pf.is_verified FROM chat_friends f "
+        "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, pf.is_verified, "
+        "pf.last_seen_ts, pf.last_seen_at, pf.updated_at, pf.created FROM chat_friends f "
         "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
         (user_key,),
     ).fetchall()
+    rows = _dedup_people_rows(rows)
     out = []
     for r in rows:
         st = _status_for(conn, r["user_key"], "", user_key)
         av = _avatar_b64_for(conn, r["user_key"])
-        nick_raw = r["nickname"] or r["display_name"] or r["username"] or ""
         has_conv = _has_messages_for(conn, user_key, r["user_key"])
         if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, "", r["friend_code"]):
             continue
@@ -4394,30 +4664,38 @@ async def api_chat_search(request):
     q = (request.query.get("q") or "").strip()
     conn = _db_conn()
     rows = []
+    select_cols = ("user_key,nickname,username,display_name,friend_code,is_verified,"
+                   "last_seen_ts,last_seen_at,updated_at,created")
     if q:
         code = _norm_friend_code(q)
         like = f"%{_norm_search(q)}%"
         if code:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
-                "WHERE friend_code=? LIMIT 20",
+                "SELECT " + select_cols + " FROM chat_profiles "
+                "WHERE friend_code=? ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
                 (code,),
             ).fetchall()
         elif like != "%%":
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles "
+                "SELECT " + select_cols + " FROM chat_profiles "
                 "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
-                "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? LIMIT 20",
+                "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? "
+                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80",
                 (like, like, like, like),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
+                "SELECT " + select_cols + " FROM chat_profiles "
+                "WHERE username IS NOT NULL AND TRIM(username) != '' "
+                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80"
             ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT user_key,nickname,username,display_name,friend_code,is_verified FROM chat_profiles LIMIT 30"
+            "SELECT " + select_cols + " FROM chat_profiles "
+            "WHERE username IS NOT NULL AND TRIM(username) != '' "
+            "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80"
         ).fetchall()
+    rows = _dedup_people_rows(rows)
     status_map = {}
     for r in rows:
         status_map[r["user_key"]] = _status_for(conn, r["user_key"], "", user_key)
@@ -4684,7 +4962,7 @@ async def api_channel_posts_get(request):
         count = conn.execute("SELECT COUNT(*) AS c FROM official_posts").fetchone()["c"]
         if count == 0:
             welcome = ("Добро пожаловать в официальный канал «АльтСвязь · Новости»! "
-                       "Здесь создатель АльтСвязь публикует новости о выходах обновлений.")
+                       "Здесь публикуются главные обновления, новые возможности и важные анонсы мессенджера.")
             conn.execute(
                 "INSERT INTO official_posts(text,created_at) VALUES(?,?)",
                 (welcome, int(time.time() * 1000)),
@@ -4867,6 +5145,42 @@ async def api_presence_ping(request):
     return web.json_response({
         "ok": True, "user_key": user_key, "ts": now, "is_online": True, "online_label": "в сети",
     })
+
+
+async def api_presence_offline(request):
+    """Переводит пользователя в офлайн: last_seen_ts = time.time() - 40,
+    чтобы статус сразу стал «был(а) только что»."""
+    try:
+        await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать пользователя"}, status=400)
+    off_ts = time.time() - 40
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        conn.execute(
+            "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+            (off_ts, int(off_ts), user_key),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _PRESENCE_TOUCH[user_key] = 0.0
+    try:
+        _typing_clear(user_key)
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response({"ok": True, "user_key": user_key, "ts": off_ts, "is_online": False})
 
 
 async def api_devices_list(request):
@@ -5904,6 +6218,17 @@ _BACKUP_TABLES = (
 )
 
 
+def _is_creator_profile_row(row) -> bool:
+    """Создатель по строке профиля: username rod*/rid* или имя Родион/Родя."""
+    if not row:
+        return False
+    uname = (row["username"] or "").strip().lower()
+    if uname and (uname in CREATOR_USERNAMES or uname.startswith("rod") or uname.startswith("rid")):
+        return True
+    dname = _norm_person_name(row["display_name"] or row["nickname"] or "")
+    return dname in ("родион", "родя", "rodion", "rod") or "родион" in dname or "родя" in dname
+
+
 def _admin_authorized(request) -> bool:
     owner_key = (request.headers.get("X-Owner-Key") or "").strip()
     if owner_key and OWNER_KEY and hmac.compare_digest(owner_key, OWNER_KEY):
@@ -5913,27 +6238,32 @@ def _admin_authorized(request) -> bool:
         auth = (request.headers.get("Authorization") or "").strip()
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
-    if not token:
-        return False
     try:
         conn = _db_conn()
-        row = conn.execute(
-            "SELECT p.username, p.display_name, p.nickname FROM auth_sessions s "
-            "JOIN chat_profiles p ON p.user_key=s.user_key "
-            "WHERE s.token=? AND s.revoked=0",
-            (_session_token_hash(token),),
-        ).fetchone()
-        conn.close()
-        if not row:
-            return False
-        uname = (row["username"] or "").strip().lower()
-        if uname and (uname in CREATOR_USERNAMES or uname.startswith("rod")):
-            return True
-        # Создатель по отображаемому имени: «Родион» / «Родя» (кириллица/латиница).
-        dname = _norm_person_name(row["display_name"] or row["nickname"] or "")
-        return dname in ("родион", "родя", "rodion", "rod") or "родион" in dname or "родя" in dname
+        try:
+            if token:
+                row = conn.execute(
+                    "SELECT p.username, p.display_name, p.nickname FROM auth_sessions s "
+                    "JOIN chat_profiles p ON p.user_key=s.user_key "
+                    "WHERE s.token=? AND s.revoked=0",
+                    (_session_token_hash(token),),
+                ).fetchone()
+                if _is_creator_profile_row(row):
+                    return True
+            # Доступ создателя по X-User-Key (профиль пользователя из заголовка).
+            x_user_key = (request.headers.get("X-User-Key") or "").strip()
+            if x_user_key and x_user_key != "guest":
+                xrow = conn.execute(
+                    "SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?",
+                    (x_user_key,),
+                ).fetchone()
+                if _is_creator_profile_row(xrow):
+                    return True
+        finally:
+            conn.close()
     except Exception:  # noqa: BLE001
         return False
+    return False
 
 
 def _export_all_users_dict() -> dict:
@@ -6346,6 +6676,8 @@ def _make_app():
     app.router.add_get("/api/support/history", api_support_history)
     app.router.add_get("/api/support/messages", api_support_messages_get)
     app.router.add_post("/api/support/messages", api_support_messages_post)
+    app.router.add_post("/api/support/reply", api_support_reply)
+    app.router.add_get("/api/support/tickets", api_support_tickets_get)
     app.router.add_get("/api/admin/support/list", api_admin_support_list)
     app.router.add_post("/api/admin/support/answer", api_admin_support_answer)
     # Бесплатное AUTH-подтверждение через MAX-бота (Альт ID)
@@ -6384,6 +6716,7 @@ def _make_app():
     app.router.add_post("/api/chat/offline", api_chat_offline)
     # Живой статус «в сети» и активные устройства
     app.router.add_post("/api/presence/ping", api_presence_ping)
+    app.router.add_post("/api/presence/offline", api_presence_offline)
     app.router.add_get("/api/devices", api_devices_list)
     app.router.add_post("/api/devices/terminate-others", api_devices_terminate_others)
     app.router.add_get("/api/channels", api_channels_get)
