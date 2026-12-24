@@ -398,7 +398,7 @@ def _resolve_identity(request: web.Request):
 # добавляем недостающие через ALTER TABLE ADD COLUMN (в try/except).
 # Создатели АльтСвязь и официальный канал подтверждаются автоматически.
 CREATOR_USERNAMES = frozenset({
-    "rod_2026", "rodska_2026", "rodion_dev", "rod_2027", "rod_2025",
+    "rod_2026", "rodska_2026", "rodion_dev", "rod_2027", "rod_2025", "rids_2026",
 })
 
 # Справочник медийных личностей: при совпадении имени пользователю
@@ -536,6 +536,7 @@ _MIGRATION_COLUMNS = {
         ("created", "TEXT"),
         ("is_verified", "INTEGER NOT NULL DEFAULT 0"),
         ("verify_code", "TEXT DEFAULT ''"),
+        ("avatar_b64", "TEXT"),
     ],
     "auth_codes": [
         ("code", "TEXT"),
@@ -604,6 +605,17 @@ _MIGRATION_COLUMNS = {
 
 def _run_migrations(conn):
     """Добавляет недостающие колонки в существующие таблицы старой базы."""
+    # Актуальные аватарки пользователей (base64 JPEG): единый источник для /api/me и /api/auth/quick.
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS user_avatars(
+                user_key TEXT PRIMARY KEY,
+                avatar_b64 TEXT,
+                updated_at INTEGER DEFAULT 0
+            )"""
+        )
+    except sqlite3.Error:
+        pass
     for table, cols in _MIGRATION_COLUMNS.items():
         try:
             existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -1282,6 +1294,14 @@ def schedule_backup(delay: float = 0.0):
             pass
     try:
         threading.Thread(target=_run, name="pulsealt-backup", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def sync_db_to_github():
+    """Немедленная синхронизация БД с GitHub-бэкапом (запускается в фоне)."""
+    try:
+        upload_backup_now(force=True)
     except Exception:  # noqa: BLE001
         pass
 
@@ -3099,20 +3119,31 @@ def _public_keys_map(conn, user_keys):
 
 
 def _avatar_b64_for(conn, user_key):
-    """Возвращает base64-строку JPEG аватара профиля (или пустую)."""
-    try:
-        row = conn.execute(
-            "SELECT avatar_b64 FROM chat_profiles WHERE user_key=?", (user_key,)
-        ).fetchone()
-    except Exception:
-        return ""
-    if not row:
-        return ""
-    raw = row["avatar_b64"]
+    """Возвращает base64-строку JPEG аватара профиля (или пустую).
+
+    Основной источник — таблица user_avatars; для совместимости читаем также
+    chat_profiles.avatar_b64 и users.avatar_b64.
+    """
+    raw = None
+    for sql in (
+        "SELECT avatar_b64 FROM user_avatars WHERE user_key=?",
+        "SELECT avatar_b64 FROM chat_profiles WHERE user_key=?",
+        "SELECT avatar_b64 FROM users WHERE user_key=?",
+    ):
+        try:
+            row = conn.execute(sql, (user_key,)).fetchone()
+        except Exception:  # noqa: BLE001
+            continue
+        if row and row["avatar_b64"]:
+            raw = row["avatar_b64"]
+            break
     if not raw:
         return ""
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="ignore")
+    raw = str(raw).strip()
+    if raw.startswith("data:") and "," in raw:
+        raw = raw.partition(",")[2].strip()
     try:
         base64.b64decode(raw, validate=True)
         return raw
@@ -3121,6 +3152,35 @@ def _avatar_b64_for(conn, user_key):
             return base64.b64encode(raw.encode("utf-8")).decode("ascii")
         except Exception:
             return ""
+
+
+def _store_user_avatar(conn, user_key, raw):
+    """Сохраняет аватар (сырые байты JPEG) в chat_profiles, user_avatars и users."""
+    if raw is None:
+        return
+    try:
+        conn.execute("UPDATE chat_profiles SET avatar_b64=? WHERE user_key=?", (raw, user_key))
+    except sqlite3.Error:
+        pass
+    try:
+        b64 = base64.b64encode(raw).decode("ascii")
+    except Exception:  # noqa: BLE001
+        b64 = ""
+    if not b64:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO user_avatars(user_key, avatar_b64, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_key) DO UPDATE SET avatar_b64=excluded.avatar_b64, "
+            "updated_at=excluded.updated_at",
+            (user_key, b64, int(time.time())),
+        )
+    except sqlite3.Error:
+        pass
+    try:
+        conn.execute("UPDATE users SET avatar_b64=? WHERE user_key=?", (b64, user_key))
+    except sqlite3.Error:
+        pass
 
 
 def _story_visible_to(conn, viewer_key, author_key):
@@ -4077,12 +4137,13 @@ async def api_auth_quick(request):
                     "display_name": display_name,
                     "email": username + "@altsvyaz.local",
                     "avatar": av,
+                    "avatar_b64": av,
                     "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                     "is_pro": False,
                     **vfields,
                     "profile": {"username": username, "display_name": display_name,
                                 "nickname": display_name, "is_pro": False, "is_banned": False,
-                                "avatar": av, **vfields},
+                                "avatar": av, "avatar_b64": av, **vfields},
                 })
 
             # ---- Вход по существующему профилю ----
@@ -4134,12 +4195,13 @@ async def api_auth_quick(request):
                 "display_name": display,
                 "email": row["email"] or "",
                 "avatar": av,
+                "avatar_b64": av,
                 "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                 "is_pro": is_pro,
                 **vfields,
                 "profile": {"username": username, "display_name": display, "nickname": display,
                             "is_pro": is_pro, "is_banned": bool(row["is_banned"]),
-                            "avatar": av, **vfields},
+                            "avatar": av, "avatar_b64": av, **vfields},
             })
     except Exception as e:  # noqa: BLE001
         return web.json_response({"ok": False, "error": f"Ошибка сервера: {e}"}, status=500)
@@ -5038,7 +5100,7 @@ async def api_chat_profile_avatar(request):
     try:
         _ensure_profile(conn, user_key)
         _run_migrations(conn)
-        conn.execute("UPDATE chat_profiles SET avatar_b64=? WHERE user_key=?", (raw, user_key))
+        _store_user_avatar(conn, user_key, raw)
         conn.commit()
     finally:
         conn.close()
@@ -5216,6 +5278,81 @@ def _cors_headers(request):
 # ---------------------------------------------------------------------------
 # АльтСвязь: @username, профиль, PRO (ЮKassa) и Панель создателя
 # ---------------------------------------------------------------------------
+async def api_me(request):
+    """Текущий профиль пользователя (GET /api/me).
+
+    Всегда отдаёт актуальные avatar_b64 / avatar_url из user_avatars / users / chat_profiles.
+    Идентификация: по действующему X-Session-Token, иначе по X-User-Key устройства.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key = ""
+    token = (request.headers.get("X-Session-Token") or "").strip()
+    if not token:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    if token:
+        try:
+            conn_t = _db_conn()
+            try:
+                row_t = conn_t.execute(
+                    "SELECT user_key FROM auth_sessions WHERE token=? AND revoked=0",
+                    (_session_token_hash(token),),
+                ).fetchone()
+            finally:
+                conn_t.close()
+            if row_t:
+                user_key = (row_t["user_key"] or "").strip()
+        except Exception:  # noqa: BLE001
+            user_key = ""
+    if not user_key:
+        user_key = _user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        profile = conn.execute(
+            "SELECT * FROM chat_profiles WHERE user_key=?", (user_key,)
+        ).fetchone()
+        if not profile:
+            return web.json_response({"ok": False, "error": "Профиль не найден"}, status=404)
+        username = (profile["username"] or "").strip()
+        display = (profile["display_name"] or profile["nickname"] or username or "").strip()
+        bio = profile["bio"] or ""
+        av = _avatar_b64_for(conn, user_key)
+        vfields = _verification_fields(conn, user_key, display)
+    finally:
+        conn.close()
+    avatar_url = ("data:image/jpeg;base64," + av) if av else ""
+    return web.json_response({
+        "ok": True,
+        "user_key": user_key,
+        "username": username,
+        "display_name": display,
+        "bio": bio,
+        "avatar": av,
+        "avatar_b64": av,
+        "avatar_url": avatar_url,
+        **vfields,
+        "profile": {
+            "user_key": user_key,
+            "username": username,
+            "display_name": display,
+            "bio": bio,
+            "avatar": av,
+            "avatar_b64": av,
+            "avatar_url": avatar_url,
+            **vfields,
+        },
+    })
+
+
 async def api_profile_check(request):
     """Публичная проверка профиля: только факт существования @username и имя."""
     username = (request.query.get("username") or "").strip().lower()
@@ -5322,7 +5459,7 @@ async def api_profile_update(request):
                 (new_username, effective_name, effective_name, bio, user_key),
             )
             if avatar_raw is not None:
-                conn.execute("UPDATE chat_profiles SET avatar_b64=? WHERE user_key=?", (avatar_raw, user_key))
+                _store_user_avatar(conn, user_key, avatar_raw)
             conn.commit()
     finally:
         conn.close()
@@ -5665,12 +5802,100 @@ async def api_admin_moderate(request):
     return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
 
 
+async def api_admin_user_delete(request):
+    """Полное удаление пользователя и его аккаунта (только создатель).
+
+    Принимает target_user_key. Удаляет пользователя из users, user_avatars,
+    chat_profiles, auth_sessions, devices, его сообщения из общего чата и
+    сразу запускает sync_db_to_github() в фоне.
+    """
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    target = (body.get("target_user_key") or body.get("user_key") or "").strip()
+    if not target or target == "guest":
+        return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
+
+    # Определяем, кто запрашивает (чтобы не позволить удалить собственный аккаунт).
+    requester_key = _user_key(request)
+    token = (request.headers.get("X-Session-Token") or "").strip()
+    if token:
+        try:
+            conn_t = _db_conn()
+            try:
+                r_t = conn_t.execute(
+                    "SELECT user_key FROM auth_sessions WHERE token=? AND revoked=0",
+                    (_session_token_hash(token),),
+                ).fetchone()
+            finally:
+                conn_t.close()
+            if r_t:
+                requester_key = r_t["user_key"] or requester_key
+        except Exception:  # noqa: BLE001
+            pass
+    if target == requester_key:
+        return web.json_response({"ok": False, "error": "Нельзя удалить собственный аккаунт"}, status=400)
+
+    conn = _db_conn()
+    username = ""
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        with _DB_LOCK:
+            row = conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=?", (target,)
+            ).fetchone()
+            username = (row["username"] or "") if row else ""
+            statements = [
+                ("DELETE FROM users WHERE user_key=?", (target,)),
+                ("DELETE FROM user_avatars WHERE user_key=?", (target,)),
+                ("DELETE FROM chat_profiles WHERE user_key=?", (target,)),
+                ("DELETE FROM auth_sessions WHERE user_key=?", (target,)),
+                ("DELETE FROM devices WHERE user_key=?", (target,)),
+                ("DELETE FROM device_aliases WHERE user_key=?", (target,)),
+                ("DELETE FROM community_messages WHERE user_key=? OR to_key=?", (target, target)),
+                ("DELETE FROM chat_friends WHERE user_key=? OR friend_key=?", (target, target)),
+                ("DELETE FROM stories WHERE user_id=?", (target,)),
+                ("DELETE FROM support_chat WHERE user_key=?", (target,)),
+                ("DELETE FROM support_tickets WHERE user_key=?", (target,)),
+                ("DELETE FROM max_bindings WHERE user_key=?", (target,)),
+                ("DELETE FROM chat_reports WHERE reporter_key=? OR target_key=?", (target, target)),
+            ]
+            if username:
+                statements.append(("DELETE FROM pro_subscriptions WHERE username=?", (username,)))
+            for sql, args in statements:
+                try:
+                    conn.execute(sql, args)
+                except sqlite3.Error:
+                    pass
+            conn.commit()
+    finally:
+        conn.close()
+    _log_activity("moderate", username, "", "Удалён пользователь и его аккаунт", ip_hash="", ref="admin")
+    # Сразу синхронизируем БД с GitHub-бэкапом в фоне.
+    try:
+        threading.Thread(target=sync_db_to_github, name="altsvyaz-gh-sync", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response({
+        "ok": True,
+        "target_user_key": target,
+        "username": username,
+        "note": "Пользователь и его аккаунт удалены",
+    })
+
+
 # ---------------------------------------------------------------------------
 # Панель создателя: экспорт/импорт всех аккаунтов в 1 клик.
 # Доступ: X-Owner-Key == OWNER_KEY либо сессия профиля создателя (rod*/CREATOR).
 # ---------------------------------------------------------------------------
 _BACKUP_TABLES = (
-    "chat_profiles", "users", "community_messages", "chat_friends", "stories",
+    "chat_profiles", "user_avatars", "users", "community_messages", "chat_friends", "stories",
     "auth_sessions", "max_bindings", "pro_subscriptions", "channels",
     "channel_posts", "official_posts", "devices", "device_aliases",
     "support_tickets", "support_chat", "app_reviews", "chat_reports",
@@ -5693,7 +5918,8 @@ def _admin_authorized(request) -> bool:
     try:
         conn = _db_conn()
         row = conn.execute(
-            "SELECT p.username FROM auth_sessions s JOIN chat_profiles p ON p.user_key=s.user_key "
+            "SELECT p.username, p.display_name, p.nickname FROM auth_sessions s "
+            "JOIN chat_profiles p ON p.user_key=s.user_key "
             "WHERE s.token=? AND s.revoked=0",
             (_session_token_hash(token),),
         ).fetchone()
@@ -5701,7 +5927,11 @@ def _admin_authorized(request) -> bool:
         if not row:
             return False
         uname = (row["username"] or "").strip().lower()
-        return bool(uname) and (uname in CREATOR_USERNAMES or uname.startswith("rod"))
+        if uname and (uname in CREATOR_USERNAMES or uname.startswith("rod")):
+            return True
+        # Создатель по отображаемому имени: «Родион» / «Родя» (кириллица/латиница).
+        dname = _norm_person_name(row["display_name"] or row["nickname"] or "")
+        return dname in ("родион", "родя", "rodion", "rod") or "родион" in dname or "родя" in dname
     except Exception:  # noqa: BLE001
         return False
 
@@ -6129,6 +6359,8 @@ def _make_app():
     # Единый быстрый вход / автозаполнение без Email и кодов MAX
     app.router.add_post("/api/auth/quick", api_auth_quick)
     # АльтСвязь: @username / PRO / Панель создателя
+    app.router.add_get("/api/me", api_me)
+    app.router.add_post("/api/admin/user/delete", api_admin_user_delete)
     app.router.add_get("/api/chat/profile/check", api_profile_check)
     app.router.add_post("/api/chat/profile/set_username", api_set_username)
     app.router.add_post("/api/chat/profile/avatar", api_chat_profile_avatar)
