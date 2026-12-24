@@ -6130,6 +6130,27 @@ async def api_admin_user_delete(request):
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     target = (body.get("target_user_key") or body.get("user_key") or "").strip()
+    username_hint = str(body.get("username") or "").strip().lstrip("@")
+    # Запасной поиск: если user_key пуст (или ошибочно передан невалидный),
+    # находим пользователя по username и удаляем по его реальному user_key.
+    if (not target or target == "guest") and username_hint:
+        conn_u = _db_conn()
+        try:
+            try:
+                _run_migrations(conn_u)
+            except Exception:  # noqa: BLE001
+                pass
+            row_u = conn_u.execute(
+                "SELECT user_key FROM chat_profiles "
+                "WHERE LOWER(username)=LOWER(?) AND user_key IS NOT NULL AND user_key != '' LIMIT 1",
+                (username_hint,),
+            ).fetchone()
+            if row_u and row_u["user_key"]:
+                target = (row_u["user_key"] or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            conn_u.close()
     if not target or target == "guest":
         return web.json_response({"ok": False, "error": "Не указан target_user_key"}, status=400)
 
