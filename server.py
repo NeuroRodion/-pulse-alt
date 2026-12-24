@@ -6157,23 +6157,14 @@ _security_headers_middleware = web.middleware(_security_headers_middleware)
 
 
 def _cors_headers(request):
-    origin = request.headers.get("Origin", "")
-    allow = "*"
-    # Публичная лента отзывов всегда открыта для всех источников (витрина на gh-pages).
-    public_route = (
-        request.path == "/api/reviews" and request.method in ("GET", "OPTIONS")
-    )
-    if public_route:
-        allow = origin or "*"
-    elif CORS_ORIGINS and origin in CORS_ORIGINS:
-        allow = origin
-    elif CORS_ORIGINS:
-        allow = CORS_ORIGINS[0]
+    # Разрешаем любой origin, в том числе https://neurorodion.github.io (Safari iOS / PWA).
+    # Переменная PULSEALT_CORS_ORIGINS больше не сужает список: раньше она могла
+    # подставляться в Access-Control-Allow-Origin как есть и ломать запросы из браузера.
     return {
-        "Access-Control-Allow-Origin": allow,
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-User-Key, X-Device-FP, X-Session-Token, Authorization, X-Device-Model, X-Device-OS, X-City",
-        "Access-Control-Allow-Credentials": "false" if allow == "*" else "true",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Allow-Credentials": "false",
     }
 
 
