@@ -4795,6 +4795,19 @@ async def api_auth_quick(request):
         except Exception:  # noqa: BLE001
             return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
 
+        # Жёсткая возрастная проверка 18+: младше 18 лет — отказ сразу.
+        age_raw = body.get("age")
+        if age_raw is not None and str(age_raw).strip() != "":
+            try:
+                age_val = int(age_raw)
+            except (TypeError, ValueError):
+                return web.json_response({"ok": False, "error": "Некорректный возраст"}, status=400)
+            if age_val < 18:
+                return web.json_response(
+                    {"ok": False, "error": "Доступ разрешён только пользователям старше 18 лет"},
+                    status=403,
+                )
+
         username = (body.get("username") or "").strip().lower()
         # Очистка @ и пробелов: " @Rodion_Dev " -> "rodion_dev"
         username = re.sub(r"^@+", "", username)
@@ -6448,7 +6461,7 @@ async def api_dating_profile(request):
         age = 0
     if age < 18:
         return web.json_response(
-            {"ok": False, "error": "Анкета доступна только с 18 лет"}, status=403
+            {"ok": False, "error": "Доступ разрешён только пользователям старше 18 лет"}, status=403
         )
     if age > 120:
         return web.json_response({"ok": False, "error": "Проверьте возраст"}, status=400)
@@ -7712,6 +7725,9 @@ def _make_app():
     # Чат и Друзья
     app.router.add_post("/api/chat_public", api_chat_public_post)
     app.router.add_get("/api/chat_public", api_chat_public_get)
+    # Алиасы для веб-клиента/PWA: общий чат сообщества.
+    app.router.add_get("/api/room/messages", api_chat_public_get)
+    app.router.add_post("/api/room/messages", api_chat_public_post)
     app.router.add_get("/api/search_people", api_search_people)
     app.router.add_post("/api/friends/add", api_friends_add)
     app.router.add_get("/api/friends", api_friends_list)
