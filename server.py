@@ -102,6 +102,7 @@ def _resolve_db_path() -> str:
 DB_PATH = _resolve_db_path()
 SANDBOX_DIR = os.environ.get("PULSEALT_SANDBOX", os.path.join(BASE_DIR, "sandbox"))
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+SITE_URL = os.environ.get("ALTSVYAZ_SITE_URL", "https://neurorodion.github.io/altsvyaz").rstrip("/")
 
 GIGACHAT_CREDENTIALS = os.environ.get("GIGACHAT_CREDENTIALS", "").strip()
 GIGACHAT_AUTH_URL = os.environ.get(
@@ -1944,6 +1945,9 @@ def _grant_pro_by_username(username, plan):
             conn.close()
             return False
         user_key = rows[0]["user_key"]
+        # is_pro=1 сразу и в профиле, и в подписке — мессенджер видит статус мгновенно.
+        conn.execute("UPDATE chat_profiles SET is_pro=1 WHERE username=?", (username,))
+        conn.execute("UPDATE pro_subscriptions SET user_key=? WHERE username=?", (user_key, username))
         # дополнительно начисляем paid_credits на users (исходная логика ЮKassa)
         if plan and plan.get("extra_credits"):
             _ensure_user(conn, user_key)
@@ -1955,8 +1959,44 @@ def _grant_pro_by_username(username, plan):
         ).fetchone()
         conn.close()
     _log_activity("pro_activate", username, (profile["display_name"] if profile else "") or username,
-                  f"Активация PRO · {plan.get('name') if plan else ''}")
+                  f"Активация Премиума · {plan.get('label') if plan else ''}")
     return True
+
+
+def _grant_pro_by_user_key(user_key, plan):
+    """Включает is_pro=1 профилю по user_key из сессии/устройства.
+
+    Используется webhook-ом ЮKassa, когда оплата привязана к активному
+    профилю (ID из сессии). Если у профиля уже есть @username — активируем
+    и подписку по username; иначе помечаем chat_profiles.is_pro=1 напрямую.
+    """
+    user_key = (user_key or "").strip()
+    if not user_key or user_key == "guest":
+        return False
+    conn = _db_conn()
+    try:
+        prow = conn.execute(
+            "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+        ).fetchone()
+        username = (prow["username"] if prow else "") or ""
+        username = username.strip().lower().lstrip("@")
+        if username:
+            conn.execute("UPDATE chat_profiles SET is_pro=1 WHERE user_key=?", (user_key,))
+            conn.commit()
+            conn.close()
+            _grant_pro_by_username(username, plan)
+            conn = _db_conn()
+            conn.execute("UPDATE pro_subscriptions SET user_key=? WHERE username=?", (user_key, username))
+            conn.commit()
+            return True
+        cur = conn.execute("UPDATE chat_profiles SET is_pro=1 WHERE user_key=?", (user_key,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -4907,14 +4947,14 @@ async def api_auth_quick(request):
             conn.commit()
             token = _issue_session(profile_user_key, username, row["email"] or "", request=request)
             _PRESENCE_TOUCH[profile_user_key] = time.time()
-            is_pro = False
+            is_pro = bool(row["is_pro"]) if "is_pro" in row.keys() else False
             pro = conn.execute(
                 "SELECT is_pro, unlimited_until FROM pro_subscriptions WHERE username=?",
                 (username,),
             ).fetchone()
             if pro and pro["is_pro"]:
                 until = pro["unlimited_until"] or ""
-                is_pro = (not until) or (date.fromisoformat(until) >= date.today())
+                is_pro = is_pro or (not until) or (date.fromisoformat(until) >= date.today())
             display = row["display_name"] or row["nickname"] or username
             _log_activity("login", username, display,
                           "Вход (быстрый)", ip_hash=ip_hash, ref="auth")
@@ -6874,7 +6914,9 @@ async def api_pro_status(request):
 
     Поддерживает проверку по ?username=... (кнопка «Обновить статус» на сайте).
     """
-    user_key, _fp, _ip = _resolve_identity(request)
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        user_key, _fp, _ip = _resolve_identity(request)
     query_username = (request.query.get("username") or "").strip().lower().lstrip("@")
     conn = _db_conn()
     if query_username and _username_valid(query_username):
@@ -6889,9 +6931,10 @@ async def api_pro_status(request):
         profile = prow
     else:
         profile = _ensure_profile(conn, user_key)
-    username = profile["username"] or ""
+    username = (profile["username"] or "").strip().lower()
     pro = None
     is_pro = False
+    profile_is_pro = bool(profile["is_pro"]) if "is_pro" in profile.keys() else False
     if username:
         row = conn.execute(
             "SELECT * FROM pro_subscriptions WHERE username=?", (username,)
@@ -6901,9 +6944,13 @@ async def api_pro_status(request):
             until = row["unlimited_until"] or ""
             active = is_pro and (not until or date.fromisoformat(until) >= date.today())
             pro = {
-                "is_pro": active, "plan": row["plan"] or "pro30",
+                "is_pro": active, "plan": row["plan"] or "premium_1",
                 "until": until, "starting": not active,
             }
+    if profile_is_pro and (not pro or not pro.get("is_pro")):
+        pro = pro or {"is_pro": True, "plan": "premium_1", "until": "", "starting": False}
+        pro["is_pro"] = True
+        pro["starting"] = False
     st = _status_for(conn, user_key, "", user_key)
     conn.close()
     return web.json_response({
@@ -6916,8 +6963,73 @@ async def api_pro_status(request):
     })
 
 
+def _apply_succeeded_payment(payment_id, plan_id, username="", user_key="", amount="", db_row=None):
+    """Единая логика активации Премиума после подтверждённой оплаты ЮKassa.
+
+    Привязывает оплату к активному профилю (user_key из сессии) и/или
+    @username и сразу включает is_pro=1 в БД. Возвращает True, если
+    активация выполнена впервые.
+    """
+    payment_id = (payment_id or "").strip()
+    if not payment_id:
+        return False
+    plan = ALTSVYAZ_PRO_MAP.get((plan_id or "").strip())
+    username = (username or "").strip().lower().lstrip("@")
+    user_key = (user_key or "").strip()
+    conn = _db_conn()
+    try:
+        processed = conn.execute(
+            "SELECT 1 FROM processed_payments WHERE payment_id=?", (payment_id,)
+        ).fetchone()
+        if processed:
+            return False
+        row = db_row or conn.execute(
+            "SELECT * FROM payments WHERE payment_id=?", (payment_id,)
+        ).fetchone()
+        if not row:
+            return False
+        if not plan:
+            plan = ALTSVYAZ_PRO_MAP.get((row["package"] or "").strip())
+        if not plan:
+            return False
+        if not user_key:
+            user_key = (row["user_key"] or "").strip()
+        if not username and user_key and user_key != "guest":
+            prow = conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            if prow:
+                username = (prow["username"] or "").strip().lower().lstrip("@")
+        applied = False
+        if username:
+            applied = _grant_pro_by_username(username, plan)
+            if user_key and user_key != "guest":
+                conn.execute("UPDATE chat_profiles SET is_pro=1 WHERE user_key=?", (user_key,))
+                conn.execute("UPDATE pro_subscriptions SET user_key=? WHERE username=?", (user_key, username))
+        elif user_key and user_key != "guest":
+            applied = _grant_pro_by_user_key(user_key, plan)
+        conn.execute("UPDATE payments SET status='succeeded' WHERE payment_id=?", (payment_id,))
+        conn.execute(
+            "INSERT OR IGNORE INTO processed_payments(payment_id,user_key,package,amount,applied_at) "
+            "VALUES(?,?,?,?,?)",
+            (payment_id, row["user_key"], row["package"], row["amount"], datetime.now().isoformat()),
+        )
+        conn.commit()
+        return bool(applied)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def api_pro_pay(request):
-    """Оформление PRO по @username через ЮKassa (аналогично api_pay)."""
+    """Оформление «АльтСвязь Премиум» через ЮKassa.
+
+    Поле @username необязательно: оплата привязывается к активному профилю
+    из сессии (X-Session-Token) и/или ID устройства (X-User-Key). После
+    подтверждения платежа webhook сразу включает is_pro=1 в БД.
+    """
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
@@ -6928,24 +7040,54 @@ async def api_pro_pay(request):
     plan_id = (body.get("plan") or "").strip()
     plan = ALTSVYAZ_PRO_MAP.get(plan_id)
     if not plan:
-        return web.json_response({"ok": False, "error": "Неизвестный тариф PRO"}, status=400)
+        return web.json_response({"ok": False, "error": "Неизвестный тариф Премиум"}, status=400)
     if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
         return web.json_response({"ok": False, "error": "Оплата пока не настроена"}, status=400)
-    username = (body.get("username") or "").strip().lower()
-    if not _username_valid(username):
-        return web.json_response({"ok": False, "error": "Укажите корректный @username"}, status=400)
-    user_key, _fp, _ip = _resolve_identity(request)
     if _is_owner_for(request):
         return web.json_response({"ok": False, "error": "Владельцу оплата не требуется"}, status=400)
 
-    conn = _db_conn()
-    exists = conn.execute("SELECT user_key FROM chat_profiles WHERE username=?", (username,)).fetchone()
-    conn.close()
-    if not exists:
-        return web.json_response({"ok": False, "error": "Профиль с таким @username не найден"}, status=404)
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        user_key, _fp, _ip = _resolve_identity(request)
+    user_key = (user_key or "").strip()
 
-    return_url = f"{PUBLIC_BASE_URL}/altsvyaz-payment.html?username={quote(username)}&plan={plan_id}" if PUBLIC_BASE_URL else "altsvyaz://payment"
+    username = (body.get("username") or "").strip().lower().lstrip("@")
+    if username and not _username_valid(username):
+        return web.json_response({"ok": False, "error": "Укажите корректный @username"}, status=400)
+    body_user_key = (body.get("user_key") or "").strip()
+    if (not user_key or user_key == "guest") and body_user_key:
+        user_key = body_user_key
+
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        profile_username = ""
+        if user_key and user_key != "guest":
+            prow = conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            if prow:
+                profile_username = (prow["username"] or "").strip().lower().lstrip("@")
+        if not username:
+            username = profile_username
+        elif not conn.execute(
+            "SELECT 1 FROM chat_profiles WHERE username=?", (username,)
+        ).fetchone():
+            # Профиль появится позже — платёж всё равно привяжется по user_key из metadata/сессии.
+            username = ""
+    finally:
+        conn.close()
+
+    return_url = f"{SITE_URL}/?paid=1&plan={quote(plan_id)}"
     idem = str(uuid.uuid4())
+    metadata = {"plan": plan_id}
+    if username:
+        metadata["altsvyaz_username"] = username
+    if user_key and user_key != "guest":
+        metadata["altsvyaz_user_key"] = user_key
     try:
         auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
         async with aiohttp.ClientSession(auth=auth) as s:
@@ -6957,7 +7099,7 @@ async def api_pro_pay(request):
                     "capture": True,
                     "confirmation": {"type": "redirect", "return_url": return_url},
                     "description": f"АльтСвязь · {plan['label']}",
-                    "metadata": {"altsvyaz_username": username, "plan": plan_id},
+                    "metadata": metadata,
                 },
             ) as resp:
                 if resp.status >= 400:
@@ -6970,7 +7112,7 @@ async def api_pro_pay(request):
     conn = _db_conn()
     conn.execute(
         "INSERT INTO payments(user_key,package,amount,payment_id,status,created) VALUES(?,?,?,?,?,?)",
-        (user_key, plan_id, plan["price"], data.get("id"), data.get("status"), datetime.now().isoformat()),
+        (user_key or "", plan_id, plan["price"], data.get("id"), data.get("status"), datetime.now().isoformat()),
     )
     conn.commit()
     conn.close()
@@ -6978,9 +7120,57 @@ async def api_pro_pay(request):
     return web.json_response({"ok": True, "url": url, "payment_id": data.get("id")})
 
 
+async def api_pro_yookassa_webhook(request):
+    """POST /api/pro/yookassa/webhook — уведомление ЮKassa о платеже.
+
+    Привязывает оплату к активному профилю / ID из сессии (metadata
+    altsvyaz_user_key / altsvyaz_username) и сразу включает is_pro=1 в БД.
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    event = str(body.get("event") or "").strip().lower()
+    obj = body.get("object") or {}
+    payment_id = str(obj.get("id") or "").strip()
+    status = str(obj.get("status") or "").strip().lower()
+    metadata = obj.get("metadata") or {}
+    if event not in ("payment.succeeded", "payment.waiting_for_capture") and status != "succeeded":
+        return web.json_response({"ok": True, "ignored": True})
+    if not payment_id:
+        return web.json_response({"ok": False, "error": "Нет payment_id"}, status=400)
+
+    # Контрольная проверка статуса напрямую у ЮKassa (защита от подделки webhook).
+    if YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY:
+        try:
+            auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
+            async with aiohttp.ClientSession(auth=auth) as s:
+                async with s.get(f"https://api.yookassa.ru/v3/payments/{payment_id}") as resp:
+                    data = await resp.json()
+            real_status = str((data or {}).get("status") or "").strip().lower()
+            if real_status == "succeeded":
+                status = "succeeded"
+                metadata = (data or {}).get("metadata") or metadata
+            else:
+                return web.json_response({"ok": True, "ignored": True, "status": real_status or status})
+        except Exception:  # noqa: BLE001
+            pass
+
+    if status != "succeeded":
+        return web.json_response({"ok": True, "ignored": True, "status": status})
+
+    plan_id = str(metadata.get("plan") or "").strip()
+    username = str(metadata.get("altsvyaz_username") or "").strip().lower().lstrip("@")
+    user_key = str(metadata.get("altsvyaz_user_key") or "").strip()
+    applied = _apply_succeeded_payment(
+        payment_id, plan_id, username=username, user_key=user_key
+    )
+    return web.json_response({"ok": True, "activated": bool(applied), "payment_id": payment_id})
+
+
 async def api_pro_payment_result(request):
     """Проверка чека ЮKassa по payment_id. Только после status==succeeded
-    включает is_pro=1 / paid_credits для @username (защита от фальшивых оплат)."""
+    включает is_pro=1 профилю из metadata/сессии (защита от фальшивых оплат)."""
     payment_id = (request.query.get("payment_id") or "").strip()
     if not payment_id or not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
         return web.json_response({"ok": False, "error": "Нет payment_id"}, status=400)
@@ -6992,26 +7182,29 @@ async def api_pro_payment_result(request):
         status = (data or {}).get("status")
         metadata = (data or {}).get("metadata") or {}
 
-        username = metadata.get("altsvyaz_username") or ""
-        plan_id = metadata.get("plan") or ""
-        plan = ALTSVYAZ_PRO_MAP.get(plan_id)
-
+        username = str(metadata.get("altsvyaz_username") or "").strip().lower().lstrip("@")
+        user_key = str(metadata.get("altsvyaz_user_key") or "").strip()
+        plan_id = str(metadata.get("plan") or "").strip()
         conn = _db_conn()
         processed = conn.execute(
             "SELECT 1 FROM processed_payments WHERE payment_id=?", (payment_id,)
         ).fetchone()
         row = conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
-        if row and status == "succeeded" and not processed and username and plan:
-            granted = _grant_pro_by_username(username, plan)
-            conn.execute("UPDATE payments SET status='succeeded' WHERE payment_id=?", (payment_id,))
-            conn.execute(
-                "INSERT OR IGNORE INTO processed_payments(payment_id,user_key,package,amount,applied_at) "
-                "VALUES(?,?,?,?,?)",
-                (payment_id, row["user_key"], row["package"], row["amount"], datetime.now().isoformat()),
-            )
-            conn.commit()
         conn.close()
-        return web.json_response({"ok": True, "status": status, "already_processed": bool(processed)})
+        granted = False
+        if status == "succeeded" and not processed and row:
+            granted = _apply_succeeded_payment(
+                payment_id,
+                plan_id or (row["package"] or ""),
+                username=username,
+                user_key=user_key,
+                db_row=row,
+            )
+        return web.json_response({
+            "ok": True, "status": status,
+            "already_processed": bool(processed),
+            "activated": bool(granted),
+        })
     except Exception as exc:  # noqa: BLE001
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
@@ -7765,6 +7958,9 @@ def _make_app():
     app.router.add_get("/api/pro/status", api_pro_status)
     app.router.add_post("/api/pro/pay", api_pro_pay)
     app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
+    # Webhook ЮKassa: подтверждение оплаты и автоматическая активация Премиума
+    app.router.add_post("/api/pro/yookassa/webhook", api_pro_yookassa_webhook)
+    app.router.add_post("/api/yookassa/webhook", api_pro_yookassa_webhook)
     app.router.add_get("/api/admin/activity", api_admin_activity)
     app.router.add_post("/api/admin/moderate", api_admin_moderate)
     # Экспорт/импорт всех аккаунтов в 1 клик (создатель)
