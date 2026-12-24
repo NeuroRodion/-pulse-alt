@@ -4887,7 +4887,8 @@ async def api_dm_post(request):
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     user_key, _fp, _ip = _resolve_identity(request)
-    code = _norm_friend_code(body.get("code") or "")
+    raw_code = (body.get("code") or "").strip()
+    code = _norm_friend_code(raw_code)
     text = (body.get("text") or "").strip()
     attachment_type = (body.get("attachment_type") or "text").strip().lower()
     if attachment_type not in ("image", "audio", "video_note"):
@@ -4898,7 +4899,10 @@ async def api_dm_post(request):
         duration_ms = int(body.get("duration_ms") or 0)
     except (TypeError, ValueError):  # noqa: BLE001
         duration_ms = 0
-    if not code:
+    if not code and not raw_code:
+        return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
+    # Сообщение самому себе: принимаем и friend_code, и user_key прямо в code.
+    if not code and raw_code and raw_code != user_key:
         return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
     if not text and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
@@ -4916,34 +4920,52 @@ async def api_dm_post(request):
     if not _record_msg_flood(user_key):
         return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
     conn = _db_conn()
-    friend = conn.execute(
-        "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
-    ).fetchone()
-    if not friend or friend["user_key"] == user_key:
+    friend = None
+    if code:
+        friend = conn.execute(
+            "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+        ).fetchone()
+    if not friend and raw_code == user_key:
+        friend = conn.execute(
+            "SELECT user_key FROM chat_profiles WHERE user_key=?", (raw_code,)
+        ).fetchone()
+    if not friend:
         conn.close()
         return web.json_response({"ok": False, "error": "Получатель не найден"}, status=404)
-    # Разрешаем только друзьям (защита от спама).
-    is_friend = conn.execute(
-        "SELECT 1 FROM chat_friends WHERE user_key=? AND friend_key=?",
-        (user_key, friend["user_key"]),
-    ).fetchone()
+    is_self = friend["user_key"] == user_key
+    is_friend = True
+    if not is_self:
+        # Разрешаем только друзьям (защита от спама).
+        is_friend = conn.execute(
+            "SELECT 1 FROM chat_friends WHERE user_key=? AND friend_key=?",
+            (user_key, friend["user_key"]),
+        ).fetchone()
     conn.close()
     if not is_friend:
         return web.json_response({"ok": False, "error": "Можно писать только друзьям"}, status=403)
-    msg = _send_msg(user_key, friend["user_key"], text, attachment_b64, attachment_type, duration_ms)
+    # Самому себе: user_key записи = to_key (оба равны собственному ключу).
+    msg = _send_msg(friend["user_key"] if is_self else user_key, friend["user_key"], text, attachment_b64, attachment_type, duration_ms)
     return web.json_response({"ok": True, "message": msg})
 
 
 async def api_dm_get(request):
     user_key, _fp, _ip = _resolve_identity(request)
-    code = _norm_friend_code(request.query.get("code") or "")
-    if not code:
+    raw_code = (request.query.get("code") or "").strip()
+    code = _norm_friend_code(raw_code)
+    if not code and not raw_code:
         return web.json_response({"ok": False, "error": "Нет кода друга"}, status=400)
     conn = _db_conn()
     _migrate_messages_to_encryption(conn)
-    friend = conn.execute(
-        "SELECT user_key, friend_code, is_verified FROM chat_profiles WHERE friend_code=?", (code,)
-    ).fetchone()
+    friend = None
+    if code:
+        friend = conn.execute(
+            "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE friend_code=?", (code,)
+        ).fetchone()
+    # Чат с самим собой («Избранное»): code может быть собственным user_key.
+    if not friend and raw_code == user_key:
+        friend = conn.execute(
+            "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE user_key=?", (raw_code,)
+        ).fetchone()
     if not friend:
         conn.close()
         return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
@@ -4976,6 +4998,7 @@ async def api_dm_get(request):
         },
         "peer": {
             "user_key": friend["user_key"],
+            "username": (friend["username"] or "").strip(),
             "verified": bool(friend["is_verified"]),
             "is_verified": bool(friend["is_verified"]),
             "is_online": peer_status["is_online"],
