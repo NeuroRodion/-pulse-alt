@@ -234,6 +234,10 @@ def _msg_decrypt(stored: str) -> str:
     """Расшифровывает сообщение. Старые открытые тексты и фолбэк возвращаются обратно."""
     if not stored:
         return ""
+    # Личные сообщения, зашифрованные на устройстве (e2ee:v1:), сервер не может
+    # и не должен расшифровывать — отдаём шифротекст как есть.
+    if stored.startswith("e2ee:v1:"):
+        return stored
     if stored.startswith("plain:"):
         try:
             return base64.b64decode(stored[6:]).decode("utf-8", "replace")
@@ -260,11 +264,11 @@ def _migrate_messages_to_encryption(conn):
     try:
         rows = conn.execute(
             "SELECT id, text FROM community_messages WHERE text IS NOT NULL AND text != '' "
-            "AND text NOT LIKE 'plain:%' AND length(text) < 4000"
+            "AND text NOT LIKE 'plain:%' AND text NOT LIKE 'e2ee:v1:%' AND length(text) < 4000"
         ).fetchall()
         for r in rows:
             s = r["text"] or ""
-            if s.startswith("plain:") or s.startswith("data:"):
+            if s.startswith("plain:") or s.startswith("e2ee:v1:") or s.startswith("data:"):
                 continue
             # Открытые старые сообщения (например ISO-даты не имеют; это всегда текст).
             enc = _msg_encrypt(s)
@@ -3297,7 +3301,13 @@ MAX_VIDEO_NOTE_B64 = 4000000
 def _send_msg(user_key, to_key, text, attachment_b64=None, attachment_type=None, duration_ms=0):
     # Храним текст в зашифрованном виде (AES-256-GCM); XSS-экранирование выполняется
     # ровно один раз при отдаче сообщений наружу (в геттерах).
-    text = (text or "").strip()[:3000]
+    # Личные сообщения E2EE (e2ee:v1:) уже зашифрованы на устройстве — храним их
+    # как есть (только шифротекст), без серверного шифрования и без обрезки.
+    text = (text or "").strip()
+    if text.startswith("e2ee:v1:"):
+        text = text[:20000]
+    else:
+        text = text[:3000]
     attachment_type = (attachment_type or "text").strip().lower()
     if attachment_type not in ("text", "image", "audio", "video_note"):
         attachment_type = "text"
@@ -3309,7 +3319,10 @@ def _send_msg(user_key, to_key, text, attachment_b64=None, attachment_type=None,
         attachment_type = "text"
     if not text and not attachment_b64:
         return None
-    enc = _msg_encrypt(text) if text else ""
+    if text.startswith("e2ee:v1:"):
+        enc = text
+    else:
+        enc = _msg_encrypt(text) if text else ""
     conn = _db_conn()
     sender = _ensure_profile(conn, user_key)
     _migrate_messages_to_encryption(conn)
@@ -4889,6 +4902,15 @@ async def api_dm_post(request):
         return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
     if not text and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
+    # Обязательное E2EE: сервер принимает личные сообщения только как шифротекст
+    # "e2ee:v1:..." — открытый текст не принимается и в БД не сохраняется.
+    if text and not text.startswith("e2ee:v1:"):
+        return web.json_response(
+            {"ok": False, "error": "Личные сообщения должны быть зашифрованы E2EE на устройстве"},
+            status=400,
+        )
+    if len(text) > 20000:
+        return web.json_response({"ok": False, "error": "Слишком длинное сообщение"}, status=400)
     if attachment_type != "text" and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нет файла вложения"}, status=400)
     if not _record_msg_flood(user_key):
