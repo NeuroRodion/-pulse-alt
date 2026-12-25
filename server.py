@@ -930,6 +930,34 @@ def _db_conn():
             """CREATE INDEX IF NOT EXISTS idx_login_alerts_user
                 ON login_alerts(user_key, is_read, id)"""
         )
+        # Заявки на официальную синюю галочку (профиль или канал).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS verification_requests(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_key TEXT NOT NULL,
+                username TEXT DEFAULT '',
+                display_name TEXT DEFAULT '',
+                target_type TEXT DEFAULT 'profile',
+                target_name TEXT DEFAULT '',
+                category TEXT DEFAULT '',
+                link TEXT DEFAULT '',
+                comment TEXT DEFAULT '',
+                status TEXT DEFAULT 'pending',
+                reject_reason TEXT DEFAULT '',
+                reviewed_by TEXT DEFAULT '',
+                telegram_username TEXT DEFAULT '',
+                created_at REAL DEFAULT 0,
+                reviewed_at REAL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_verification_requests_user
+                ON verification_requests(user_key, id)"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_verification_requests_status
+                ON verification_requests(status, id)"""
+        )
         # Знакомства 18+: анкеты пользователей.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS dating_profiles(
@@ -6893,6 +6921,13 @@ async def api_dating_feed(request):
             except sqlite3.Error:
                 friend_code = ""
                 interests = []
+            try:
+                st = _status_for(conn, uk, "", user_key)
+                is_online = bool(st.get("is_online"))
+                online_label = str(st.get("online_label") or "был(а) давно")
+            except Exception:  # noqa: BLE001
+                is_online = False
+                online_label = "был(а) давно"
             profiles.append({
                 "user_key": uk,
                 "friend_code": friend_code,
@@ -6905,6 +6940,8 @@ async def api_dating_feed(request):
                 "bio": (r["bio"] or "").strip(),
                 "avatar_b64": (r["avatar_b64"] or ""),
                 "interests": interests,
+                "is_online": is_online,
+                "online_label": online_label,
                 "updated_at": int(r["updated_at"] or 0),
             })
         my_row = conn.execute(
@@ -7147,7 +7184,7 @@ async def api_profile_details(request):
     Тело: {
       "mood_status": "🎧 На волне",        # строка, до 60 символов
       "bio": "короткое описание",          # строка, до 400 символов
-      "interests": ["Музыка","Игры"]        # JSON-список тегов, максимум 5
+      "interests": ["Музыка","Игры"]        # JSON-список тегов, максимум 8
     }
     Сохраняет в chat_profiles.mood_status / bio / interests и в users.mood_status / bio / interests.
     Возвращает сохранённые значения.
@@ -7177,7 +7214,7 @@ async def api_profile_details(request):
             t = str(item).strip().strip("[]\"")[:40]
             if t and t not in interests_list:
                 interests_list.append(t)
-    interests_list = interests_list[:5]
+    interests_list = interests_list[:8]
     interests_json = json.dumps(interests_list, ensure_ascii=False) if interests_list else ""
 
     conn = _db_conn()
@@ -7220,7 +7257,7 @@ def _interests_from(row) -> list:
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, list):
-            return [str(x).strip() for x in parsed if str(x).strip()][:5]
+            return [str(x).strip() for x in parsed if str(x).strip()][:8]
     except Exception:
         pass
     return []
@@ -7434,6 +7471,297 @@ async def api_verification_auto_check(request):
         "verify_code": code, "url": url,
         "checked": {"code_found": code_ok, "name_found": name_ok},
         "error": hint, "message": hint,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Официальные заявки на синюю галочку (профиль / канал) и их модерация
+# ---------------------------------------------------------------------------
+def _verify_request_dict(row) -> dict:
+    """Сериализует строку таблицы verification_requests для API."""
+    status = (row["status"] or "pending").strip() or "pending"
+    label = {"approved": "Одобрено", "rejected": "Отклонено"}.get(status, "На модерации")
+    return {
+        "id": int(row["id"] or 0),
+        "user_key": row["user_key"] or "",
+        "username": (row["username"] or "").strip(),
+        "display_name": (row["display_name"] or "").strip(),
+        "target_type": (row["target_type"] or "profile").strip() or "profile",
+        "target_name": (row["target_name"] or "").strip(),
+        "category": (row["category"] or "").strip(),
+        "link": (row["link"] or "").strip(),
+        "comment": (row["comment"] or "").strip(),
+        "status": status,
+        "status_label": label,
+        "reject_reason": (row["reject_reason"] or "").strip(),
+        "reviewed_by": (row["reviewed_by"] or "").strip(),
+        "created_at": float(row["created_at"] or 0),
+        "reviewed_at": float(row["reviewed_at"] or 0),
+    }
+
+
+async def api_verify_apply(request):
+    """POST /api/verify/apply — подача официальной заявки на галочку верификации.
+
+    Тело: {
+      "target_type": "profile" | "channel",
+      "category": "Блогер / СМИ / Бренд / Публичная личность / Другое",
+      "link": "https://...",             # ссылка-подтверждение
+      "target_name": "Название канала",   # для канала
+      "comment": "Комментарий"            # необязательно
+    }
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+
+    raw_type = str(body.get("target_type") or body.get("kind") or body.get("type") or "profile").strip().lower()
+    target_type = "channel" if raw_type in ("channel", "канал", "канала", "channel_name") else "profile"
+    category = str(body.get("category") or "").strip()[:80]
+    link = str(body.get("link") or body.get("url") or "").strip()[:400]
+    target_name = str(body.get("target_name") or body.get("channel_name") or body.get("name") or "").strip()[:100]
+    comment = str(body.get("comment") or body.get("note") or body.get("description") or "").strip()[:500]
+    if not category:
+        return web.json_response({"ok": False, "error": "Укажите категорию"}, status=400)
+    if not link:
+        return web.json_response({"ok": False, "error": "Укажите ссылку-подтверждение"}, status=400)
+    if not re.match(r"^https?://", link, re.I):
+        link = "https://" + link
+    if target_type == "channel" and not target_name:
+        return web.json_response({"ok": False, "error": "Укажите название канала"}, status=400)
+
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        profile = _ensure_profile(conn, user_key)
+        username = (profile["username"] or "").strip()
+        display = (profile["display_name"] or profile["nickname"] or username or "").strip()
+        if not target_name:
+            target_name = display or username
+        with _DB_LOCK:
+            existing = conn.execute(
+                "SELECT id FROM verification_requests WHERE user_key=? AND status='pending' "
+                "ORDER BY id DESC LIMIT 1",
+                (user_key,),
+            ).fetchone()
+            now = time.time()
+            if existing:
+                conn.execute(
+                    "UPDATE verification_requests SET username=?, display_name=?, target_type=?, "
+                    "target_name=?, category=?, link=?, comment=?, created_at=? WHERE id=?",
+                    (username, display, target_type, target_name, category, link, comment,
+                     now, int(existing["id"])),
+                )
+                req_id = int(existing["id"])
+            else:
+                cur = conn.execute(
+                    "INSERT INTO verification_requests(user_key, username, display_name, target_type, "
+                    "target_name, category, link, comment, status, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,'pending',?)",
+                    (user_key, username, display, target_type, target_name, category, link, comment, now),
+                )
+                req_id = int(cur.lastrowid or 0)
+            conn.commit()
+        row = conn.execute("SELECT * FROM verification_requests WHERE id=?", (req_id,)).fetchone()
+    finally:
+        conn.close()
+    try:
+        _log_activity("verify_apply", username, display,
+                      f"Заявка на галочку #{req_id} ({target_type}: {target_name})", ref="verify")
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response({
+        "ok": True,
+        "request": _verify_request_dict(row) if row else None,
+        "status": "pending",
+        "status_label": "На модерации",
+    })
+
+
+async def api_verify_my(request):
+    """GET /api/verify/my — мои заявки на галочку и их статусы."""
+    user_key = _requester_user_key(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        rows = conn.execute(
+            "SELECT * FROM verification_requests WHERE user_key=? ORDER BY id DESC LIMIT 50",
+            (user_key,),
+        ).fetchall()
+        verified = False
+        try:
+            prow = conn.execute(
+                "SELECT is_verified FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            verified = bool(prow and prow["is_verified"])
+        except sqlite3.Error:
+            verified = False
+    finally:
+        conn.close()
+    requests = [_verify_request_dict(r) for r in rows]
+    latest = requests[0] if requests else None
+    return web.json_response({
+        "ok": True,
+        "requests": requests,
+        "latest": latest,
+        "status": latest["status"] if latest else "",
+        "status_label": latest["status_label"] if latest else "",
+        "verified": verified,
+        "is_verified": verified,
+    })
+
+
+async def api_admin_verify_list(request):
+    """GET /api/admin/verify/list — очередь заявок на галочку (только создатель)."""
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    status_filter = (request.query.get("status") or "all").strip().lower()
+    if status_filter not in ("all", "pending", "approved", "rejected"):
+        status_filter = "all"
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if status_filter == "all":
+            rows = conn.execute(
+                "SELECT * FROM verification_requests "
+                "ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, id DESC LIMIT 200"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM verification_requests WHERE status=? ORDER BY id DESC LIMIT 200",
+                (status_filter,),
+            ).fetchall()
+        pending_count = 0
+        try:
+            pr = conn.execute(
+                "SELECT COUNT(*) AS c FROM verification_requests WHERE status='pending'"
+            ).fetchone()
+            pending_count = int(pr["c"] if pr else 0)
+        except sqlite3.Error:
+            pending_count = 0
+        verified_keys = {}
+        for r in rows:
+            uk = (r["user_key"] or "").strip()
+            if uk and uk not in verified_keys:
+                try:
+                    vr = conn.execute(
+                        "SELECT is_verified FROM chat_profiles WHERE user_key=?", (uk,)
+                    ).fetchone()
+                    verified_keys[uk] = bool(vr and vr["is_verified"])
+                except sqlite3.Error:
+                    verified_keys[uk] = False
+    finally:
+        conn.close()
+    requests = []
+    for r in rows:
+        d = _verify_request_dict(r)
+        d["target_verified"] = bool(verified_keys.get(d["user_key"], False))
+        requests.append(d)
+    return web.json_response({
+        "ok": True,
+        "requests": requests,
+        "pending_count": pending_count,
+    })
+
+
+async def api_admin_verify_review(request):
+    """POST /api/admin/verify/review — модерация заявки: approve / reject (только создатель).
+
+    Тело: {"id": 12, "action": "approve" | "reject", "reason": "причина отказа"}.
+    approve — ставит is_verified=1 профилю заявителя; reject — отклоняет с причиной.
+    """
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступ запрещён"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    try:
+        req_id = int(body.get("id") or body.get("request_id") or 0)
+    except (TypeError, ValueError):
+        req_id = 0
+    if req_id <= 0:
+        return web.json_response({"ok": False, "error": "Не указан id заявки"}, status=400)
+    action = str(body.get("action") or body.get("decision") or "approve").strip().lower()
+    approve = action in ("approve", "approved", "ok", "accept", "accept", "approve_verify")
+    reject = action in ("reject", "rejected", "decline", "deny")
+    if not approve and not reject:
+        return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
+    reason = str(body.get("reason") or body.get("reject_reason") or "").strip()[:300]
+
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        row = conn.execute("SELECT * FROM verification_requests WHERE id=?", (req_id,)).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Заявка не найдена"}, status=404)
+        target_key = (row["user_key"] or "").strip()
+        username = (row["username"] or "").strip()
+        display = (row["display_name"] or "").strip()
+        now = time.time()
+        with _DB_LOCK:
+            if approve:
+                conn.execute(
+                    "UPDATE verification_requests SET status='approved', reject_reason='', "
+                    "reviewed_by='creator', reviewed_at=? WHERE id=?",
+                    (now, req_id),
+                )
+                if target_key:
+                    try:
+                        conn.execute(
+                            "UPDATE chat_profiles SET is_verified=1 WHERE user_key=?", (target_key,)
+                        )
+                    except sqlite3.Error:
+                        pass
+                    try:
+                        conn.execute("UPDATE users SET is_verified=1 WHERE user_key=?", (target_key,))
+                    except sqlite3.Error:
+                        pass
+            else:
+                conn.execute(
+                    "UPDATE verification_requests SET status='rejected', reject_reason=?, "
+                    "reviewed_by='creator', reviewed_at=? WHERE id=?",
+                    (reason, now, req_id),
+                )
+            conn.commit()
+        updated = conn.execute("SELECT * FROM verification_requests WHERE id=?", (req_id,)).fetchone()
+    finally:
+        conn.close()
+    try:
+        _log_activity(
+            "verify_approved" if approve else "verify_rejected",
+            username, display,
+            f"Заявка #{req_id}: " + ("галочка выдана" if approve else f"отклонена — {reason[:120]}"),
+            ref="verify",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response({
+        "ok": True,
+        "approved": approve,
+        "request": _verify_request_dict(updated) if updated else None,
+        "note": "Заявка одобрена, галочка выдана" if approve else "Заявка отклонена",
     })
 
 
@@ -7994,6 +8322,7 @@ _BACKUP_TABLES = (
     "support_tickets", "support_chat", "app_reviews", "chat_reports",
     "activity_logs", "referrals", "redeemed_refs", "referral_activations",
     "payments", "processed_payments", "daily_activated_referrals",
+    "verification_requests",
 )
 
 
@@ -8495,6 +8824,11 @@ def _make_app():
     # Автоматическая проверка личности (синяя галочка)
     app.router.add_post("/api/verification/auto-check", api_verification_auto_check)
     app.router.add_get("/api/verification/status", api_verification_status)
+    # Официальные заявки на галочку (профиль/канал) и очередь модерации
+    app.router.add_post("/api/verify/apply", api_verify_apply)
+    app.router.add_get("/api/verify/my", api_verify_my)
+    app.router.add_get("/api/admin/verify/list", api_admin_verify_list)
+    app.router.add_post("/api/admin/verify/review", api_admin_verify_review)
     app.router.add_get("/api/pro/status", api_pro_status)
     app.router.add_post("/api/pro/pay", api_pro_pay)
     app.router.add_get("/api/pro/payment_result", api_pro_payment_result)
