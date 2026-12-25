@@ -6912,273 +6912,6 @@ async def api_auth_reset_password(request):
     })
 
 
-# Стартовые анкеты сообщества для «Знакомства 18+»: показываются, пока реальных анкет меньше 5.
-# Аватарки — заранее сгенерированные JPEG (base64), чтобы не зависеть от внешних картинок.
-STARTER_DATING_PROFILES = [
-    {
-        "user_key": 'starter_anna',
-        "username": 'anna_smile',
-        "display_name": 'Анна',
-        "age": 23,
-        "gender": 'female',
-        "city": 'Москва',
-        "goal": 'Серьёзные отношения',
-        "bio": 'Люблю кофе, прогулки по вечернему городу и хорошие фильмы. Ищу того, с кем можно посмеяться и помолчать.',
-        "interests": ['Кофе', 'Кино', 'Путешествия', 'Музыка'],
-        "avatar_b64": (
-            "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"
-            "2Q=="
-        ),
-    },
-    {
-        "user_key": 'starter_sofia',
-        "username": 'sofia_life',
-        "display_name": 'София',
-        "age": 25,
-        "gender": 'female',
-        "city": 'Санкт-Петербург',
-        "goal": 'Общение и дружба',
-        "bio": 'Дизайнер, обожаю выставки и закаты над Невой. Расскажи, какое у тебя любимое место в городе?',
-        "interests": ['IT и ИИ', 'Музыка', 'Кино', 'Кофе'],
-        "avatar_b64": (
-            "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"
-        ),
-    },
-    {
-        "user_key": 'starter_alina',
-        "username": 'alina_sport',
-        "display_name": 'Алина',
-        "age": 21,
-        "gender": 'female',
-        "city": 'Казань',
-        "goal": 'Лёгкие отношения',
-        "bio": 'Спорт, танцы и путешествия — мои три кита. Найду с тобой общий язык, если ты не против активных выходных.',
-        "interests": ['Спорт', 'Путешествия', 'Игры', 'Музыка'],
-        "avatar_b64": (
-            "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"
-        ),
-    },
-    {
-        "user_key": 'starter_maxim',
-        "username": 'maxim_dev',
-        "display_name": 'Максим',
-        "age": 27,
-        "gender": 'male',
-        "city": 'Москва',
-        "goal": 'Серьёзные отношения',
-        "bio": 'Разработчик, по вечерам играю в настолки и готовлю пасту. Ценю спокойный юмор и честность.',
-        "interests": ['IT и ИИ', 'Игры', 'Кино', 'Авто'],
-        "avatar_b64": (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAkGBwgHBgkIBwgKCgkLDRYPDQwMDRsUFRAWIB0iIiAdHx8kKDQsJCYxJx8fLT0tMTU3Ojo6Iys/RD"
-            "84QzQ5Ojf/2wBDAQoKCg0MDRoPDxo3JR8lNzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzf/wAARCAEA"
-            "AQADASIAAhEBAxEB/8QAHAABAQACAwEBAAAAAAAAAAAAAAEGBwMEBQII/8QAQxABAAECAwIHDAkCBgMAAAAAAAECAwQFEQchBhITMXOBsRQVND"
-            "VBUXFydJGhshciMjZhYmWk4iPBFlJUgqLCM0Lh/8QAGgEBAAIDAQAAAAAAAAAAAAAAAQADBAUGAv/EAC8RAQABAgMGBQQDAAMAAAAAAAABAgME"
-            "BRESEyExQYEzNFFxsTJSoeEUYdEVkcH/2gAMAwEAAhEDEQA/APDAd850UEeQFAFBEFAPICoAFCAKgAEAtMTVMRHPI7GDt618fyU9rzM6QI4y7N"
-            "m3yduKff6XIDHWgKgAAgoIBQAAEDH1BnrgFAFBEFAPICoAFCAKgAEAoAD0MNTxbNPnne6FMTVMRHPL1IjSNI5ldyXqgBVT0ABBQQCgAAIAFAY+"
-            "Cs9cKCIKAeQFQAKEAVAAIBQAFBA5LFPGvUR+Or0HQwv/AJ6evsegpuc3ujkAK3oUEAoAACABQBQQMfUGevFAPICoAFCAKgAEAoACggFABy4bSL"
-            "1OrvvNoni101TzROr0lVzm90TwFBW9CgAAIAFAFBAAqIx9QZy0BUAChAFQAMl4J8FP8RWMRd7t7n5GqKdOS4+usemFd27Rap2650h6t26rlWzT"
-            "HFjSthfRj+sftf5r9GX6x+1/mxP+Twv3/if8X/wcR9v5j/WvFbC+jL9Y/a/zYpwmyO5kGYxhK7vLU1URXRc4nF40T+Gs+WJWWsZYvVbNFWs91V"
-            "zDXbVO1XHB5CgyWOKCAejaq49umrXXWN7jyfL7ma5nh8Daq4s3q9Jq014sc8zp+Eas7s7O+Tp4vfXXf/p/5MPE4mzamIrnSWRYw927EzRGsMLV"
-            "m30f/qn7f+R9H/6p+3/kxv5+H+78T/i/+Ff+38wwkZDwi4Md5MHbxHdnL8e5FHF5Li6bpnXnnzMeX27tF2naonWGPct1W6tmqOICvasUEACogC"
-            "gMfBWetAUIAqAAQDZWyfwHMOlp7Ja2bK2UeA5h0tPZLXZp5Wrt8svAePHdnYOO9foszb5TWOUriiPTPM5WI1b/AJORhe0/LuXyqzjqKfr4avSq"
-            "fyVbu3T3s0dXM8HRmGX4jB3Ps3rc0a+aZjdPVK/DXdzdpr9FV+3vLc0erQyvq9ars3q7V2ni126ppqifJMbpfLsdXLSAqBnWy7L+PisVmNcbrV"
-            "PJW5/NO+fdGnvbHeLwOy/vbwewtqqnS5cp5W561W/4RpHU9pyWNvb2/VV05f8ATpsJa3dmmAceHvUYixbv299FymK6dfNMaw5GJMaMmOLFdovi"
-            "fD+0R8tTXjYe0XxPh/aI+Wpr10GXeBHdocw8eRQZzBAVEAUABUDHwVnLgFQACAUABsrZR4Dj+lp7Ja2bJ2UeA4/paeyWvzTytXb5ZeA8eO7O3i"
-            "8Lr/cmTTi/9Pfs3OqLlL2ng8Oo43BTHx+Wif8AnS5vDxE3qIn1j5bu/OlqqY9Je7ExMRMTrE80q8TgZmPfLg7hbszrct08lc9NO74xpPW9t4uU"
-            "Tbrmiej3RXFdMVR1ak2hZf3FwhuXaadLeKpi7Hp5qvjGvWxhtTaVl3dWSUYuiNa8JXrPqVbp+PF9zVjqMvvb3D0+scHO463u70/3xHp8G8v76Z"
-            "3hMLMa0VV63PVjfPwh5jYGy3L9asXmVdPNpZtz8av+qzF3tzZqq6q8La3t6mlsF0c8xfcOT4zFa6Tbs1TT62m746O8wzabmHIZXYwNE/WxFfGq"
-            "j8tP/wB09zl8Na3t6mj+3RYi5u7VVTKMop4mU4Kj/Lh7cf8AGHbcOCjTB2I81unscyqudaplZTGlMMV2ieKMP7RHy1NfNg7RPFGH9oj5amvm+y"
-            "7wI7tHmHjyArOYICgAKgAAHgArPXACAUABQQDZOyjwHH9LT2S1u2Rsp8Bx/S09ktfmnlau3yy8B5iO/wAM7eHw238Fsw9SPmh7jxOGv3WzDo4+"
-            "aHN4fxqPePlvL/hVe0sR2XZjyeNxOXV1fVvU8pbj80c/vjsbJaKybHVZbmmFxtOv9G5FUxHlp8sdcat50V03KKa6JiqmqImJjywz82s7F6K46/"
-            "MMPLbu1amiejjxuGoxmDv4W7H1L1E0VeiY0aJxVivC4m7h70aXLVc0VR+MTo341TtHy/uTPu6aY0t4uiK/90bp/tPW9ZRe2bk256/+PGaWtaIr"
-            "joxVuvgvl/ezIsJhpjS5FHGuetO+e3Tqas4JZf3yz/CWKqdbdNXKXPVp3/HdHW3Qszi99NuPdXlVr6rk+w1Bw6zDu/hFiOLOtvD/ANGjq5/jq2"
-            "lnWOpy3KsVjKtP6VuZp18tXNEe/Ro6qqquqaqpmaqp1mZ8svOUWtaqrk9OBzW7pTTbjrxb5wngtno6exyuLCeC2ejp7HK09XOW2p5Qw/afOmSY"
-            "aY5+6o+Wpry1idd1zdPnbC2n+JMN7VHy1NZujy2InDR7y53MqpjET7Q9ON8awOhbu12/szu80uzbxNMx9f6ssyaZhhRXEucSmYq30zE+h9PD0A"
-            "AAKgeAAz1woACggFAAbI2U+A4/paeyWuGyNlXgOP6Wnslr8z8tV2+WZl/mI7/DOnicNfuvmHRx80PbeJw1+6+YdHHzQ5zD+NR7x8t5f8Kr2lpl"
-            "t7gDmPd/B2zRXVrcw08jV6I+z8Jj3NQsw2aZj3NnNzB11aUYqjdH56d8fDjOjzKzvMPMxzji0OAu7u/EdJ4NosV2jYCMVkE4imNbmFriuPVndP"
-            "bE9TKnXzHDRjMBicLVzXrVVHvjRzdi5u7tNfpLfXre8t1UerC9luA0s4zMKo31TFmifwjfV/19zPHj8EsFOA4O4KzVTxa5t8euJ59at+/36dT2"
-            "FmMu72/VU8YS3u7NNLB9p+Ycng8Nl9E/WvVcpXH5Y5vfM/Brl7fDLMO+PCHFXKZ1t255K36Kd3brPW8R0eCtbqxTT15uext3e3qp6cm+cJ4LZ6"
-            "Onscriwngtno6exyuUq5y6inlDD9p/iTDe1R8tTWTZu0/xJhvao+WprN0mWeXj3lzeaeYn2gBWwa4jdvjnclN65HNXPXvcaieI1c0Ym5Eb9J/G"
-            "YXumvzU+5wK87MJtS5pxNyY3aR6IfE3blU7656tz4VNIE1S6KgyGaKCAUABQQDZGyrwHH9LT2S1u2Rsq8Cx/S09ktfmflqu3yzMv8xHf4Z08Th"
-            "p918w6OPmh7bxOGn3XzDo4+aHOYfxqPePlvb/hVe0tNOfA4mvBYyxirX27NcV09U6uBXYTETGkuTiZidYb6wt+3isNaxFmdbd2iK6Z/CY1crFN"
-            "nGY915HOFrq1uYSvi/7Z3x/eOplbjr9qbVyqiejrLNyLtuK46jzuEOP72ZLi8XE6V0W5ij1p3R8Zh6LA9qGYaW8Jl1E76pm9cj8I3U/39z3hLW"
-            "9vU0vGKu7qzVU19zzrPOA65ybfGE8Fs9HT2OVxYTwWz0dPY5XFVc5dnTyhh+07xJhvao+WprNszad4kw3tUfLU1o6TLPLx7y5rNPMT7QArPa4B"
-            "UACgAKgcVNiiOfWX3FuiI04se59hmZbEACJNNM88RPU+Zs0T5NPQ5A6hwVWP8s+9x1UzTP1o0dtdNecxVLzMOk2Psq8Cx/S09ksArsxOs08/mc"
-            "ExMTpMaSpxNmMRam3ro92Lu4uRXpq/QDxOGn3XzDo4+aGmla63lOxXFW3yn0/bOuZpt0TTsc/7/QA3DUMn2e5h3Fn9FmudLeKpm1Prc9Px3dbb"
-            "DQI12Ly+MRc24q07NhhcwmxRsTTr3b+aX4VZh3yz7F4imdbcV8S36tO6Pfz9byg4TARh6pq2tezxi8fOIpinTTuArPa9vfC+C2fUp7HK0GrSzl"
-            "Gs/X+P23MZxpH0fn9Nl7TvEmG9pj5amtBWxw1jcW9jXVrMViN/c29NAFZDGAUABUAAAoBbIUEACoAFAHzXRFcaS+hNQ6tdE0TpPVL5duqmKo0l"
-            "1q6JonSeqXuJ1V1Ro+VAvIoIAFAAVAAoACoAFAAVAAACioEUC2QCoAFAAAgoIBK6Irp08vkfQgl05jSdJ5xzX6P/AGjrcKyJ1VTwAVHkBUACgA"
-            "KgAUABUAAAKKgAEAClsgFAAAgoIBQQCgAkxrEx53UqiaZmJ54d118RTpVE+d6pl4rcQK9qwFAAVAAoACoAAAUVAAIBQAAUtkABBQQCggFAAUAB"
-            "x4iNaNfNLkfN2NbdXoMcxPJ1QVYpAVAAoACoAAAUVAAIBQAFBAAI2YoIBQQCgAKAACoB81/Yq9EvpK91FXoQS6gKtUgKAAqAAAFFQACAUABQQA"
-            "KA/9k="
-        ),
-    },
-    {
-        "user_key": 'starter_artem',
-        "username": 'artem_drive',
-        "display_name": 'Артём',
-        "age": 28,
-        "gender": 'male',
-        "city": 'Екатеринбург',
-        "goal": 'Общение и дружба',
-        "bio": 'Люблю дорогу, горы и хорошую музыку в наушниках. Могу поддержать любую тему — от авто до философии.',
-        "interests": ['Авто', 'Путешествия', 'Спорт', 'Кофе'],
-        "avatar_b64": (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAkGBwgHBgkIBwgKCgkLDRYPDQwMDRsUFRAWIB0iIiAdHx8kKDQsJCYxJx8fLT0tMTU3Ojo6Iys/RD"
-            "84QzQ5Ojf/2wBDAQoKCg0MDRoPDxo3JR8lNzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzf/wAARCAEA"
-            "AQADASIAAhEBAxEB/8QAGwABAQACAwEAAAAAAAAAAAAAAAEDBAUGBwL/xAA6EAEAAQMBAwYNAgYDAAAAAAAAAQIDBBEFEiEGExQxQYEWIjJRYW"
-            "VxcpGho7HiwdEHI0JiguEVM1L/xAAbAQEBAAMBAQEAAAAAAAAAAAABAgADBQQGB//EAC0RAQACAQIDBgYDAQEAAAAAAAABAgMEEQUTIRIxUXGB"
-            "oTJBUmHR4RQVkbHw/9oADAMBAAIRAxEAPwDsSCPzp9aAhICKIgFggiiIBiCICiIIWAIohEazpHXKMuPTrVvdkKrG8snpDPRTuUxHxJJHoiGkBF"
-            "MEAkQFEQCwQQllBHDSAiiIBYIIoiAYgiAoiCFgCKIgSSS2bMbtuPTxasRMzpHXLd6m3HCLgI3NYgEiAoiAWCCEgIWMoI4gEAsEEURAMQRAURBC"
-            "wBFEQJJJQRRfdqNblMelttSz/wBtLabscdGq/eIDYkQFEQCwQQkBCwBFFlQHDSIIoiAYgiAoiCFgCKIgSSSgiiIBY+7M6XadW00qZ0qiZ7Jbrd"
-            "j7kXjqIDagQCwQQkBCwBFEBCWVBHESIBiCICiIIWAIoiBJJKCKIjm9gcn69sWrt2b/ADNFFUUxO5vb09vbHo+LlPAj1j9D8nrx6LPkrFq16T5P"
-            "Lk1uDHaa2t1j7S6gjuHgP6x+h+TR21yWr2ZgVZVGVz0UTG9Tze7pE8NeufQu2h1FKzaa9I+8Mpr9Pe0VrbrP2n8Outu3O9RE+hps+NXwmnvhop"
-            "3vTeOjOgNzUIISAhYAiiAhIgEsiA4kQkQFEQQsARRECSSUEURByXJzC6dtexamNaKZ36/ZHH9o72zHSb2isfNN7xSs2nuh33YGF0DZOPZmNK93"
-            "er96eM/t3OQHzdri1bruVdVNM1T3Pr6VilYrHdD4+9pyXm098vphy8ejKxbuPc8m5RNM977s3IvWbd2nqrpiqO+H2rpaExvWfu8hv2q7F+5ZuR"
-            "pXbqmmqPTD4oq3K4q8zsHLfC6Ntbn6Y0oyKd7/ACjhP6T3uuvlMuOcWSaeD7HBkjLii/i3onWImOqRgx7n9E9zMus7wJjadgEUAEUQEJEAkQCx"
-            "kQHFAghYAiiIEkkoIoiAWDuvIPC3Ma9m1RxuVblHsjr+f2dLopquV00URrVVMRER2y9V2di04WDYxqeq3RETPnntn4urwvD2ss3n5OZxXL2MUU"
-            "j5/wDGy4rlPldE2Jk1a6VV083T7auH21cq6Zy/y9bmNh0z5MTcrj5R+vxdfWZOXhtLj6LFzc9a+v8AjnuS+VGVsPGq18a3TzdXo3eH20cq6XyA"
-            "zNLmTh1T5URcpj0xwn9Pg7ozR5OZhrLNbi5We1fX/XActMLpWx6rtMa149W/Hs6p/fuedPYrtum7brt3I1orpmmqPPEvJM/Gqws29jV+VarmnX"
-            "z+aXO4ni2vGSPm63B829Jxz8urBrpxbVq5FdP90dbUIqmJ1idJhzazs69q7t4Y7V2K481XbD7boattgEUwQCRALBBFFlQRxEgIoiBJJKCKIgFg"
-            "gKLnOR+F0vbFFdUa0Y8c5Pt7Pnx7nojr3InC6Psqb9UaV5FW9/jHCP1nvdhfTcPxcvBHjPV8vxHNzM87d0dB5Zt7M6dtfJvxOtM17tHuxwj7PQ"
-            "9v5nQdkZN+J0q3N2j3p4R93ljycVyfDj9Xu4Pi+LJPk5DYOZ0Ha+NfmdKYr3a/dnhP3epvG3qmwMzp2yMa/M61TRu1+9HCfszheT4sfqzjGL4c"
-            "keX/AL3cg6Hy+wuaz7WZTHi36d2r3qf9afB3xw/KzC6bsS/FMa3LX82ju6/lq9+sxczDMern6DNytRWflPT/AF5igPnH1xrpxbFvI14V/FrC4n"
-            "YTWJb+uvFGnRcqt9U8PMzUZFMx43CWyLRLXNJhmRImKuMTE+xVpEEUQELGQEcUCBJJKCKIgFggKIy4mPXlZVrHt+VcrimO9hdl5C4XPbQuZdUe"
-            "LYp0p96f9at+nxc3JWni1ajLycVr+DvNi1RYs27NuNKLdMU0x6IfYPrIjbo+Omd+suL2/smvbGNbsRk8xTTXvT4m9vcOHbHncD4C+svofk7kPP"
-            "k0mHLbtXjefV6sWtz4q9mlto8odN8BPWX0Pyc9yf2TXsfFuY85PP01V78eJu7vDj2z5nKDMelw47dqkbT6sy63Plr2b23jygSYiYmJjWJUeh5X"
-            "ku2sKdn7UycbTxaK/F92eMfKWi7l/ELB0rxs6iOFUc1XPp64/X4Omvm9Ri5eWavstHm52GtxBGp6QEUTXjrD6i7cjqqnv4vhFQzbdmjIriOOk9"
-            "x0mvzUsKK3lnZhlqyK56tI9kPiq7XPXVPdwfAd5MVhyiBLkvMSgiiIBYICiIISPSuSmF0LYtnejS5e/m1d/V8tHQdj4c7Q2nj42ni11+N7scZ+"
-            "T1WIiIiIjSI6odjhWLrOSfJxeL5torijzVhzMijExL2Rc8m1RNU+nSGZ1rl3mcxsqjHpnxsivSfdjjPz0dXNk5eOb+DkafFzctaeLR8O/Vv1/w"
-            "ATw79W/X/F01HC/naj6vaPw+l/rdL9PvP5dz8O/Vv1/wAU8PPVv1/xdMD/ADtR9XtH4P8AWaX6Pefy9f2fl0Z2FYyrcaU3aIq0110ntjubDqvI"
-            "DN53Z97EqnxrFetMf21f71+LtTuYMnMxxZ81qcXJzWp4OO5Q4P8AyGx8mxEa17u9R70cY/bveTvaXlXKfB6BtrItRGluqrnKPZPH5cY7ng4jj7"
-            "rx5OtwbN8WKfP8uKBHMd8QQkBFEQCwQCXNRbpjr1ld2mOyFlHgiIeDeQBTEmInriJfE26Z7NH2h2MbsVVr/wAz8WOqJp64bKdY7KotLVGWu3rx"
-            "p+DDMTE6T1jbZsid3cOQGFrVkZ1cdX8qifnP6O5vG0dPT6+MOOKRX3/Tl6nhk58k3m/t+3srznltmdJ21VapnWjHpiiPb1z99O5wCDU66c9Ox2"
-            "dvVs0nDY0+Ttzbf0/YgPC6YgKLnORub0TbtqmqdKL8Taq9s9XziHpjxZHu02snDTs7bubrOGxqcnbi23p+3tTp/wDEPB38bHzqI426ubr9k9Xz"
-            "+7oqNmXWxlpNJr7/AKa9NwqcGWMkX7vt+xBHhdgBFEQCwQCRBJUXOgPA54ghYAhIgKI+aqYqjiqHYteumaZ0l8tmqIqjSWvXTNM6Sma7NlZ3fK"
-            "AxYgKIghYAiiIISAiiIBYIBIgkqJKAoueQRz3OAQkQFEQQsAQkfNdO9Hp7H0itjDVnhPFGW9T/AFR3sSNtm6J3EEJARREEJARREAsEAkQSVElA"
-            "URBCxzwI57niAoiCFgCEgIoiASkxrEx52tMbszE9jaa9+PGifOyYXTvYwQNgghICKIgFggEiCSokoCiIIWAIS55AeBzxBCwBCQEURAJAQsGK/w"
-            "AaNfNLI+bka0SdlR3tZBEtwCKIgFggEiCSokoCiIIWAISICi55BHPc4BCQEURAJAQsEBRHzX5FXsV83J8Sr2Ew1QRLeIBYIBIgkqJKAoiCFgCE"
-            "iAoiSShL/9k="
-        ),
-    },
-]
-STARTER_DATING_KEYS = frozenset(p["user_key"] for p in STARTER_DATING_PROFILES)
-
-
-def _ensure_starter_dating_profiles(conn):
-    """Гарантирует наличие стартовых анкет сообщества в dating_profiles (is_active=1)."""
-    now = int(time.time())
-    for p in STARTER_DATING_PROFILES:
-        try:
-            conn.execute(
-                "INSERT INTO dating_profiles(user_key,username,display_name,age,gender,city,goal,bio,"
-                "avatar_b64,interests,is_active,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?) "
-                "ON CONFLICT(user_key) DO UPDATE SET username=excluded.username, "
-                "display_name=excluded.display_name, age=excluded.age, gender=excluded.gender, "
-                "city=excluded.city, goal=excluded.goal, bio=excluded.bio, "
-                "avatar_b64=excluded.avatar_b64, interests=excluded.interests, is_active=1",
-                (p["user_key"], p["username"], p["display_name"], p["age"], p["gender"], p["city"],
-                 p["goal"], p["bio"], p["avatar_b64"], json.dumps(p["interests"], ensure_ascii=False), now),
-            )
-        except sqlite3.Error:
-            pass
-
-
 async def api_dating_profile(request):
     """POST /api/dating/profile — сохранить/обновить анкету «Знакомства 18+»."""
     try:
@@ -7268,7 +7001,10 @@ async def api_dating_profile(request):
 
 
 async def api_dating_feed(request):
-    """GET /api/dating/feed — анкеты 18+ с фильтрами gender и city, без дублей и себя."""
+    """GET /api/dating/feed — ТОЛЬКО реальные анкеты 18+, сохранённые через POST /api/dating/profile.
+
+    Никаких стартовых/демо-анкет: лента пуста, пока живые пользователи сами не заполнят анкеты.
+    """
     user_key = _requester_user_key(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
@@ -7280,12 +7016,23 @@ async def api_dating_feed(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
+        # Разовая очистка: удаляем ранее автоматически добавленные стартовые анкеты,
+        # чтобы в ленте остались только реальные пользователи.
+        try:
+            conn.execute(
+                "DELETE FROM dating_profiles WHERE user_key IN "
+                "('starter_anna','starter_sofia','starter_alina','starter_maxim','starter_artem')"
+            )
+            conn.execute("DELETE FROM dating_likes WHERE target_key LIKE 'starter_%'")
+            conn.commit()
+        except sqlite3.Error:
+            pass
         if city_filter == "my":
             row = conn.execute(
                 "SELECT city FROM dating_profiles WHERE user_key=?", (user_key,)
             ).fetchone()
             city_filter = str((row["city"] if row else "") or "").strip().lower()
-        where = ["is_active=1", "age >= 18", "user_key != ?"]
+        where = ["is_active=1", "age >= 18", "user_key != ?", "user_key NOT LIKE 'starter_%'"]
         args = [user_key]
         if gender_filter in ("female", "male"):
             where.append("gender=?")
@@ -7334,26 +7081,21 @@ async def api_dating_feed(request):
             except sqlite3.Error:
                 friend_code = ""
                 interests = []
-            # Интересы анкеты (в dating_profiles.interests) важнее профиля — для стартовых анкет
-            # и для пользователей, сохранивших анкету с интересами.
+            # Интересы анкеты (в dating_profiles.interests) важнее профиля — для
+            # пользователей, сохранивших анкету с интересами.
             try:
                 own_interests = _interests_from(r) if "interests" in r.keys() else []
                 if own_interests:
                     interests = own_interests
             except Exception:  # noqa: BLE001
                 pass
-            is_starter = uk in STARTER_DATING_KEYS
-            if is_starter:
-                is_online = True
-                online_label = "В сети"
-            else:
-                try:
-                    st = _status_for(conn, uk, "", user_key)
-                    is_online = bool(st.get("is_online"))
-                    online_label = str(st.get("online_label") or "был(а) давно")
-                except Exception:  # noqa: BLE001
-                    is_online = False
-                    online_label = "был(а) давно"
+            try:
+                st = _status_for(conn, uk, "", user_key)
+                is_online = bool(st.get("is_online"))
+                online_label = str(st.get("online_label") or "был(а) давно")
+            except Exception:  # noqa: BLE001
+                is_online = False
+                online_label = "был(а) давно"
             profiles.append({
                 "user_key": uk,
                 "friend_code": friend_code,
@@ -7370,60 +7112,6 @@ async def api_dating_feed(request):
                 "online_label": online_label,
                 "updated_at": int(r["updated_at"] or 0),
             })
-        # Стартовые анкеты сообщества: если реальных анкет в dating_profiles меньше 5,
-        # автоматически добавляем 5 красивых стартовых анкет (сохраняем их в БД и показываем).
-        try:
-            real_count_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM dating_profiles WHERE is_active=1 AND age >= 18 AND user_key != ? "
-                "AND user_key NOT IN (" + ",".join("?" for _ in STARTER_DATING_KEYS) + ")",
-                (user_key, *tuple(STARTER_DATING_KEYS)),
-            ).fetchone()
-            real_count = int(real_count_row["c"] or 0) if real_count_row else 0
-        except sqlite3.Error:
-            real_count = 0
-        if real_count < 5:
-            _ensure_starter_dating_profiles(conn)
-            try:
-                conn.commit()
-            except sqlite3.Error:
-                pass
-            for sp in STARTER_DATING_PROFILES:
-                if len([p for p in profiles if p["user_key"] in STARTER_DATING_KEYS]) >= 5:
-                    break
-                suk = sp["user_key"]
-                if suk == user_key or suk in seen:
-                    continue
-                # Те же фильтры, что и для реальных анкет.
-                if gender_filter in ("female", "male") and sp["gender"] != gender_filter:
-                    continue
-                if gender_filter in ("girls", "девушки", "f") and sp["gender"] != "female":
-                    continue
-                if gender_filter in ("boys", "парни", "m") and sp["gender"] != "male":
-                    continue
-                if city_filter and city_filter not in sp["city"].lower():
-                    continue
-                if age_min_raw.isdigit() and sp["age"] < max(18, int(age_min_raw)):
-                    continue
-                if age_max_raw.isdigit() and sp["age"] > min(120, int(age_max_raw)):
-                    continue
-                seen.add(suk)
-                profiles.append({
-                    "user_key": suk,
-                    "friend_code": "",
-                    "username": sp["username"],
-                    "display_name": sp["display_name"],
-                    "age": sp["age"],
-                    "gender": sp["gender"],
-                    "city": sp["city"],
-                    "goal": sp["goal"],
-                    "bio": sp["bio"],
-                    "avatar_b64": sp["avatar_b64"],
-                    "interests": list(sp["interests"]),
-                    "is_online": True,
-                    "online_label": "В сети",
-                    "updated_at": int(time.time()),
-                    "starter": True,
-                })
         my_row = conn.execute(
             "SELECT * FROM dating_profiles WHERE user_key=?", (user_key,)
         ).fetchone()
