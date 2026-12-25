@@ -3322,9 +3322,13 @@ def _touch_presence(user_key, ts=None, force=False):
 
 
 def _presence_touch_from_request(request):
-    """Обновляет last_seen_ts при любом запросе пользователя к API."""
+    """Обновляет last_seen_ts только при явном foreground-пинге приложения.
+
+    Фоновый опрос уведомлений (личные диалоги, поддержка и т.п.) не должен
+    держать пользователя вечно «в сети».
+    """
     try:
-        if not request.path.startswith("/api/"):
+        if request.path not in ("/api/presence/ping", "/api/chat/ping"):
             return
         token = _session_token_from_request(request)
         uk = _session_user_key(token) if token else ""
@@ -4064,7 +4068,7 @@ def _support_is_owner(request, username: str = "") -> bool:
         pass
     u = (username or "").strip().lower()
     if u:
-        if u in CREATOR_USERNAMES or u.startswith("rod") or u.startswith("rid"):
+        if u in CREATOR_USERNAMES:
             return True
     owner_key = (request.headers.get("X-Owner-Key") or "").strip()
     if owner_key and OWNER_KEY and hmac.compare_digest(owner_key, OWNER_KEY):
@@ -5463,35 +5467,28 @@ async def api_chat_search(request):
     rows = []
     select_cols = ("user_key,nickname,username,display_name,friend_code,is_verified,"
                    "last_seen_ts,last_seen_at,updated_at,created")
-    if q:
-        code = _norm_friend_code(q)
-        like = f"%{_norm_search(q)}%"
-        if code:
-            rows = conn.execute(
-                "SELECT " + select_cols + " FROM chat_profiles "
-                "WHERE friend_code=? ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
-                (code,),
-            ).fetchall()
-        elif like != "%%":
-            rows = conn.execute(
-                "SELECT " + select_cols + " FROM chat_profiles "
-                "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
-                "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? "
-                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80",
-                (like, like, like, like),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT " + select_cols + " FROM chat_profiles "
-                "WHERE username IS NOT NULL AND TRIM(username) != '' "
-                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80"
-            ).fetchall()
-    else:
+    # Людей показываем только по поисковому запросу, а не всем списком сразу.
+    if not q:
+        conn.close()
+        return web.json_response({"ok": True, "people": []})
+    code = _norm_friend_code(q)
+    like = f"%{_norm_search(q)}%"
+    if code:
         rows = conn.execute(
             "SELECT " + select_cols + " FROM chat_profiles "
-            "WHERE username IS NOT NULL AND TRIM(username) != '' "
-            "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80"
+            "WHERE friend_code=? ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
+            (code,),
         ).fetchall()
+    elif like != "%%":
+        rows = conn.execute(
+            "SELECT " + select_cols + " FROM chat_profiles "
+            "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
+            "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? "
+            "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80",
+            (like, like, like, like),
+        ).fetchall()
+    else:
+        rows = []
     rows = _dedup_people_rows(rows)
     status_map = {}
     for r in rows:
@@ -5587,13 +5584,9 @@ async def api_dm_post(request):
         return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
     if not text and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
-    # Обязательное E2EE: сервер принимает личные сообщения только как шифротекст
-    # "e2ee:v1:..." / "e2ee:v2:..." — открытый текст не принимается и в БД не сохраняется.
-    if text and not text.startswith(("e2ee:v1:", "e2ee:v2:")):
-        return web.json_response(
-            {"ok": False, "error": "Личные сообщения должны быть зашифрованы E2EE на устройстве"},
-            status=400,
-        )
+    # Если у собеседника ещё нет E2EE-ключа, клиент присылает обычный текст:
+    # _send_msg шифрует его при хранении (AES-256-GCM) и отдаёт расшифрованным.
+    # Сообщения с префиксом e2ee:v1:/e2ee:v2: хранятся как есть (сквозное шифрование).
     if len(text) > 20000:
         return web.json_response({"ok": False, "error": "Слишком длинное сообщение"}, status=400)
     if attachment_type != "text" and not attachment_b64:
@@ -6275,7 +6268,7 @@ async def api_presence_offline(request):
         user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не удалось распознать пользователя"}, status=400)
-    off_ts = time.time() - 40
+    off_ts = time.time() - 65
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
@@ -6713,12 +6706,25 @@ def _channel_out(r, conn):
 
 
 async def api_channels_get(request):
-    """Список всех пользовательских каналов + записи о них."""
+    """Пользовательские каналы: свои — без запроса, остальные — только через поиск ?q=..."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    q = (request.query.get("q") or "").strip().lower()
     conn = _db_conn()
     try:
-        rows = conn.execute(
-            "SELECT id,owner_key,title,description,created_at FROM channels ORDER BY id DESC LIMIT 50"
-        ).fetchall()
+        if q:
+            like = f"%{q}%"
+            rows = conn.execute(
+                "SELECT id,owner_key,title,description,created_at FROM channels "
+                "WHERE LOWER(title) LIKE ? OR LOWER(description) LIKE ? "
+                "ORDER BY id DESC LIMIT 50",
+                (like, like),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id,owner_key,title,description,created_at FROM channels "
+                "WHERE owner_key=? ORDER BY id DESC LIMIT 50",
+                (user_key,),
+            ).fetchall()
         out = [_channel_out(r, conn) for r in rows]
     finally:
         conn.close()
@@ -8849,10 +8855,10 @@ def _is_creator_profile_row(row) -> bool:
     if not row:
         return False
     uname = (row["username"] or "").strip().lower()
-    if uname and (uname in CREATOR_USERNAMES or uname.startswith("rod") or uname.startswith("rid")):
+    if uname and uname in CREATOR_USERNAMES:
         return True
     dname = _norm_person_name(row["display_name"] or row["nickname"] or "")
-    return dname in ("родион", "родя", "rodion", "rod") or "родион" in dname or "родя" in dname
+    return dname in ("родион", "родя", "rodion", "rod")
 
 
 def _admin_authorized(request) -> bool:
@@ -9144,7 +9150,7 @@ async def api_room_members(request):
         creator_keys = set()
         for r in rows:
             uname = (r["username"] or "").strip().lower()
-            if uname in CREATOR_USERNAMES or uname.startswith("rod") or uname.startswith("rid"):
+            if uname in CREATOR_USERNAMES:
                 creator_keys.add(r["user_key"])
         members = []
         online_count = 0
