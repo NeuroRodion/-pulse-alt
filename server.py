@@ -682,6 +682,50 @@ def _run_migrations(conn):
         )
     except sqlite3.Error:
         pass
+    # Синяя галочка остаётся только у создателя и одобренных заявок
+    # verification_requests (status='approved'); у обычных пользователей — 0.
+    try:
+        keep_keys = set()
+        for row in conn.execute(
+            "SELECT user_key, username, display_name, nickname FROM chat_profiles"
+        ).fetchall():
+            uk = (row["user_key"] or "").strip()
+            if uk and _is_creator_profile_row(row):
+                keep_keys.add(uk)
+        try:
+            has_vr = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verification_requests'"
+            ).fetchone() is not None
+            if has_vr:
+                for row in conn.execute(
+                    "SELECT user_key FROM verification_requests WHERE status='approved'"
+                ).fetchall():
+                    uk = (row["user_key"] or "").strip()
+                    if uk:
+                        keep_keys.add(uk)
+        except sqlite3.Error:
+            pass
+        if keep_keys:
+            ph = ",".join("?" for _ in keep_keys)
+            args = tuple(keep_keys)
+            conn.execute(f"UPDATE chat_profiles SET is_verified=0 WHERE user_key NOT IN ({ph})", args)
+            try:
+                conn.execute(f"UPDATE users SET is_verified=0 WHERE user_key NOT IN ({ph})", args)
+            except sqlite3.Error:
+                pass
+            conn.execute(f"UPDATE chat_profiles SET is_verified=1 WHERE user_key IN ({ph})", args)
+            try:
+                conn.execute(f"UPDATE users SET is_verified=1 WHERE user_key IN ({ph})", args)
+            except sqlite3.Error:
+                pass
+        else:
+            conn.execute("UPDATE chat_profiles SET is_verified=0")
+            try:
+                conn.execute("UPDATE users SET is_verified=0")
+            except sqlite3.Error:
+                pass
+    except sqlite3.Error:
+        pass
     # Полная очистка технических пустых записей (Пользователь-UEST / guest / без username).
     try:
         _cleanup_technical_records(conn)
@@ -5114,7 +5158,8 @@ async def api_auth_quick(request):
                 _ensure_user(conn, user_key, display_name)
                 conn.execute(
                     "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
-                    "password_hash=?, password_salt=?, is_banned=0, is_pro=is_pro "
+                    "password_hash=?, password_salt=?, is_banned=0, is_verified=0, verify_code='', "
+                    "is_pro=is_pro "
                     "WHERE user_key=?",
                     (username, display_name, display_name, username, p_hash, salt, user_key),
                 )
@@ -5459,8 +5504,47 @@ async def api_chat_people(request):
     return web.json_response({"ok": True, "people": out})
 
 
+OFFICIAL_CHANNEL_TITLE = "АльтСвязь · Новости"
+OFFICIAL_CHANNEL_QUERY_MARKERS = ("альтсвяз", "новост", "altsvyaz")
+
+
+def _is_official_channel_query(q: str) -> bool:
+    """Запрос относится к официальному каналу «АльтСвязь · Новости»."""
+    norm = re.sub(r"[\s@]+", "", (q or "").strip().lower().replace("ё", "е"))
+    if not norm:
+        return False
+    return any(marker in norm for marker in OFFICIAL_CHANNEL_QUERY_MARKERS)
+
+
+def _official_channel_info(conn, user_key: str) -> dict:
+    """Официальный канал: подписан ли текущий пользователь и число подписчиков."""
+    subscribed = False
+    subscribers = 0
+    try:
+        if user_key and user_key != "guest":
+            subscribed = conn.execute(
+                "SELECT 1 FROM channel_subscribers WHERE channel_id=0 AND user_key=? LIMIT 1",
+                (user_key,),
+            ).fetchone() is not None
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM channel_subscribers WHERE channel_id=0"
+        ).fetchone()
+        subscribers = int(row["c"] or 0) if row else 0
+    except sqlite3.Error:
+        pass
+    return {
+        "id": "official",
+        "title": OFFICIAL_CHANNEL_TITLE,
+        "subtitle": "Официальный канал обновлений",
+        "verified": True,
+        "is_verified": True,
+        "subscribed": subscribed,
+        "subscribers": subscribers,
+    }
+
+
 async def api_chat_search(request):
-    """Поиск людей по имени или @username (с аватарами)."""
+    """Поиск людей по имени или @username (с аватарами) + официальный канал."""
     user_key = _user_key(request)
     q = (request.query.get("q") or "").strip()
     conn = _db_conn()
@@ -5470,7 +5554,8 @@ async def api_chat_search(request):
     # Людей показываем только по поисковому запросу, а не всем списком сразу.
     if not q:
         conn.close()
-        return web.json_response({"ok": True, "people": []})
+        return web.json_response({"ok": True, "people": [], "channel": None})
+    channel_info = _official_channel_info(conn, user_key) if _is_official_channel_query(q) else None
     code = _norm_friend_code(q)
     like = f"%{_norm_search(q)}%"
     if code:
@@ -5519,7 +5604,7 @@ async def api_chat_search(request):
             "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
         })
     conn.close()
-    return web.json_response({"ok": True, "people": out})
+    return web.json_response({"ok": True, "people": out, "channel": channel_info})
 
 
 async def api_friends_list(request):
@@ -7966,15 +8051,40 @@ async def api_verification_auto_check(request):
             name_ok = True
 
     if code_ok and name_ok:
+        # Синяя галочка выдаётся только создателю или после одобрения
+        # официальной заявки в verification_requests (status='approved').
+        approved = False
         conn = _db_conn()
-        with _DB_LOCK:
-            conn.execute("UPDATE chat_profiles SET is_verified=1 WHERE user_key=?", (user_key,))
-            try:
-                conn.execute("UPDATE users SET is_verified=1 WHERE user_key=?", (user_key,))
-            except sqlite3.Error:
-                pass
-            conn.commit()
-        conn.close()
+        try:
+            if username in CREATOR_USERNAMES:
+                approved = True
+            else:
+                try:
+                    approved = conn.execute(
+                        "SELECT 1 FROM verification_requests "
+                        "WHERE user_key=? AND status='approved' LIMIT 1",
+                        (user_key,),
+                    ).fetchone() is not None
+                except sqlite3.Error:
+                    approved = False
+            if approved:
+                with _DB_LOCK:
+                    conn.execute("UPDATE chat_profiles SET is_verified=1 WHERE user_key=?", (user_key,))
+                    try:
+                        conn.execute("UPDATE users SET is_verified=1 WHERE user_key=?", (user_key,))
+                    except sqlite3.Error:
+                        pass
+                    conn.commit()
+        finally:
+            conn.close()
+        if not approved:
+            return web.json_response({
+                "ok": True, "verified": False, "is_verified": False,
+                "verify_code": code, "url": url,
+                "checked": {"code_found": True, "name_found": True},
+                "error": "Личность проверена, но синяя галочка выдаётся только после одобрения заявки модератором",
+                "message": "Личность проверена, но синяя галочка выдаётся только после одобрения заявки модератором",
+            })
         _log_activity("verified", username, display,
                       f"Автоподтверждение по ссылке {url[:120]}", ip_hash=ip_hash, ref="verify")
         return web.json_response({
@@ -9243,6 +9353,22 @@ async def api_channel_subscribe(request):
     })
 
 
+async def api_channel_status(request):
+    """GET /api/channel/status — подписан ли пользователь на «АльтСвязь · Новости»."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    try:
+        info = _official_channel_info(conn, user_key)
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "subscribed": bool(info["subscribed"]),
+        "subscribers": int(info["subscribers"]),
+        "channel": info,
+    })
+
+
 async def api_stories_get(request):
     """Список активных историй (24ч), непросроченные, от новых к старым."""
     user_key, _fp, _ip = _resolve_identity(request)
@@ -9485,6 +9611,7 @@ def _make_app():
     app.router.add_post("/api/channel/posts", api_channel_posts_post)
     # Самостоятельная подписка на канал «АльтСвязь · Новости» (без ручного добавления)
     app.router.add_post("/api/channel/subscribe", api_channel_subscribe)
+    app.router.add_get("/api/channel/status", api_channel_status)
     # Онлайн-статусы и пользовательские каналы
     app.router.add_post("/api/chat/ping", api_chat_ping)
     app.router.add_post("/api/chat/offline", api_chat_offline)
