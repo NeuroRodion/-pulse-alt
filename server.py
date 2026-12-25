@@ -7023,6 +7023,8 @@ async def api_me(request):
         dm_privacy = _dm_privacy_for(conn, user_key)
         notify_new_logins = _notify_new_logins_for(conn, user_key)
         recovery_code = _ensure_recovery_code(conn, user_key)
+        is_pro = _profile_pro_active(conn, user_key)
+        is_creator = _is_creator_user_key(conn, user_key)
         try:
             alert_rows = conn.execute(
                 "SELECT id, device, os, ip, city, created_at FROM login_alerts "
@@ -7057,6 +7059,8 @@ async def api_me(request):
         "notify_new_logins": notify_new_logins,
         "recovery_code": recovery_code,
         "login_alerts": login_alerts,
+        "is_pro": is_pro,
+        "is_creator": is_creator,
         **vfields,
         "profile": {
             "user_key": user_key,
@@ -7071,6 +7075,8 @@ async def api_me(request):
             "dm_privacy": dm_privacy,
             "notify_new_logins": notify_new_logins,
             "recovery_code": recovery_code,
+            "is_pro": is_pro,
+            "is_creator": is_creator,
             **vfields,
         },
     })
@@ -7812,6 +7818,11 @@ async def api_user_profile(request):
         interests = _interests_from(row)
         av = _avatar_b64_for(conn, row["user_key"])
         avatar_url = ("data:image/jpeg;base64," + av) if av else ""
+        # Реальный статус присутствия: «● в сети» или точное время последнего визита.
+        try:
+            st = _status_for(conn, row["user_key"], "", user_key)
+        except Exception:  # noqa: BLE001
+            st = {"is_online": False, "online_label": "", "last_seen_at": 0, "last_seen_ts": 0}
     finally:
         conn.close()
     return web.json_response({
@@ -7827,6 +7838,10 @@ async def api_user_profile(request):
         "avatar": av,
         "avatar_b64": av,
         "avatar_url": avatar_url,
+        "is_online": bool(st.get("is_online", False)),
+        "online_label": st.get("online_label", "") or "",
+        "last_seen_at": int(st.get("last_seen_at", 0) or 0),
+        "last_seen_ts": float(st.get("last_seen_ts", 0) or 0),
     })
 
 
@@ -9107,13 +9122,25 @@ async def api_room_members(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        rows = conn.execute(
-            "SELECT user_key, username, display_name, nickname, friend_code, is_verified "
-            "FROM chat_profiles WHERE user_key IS NOT NULL AND user_key != '' "
-            "ORDER BY COALESCE(NULLIF(display_name,''), NULLIF(nickname,''), username, '') COLLATE NOCASE"
-        ).fetchall()
+        requester_is_creator = _is_creator_user_key(conn, requester_key)
+        if room_key == "channel":
+            # «АльтСвязь · Новости»: только реальные подписчики, которые подписались
+            # сами через POST /api/channel/subscribe. Ручного добавления людей в канал нет.
+            rows = conn.execute(
+                "SELECT p.user_key, p.username, p.display_name, p.nickname, p.friend_code, p.is_verified "
+                "FROM channel_subscribers cs JOIN chat_profiles p ON p.user_key = cs.user_key "
+                "WHERE cs.channel_id = 0 ORDER BY cs.rowid ASC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT user_key, username, display_name, nickname, friend_code, is_verified "
+                "FROM chat_profiles WHERE user_key IS NOT NULL AND user_key != '' "
+                "ORDER BY COALESCE(NULLIF(display_name,''), NULLIF(nickname,''), username, '') COLLATE NOCASE"
+            ).fetchall()
         # Скрытие личного аккаунта создателя из канала «АльтСвязь · Новости»:
         # официальный канал публикуется только под своей фирменной подписью.
+        # Создатель в своей вкладке «Подписчики» видит всех реальных подписчиков,
+        # включая себя; остальным его личный профиль в списке не показывается.
         creator_keys = set()
         for r in rows:
             uname = (r["username"] or "").strip().lower()
@@ -9123,7 +9150,7 @@ async def api_room_members(request):
         online_count = 0
         for r in rows:
             uk = r["user_key"]
-            if room_key == "channel" and uk in creator_keys:
+            if room_key == "channel" and uk in creator_keys and not requester_is_creator:
                 continue
             try:
                 st = _status_for(conn, uk, "", requester_key)
@@ -9158,6 +9185,55 @@ async def api_room_members(request):
         "total_count": total_count,
         "online_count": online_count,
         "members": members[:500],
+    })
+
+
+async def api_channel_subscribe(request):
+    """POST /api/channel/subscribe — самостоятельная подписка на официальный канал.
+
+    Пользователи подписываются на «АльтСвязь · Новости» исключительно сами;
+    ручного добавления людей в канал нет. Подписчики хранятся в таблице
+    channel_subscribers (channel_id=0 — официальный канал).
+    Тело: {} — подписаться, {"unsubscribe": true} — отписаться.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не удалось распознать устройство"}, status=400)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    unsubscribe = bool(body.get("unsubscribe")) if isinstance(body, dict) else False
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if unsubscribe:
+            conn.execute(
+                "DELETE FROM channel_subscribers WHERE channel_id=0 AND user_key=?",
+                (user_key,),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO channel_subscribers(channel_id, user_key) VALUES(0, ?)",
+                (user_key,),
+            )
+        conn.commit()
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM channel_subscribers WHERE channel_id=0"
+        ).fetchone()["c"]
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "subscribed": not unsubscribe,
+        "subscribers": int(total or 0),
     })
 
 
@@ -9401,6 +9477,8 @@ def _make_app():
     # Официальный канал «СфераЧат · Новости»
     app.router.add_get("/api/channel/posts", api_channel_posts_get)
     app.router.add_post("/api/channel/posts", api_channel_posts_post)
+    # Самостоятельная подписка на канал «АльтСвязь · Новости» (без ручного добавления)
+    app.router.add_post("/api/channel/subscribe", api_channel_subscribe)
     # Онлайн-статусы и пользовательские каналы
     app.router.add_post("/api/chat/ping", api_chat_ping)
     app.router.add_post("/api/chat/offline", api_chat_offline)
