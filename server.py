@@ -441,6 +441,7 @@ _MIGRATION_COLUMNS = {
     # Публичный ключ устройства для сквозного шифрования личных переписок (E2EE).
     "users": [
         ("public_key", "TEXT DEFAULT ''"),
+        ("encrypted_key_backup", "TEXT DEFAULT ''"),
     ],
     "support_chat": [
         ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
@@ -540,6 +541,7 @@ _MIGRATION_COLUMNS = {
     ],
     "users": [
         ("public_key", "TEXT DEFAULT ''"),
+        ("encrypted_key_backup", "TEXT DEFAULT ''"),
         ("user_key", "TEXT"),
         ("nickname", "TEXT"),
         ("daily_requests", "INTEGER NOT NULL DEFAULT 0"),
@@ -1270,6 +1272,10 @@ def _db_conn():
         _run_migrations(conn)
         try:
             conn.execute("ALTER TABLE users ADD COLUMN public_key TEXT DEFAULT ''")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN encrypted_key_backup TEXT DEFAULT ''")
         except sqlite3.Error:
             pass
         conn.commit()
@@ -3188,7 +3194,7 @@ def _grant_package(user_key, pkg):
 # Чат и Друзья
 # ---------------------------------------------------------------------------
 _typing_state = {}  # user_key -> (chat_key, timestamp)
-_TYPING_TTL_SEC = 5.0
+_TYPING_TTL_SEC = 4.0
 
 
 def _typing_set(user_key, chat_key):
@@ -3212,19 +3218,28 @@ def _typing_active(user_key, chat_key):
     return ck == (chat_key or "")
 
 
-ONLINE_WINDOW_SEC = 45
+ONLINE_WINDOW_SEC = 60
 _PRESENCE_TOUCH = {}
 _SESSION_CACHE = {}
 _GEO_CACHE = {}
+
+
+def _plural_ru(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
 
 
 def _is_online(last_seen_at, stealth):
     try:
         if int(stealth or 0):
             return False
-        if int(last_seen_at or 0) <= 0:
+        if float(last_seen_at or 0) <= 0:
             return False
-        return (time.time() - int(last_seen_at)) <= ONLINE_WINDOW_SEC
+        return (time.time() - float(last_seen_at)) <= ONLINE_WINDOW_SEC
     except Exception:
         return False
 
@@ -3232,11 +3247,12 @@ def _is_online(last_seen_at, stealth):
 def _online_label_for(last_seen_ts, stealth=False):
     """Возвращает (is_online, online_label, ts) по last_seen_ts.
 
-    diff = max(0, time.time() - last_seen_ts):
-      * < 35 сек          -> «в сети»
+    is_online = (now - last_seen_ts <= 60).
+    Текст статуса:
+      * <= 60 сек         -> «в сети»
       * < 2 мин           -> «был(а) только что»
-      * < 60 мин          -> «был(а) N мин. назад»
-      * < 24 ч            -> «был(а) в HH:MM»
+      * < 60 мин          -> «был(а) N минут назад»
+      * < 24 ч            -> «был(а) N часов назад» / «был(а) в HH:MM»
       * < 48 ч            -> «был(а) вчера в HH:MM»
       * иначе             -> «был(а) недавно»
     """
@@ -3249,7 +3265,7 @@ def _online_label_for(last_seen_ts, stealth=False):
         return False, "был(а) недавно", ts
     diff = max(0.0, now - ts)
     hidden = bool(int(stealth or 0))
-    if diff < 35 and not hidden:
+    if diff <= ONLINE_WINDOW_SEC and not hidden:
         return True, "в сети", ts
     if hidden:
         return False, "был(а) недавно", ts
@@ -3257,11 +3273,14 @@ def _online_label_for(last_seen_ts, stealth=False):
         return False, "был(а) только что", ts
     if diff < 3600:
         minutes = max(1, int(diff // 60))
-        return False, f"был(а) {minutes} мин. назад", ts
+        word = _plural_ru(minutes, "минуту", "минуты", "минут")
+        return False, f"был(а) {minutes} {word} назад", ts
+    if diff < 24 * 3600:
+        hours = int(diff // 3600)
+        word = _plural_ru(hours, "час", "часа", "часов")
+        return False, f"был(а) {hours} {word} назад", ts
     try:
         dt = datetime.fromtimestamp(ts)
-        if diff < 24 * 3600:
-            return False, "был(а) в " + dt.strftime("%H:%M"), ts
         if diff < 48 * 3600:
             return False, "был(а) вчера в " + dt.strftime("%H:%M"), ts
     except Exception:
@@ -3459,6 +3478,38 @@ def _public_key_for(conn, user_key):
     if not row or not row["public_key"]:
         return ""
     return str(row["public_key"]).strip()
+
+
+def _encrypted_key_backup_for(conn, user_key):
+    """Зашифрованный мастер-ключом из пароля бэкап приватного ключа E2EE (или '')."""
+    try:
+        row = conn.execute(
+            "SELECT encrypted_key_backup FROM users WHERE user_key=?", (user_key,)
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not row or not row["encrypted_key_backup"]:
+        return ""
+    return str(row["encrypted_key_backup"]).strip()
+
+
+def _save_encrypted_key_backup(conn, user_key, value):
+    """Сохраняет бэкап приватного ключа E2EE (PBKDF2-SHA256 -> AES-256-GCM) в users."""
+    val = (value or "").strip()
+    if not val or len(val) > 4096 or user_key in ("", "guest"):
+        return False
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO users(user_key, created) VALUES(?,?)",
+            (user_key, datetime.now().isoformat()),
+        )
+        conn.execute(
+            "UPDATE users SET encrypted_key_backup=? WHERE user_key=?", (val, user_key)
+        )
+        conn.commit()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _public_keys_map(conn, user_keys):
@@ -4843,14 +4894,18 @@ async def api_auth_register(request):
 
     salt = _gen_password_salt()
     p_hash = _hash_password(password, salt)
+    key_backup_in = (body.get("encrypted_key_backup") or "").strip()
     with _DB_LOCK:
         _ensure_profile(conn, user_key)
+        _ensure_user(conn, user_key, name)
         conn.execute(
             "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
             "password_hash=?, password_salt=? WHERE user_key=?",
             (username, name, name, email, p_hash, salt, user_key),
         )
         conn.commit()
+    if key_backup_in:
+        _save_encrypted_key_backup(conn, user_key, key_backup_in)
     conn.close()
 
     _bind_device_to_user(request, user_key)
@@ -4862,16 +4917,23 @@ async def api_auth_register(request):
     vconn = _db_conn()
     vfields = _verification_fields(vconn, user_key, name)
     recovery_code = _ensure_recovery_code(vconn, user_key)
+    key_backup_out = _encrypted_key_backup_for(vconn, user_key)
+    av = _avatar_b64_for(vconn, user_key)
     vconn.close()
     return web.json_response({
         "ok": True,
         "session_token": token,
+        "token": token,
         "user_key": user_key,
         "username": username,
         "display_name": name,
         "email": email,
+        "avatar": av,
+        "avatar_b64": av,
+        "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
         "is_pro": False,
         "recovery_code": recovery_code,
+        "encrypted_key_backup": key_backup_out,
         **vfields,
         "note": "Аккаунт создан",
     })
@@ -4947,11 +5009,16 @@ async def api_auth_login(request):
     recovery_code = _ensure_recovery_code(conn, profile_user_key)
     notify_new_logins = _notify_new_logins_for(conn, profile_user_key)
     dm_privacy = _dm_privacy_for(conn, profile_user_key)
+    key_backup_in = (body.get("encrypted_key_backup") or "").strip()
+    if key_backup_in:
+        _save_encrypted_key_backup(conn, profile_user_key, key_backup_in)
     payload["session_token"] = token
     payload["token"] = token
     payload["avatar"] = av
+    payload["avatar_b64"] = av
     payload["avatar_url"] = ("data:image/jpeg;base64," + av) if av else ""
     payload["recovery_code"] = recovery_code
+    payload["encrypted_key_backup"] = _encrypted_key_backup_for(conn, profile_user_key)
     payload["notify_new_logins"] = notify_new_logins
     payload["dm_privacy"] = dm_privacy
     payload["ok"] = True
@@ -5040,6 +5107,7 @@ async def api_auth_quick(request):
                 salt = _gen_password_salt()
                 p_hash = _hash_password(password, salt)
                 _ensure_profile(conn, user_key)
+                _ensure_user(conn, user_key, display_name)
                 conn.execute(
                     "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
                     "password_hash=?, password_salt=?, is_banned=0, is_pro=is_pro "
@@ -5048,6 +5116,9 @@ async def api_auth_quick(request):
                 )
                 conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?", (time.time(), user_key))
                 conn.commit()
+                key_backup_in = (body.get("encrypted_key_backup") or "").strip()
+                if key_backup_in:
+                    _save_encrypted_key_backup(conn, user_key, key_backup_in)
                 _bind_device_to_user(request, user_key)
                 token = _issue_session(user_key, username, username, request=request)
                 _PRESENCE_TOUCH[user_key] = time.time()
@@ -5059,6 +5130,7 @@ async def api_auth_quick(request):
                 vfields = _verification_fields(conn, user_key, display_name)
                 recovery_code = _ensure_recovery_code(conn, user_key)
                 av = _avatar_b64_for(conn, user_key)
+                key_backup_out = _encrypted_key_backup_for(conn, user_key)
                 return web.json_response({
                     "ok": True,
                     "created": True,
@@ -5073,6 +5145,7 @@ async def api_auth_quick(request):
                     "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                     "is_pro": False,
                     "recovery_code": recovery_code,
+                    "encrypted_key_backup": key_backup_out,
                     **vfields,
                     "profile": {"username": username, "display_name": display_name,
                                 "nickname": display_name, "is_pro": False, "is_banned": False,
@@ -5105,6 +5178,9 @@ async def api_auth_quick(request):
             conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?",
                          (time.time(), profile_user_key))
             conn.commit()
+            key_backup_in = (body.get("encrypted_key_backup") or "").strip()
+            if key_backup_in:
+                _save_encrypted_key_backup(conn, profile_user_key, key_backup_in)
             token = _issue_session(profile_user_key, username, row["email"] or "", request=request)
             _PRESENCE_TOUCH[profile_user_key] = time.time()
             is_pro = bool(row["is_pro"]) if "is_pro" in row.keys() else False
@@ -5121,6 +5197,7 @@ async def api_auth_quick(request):
             vfields = _verification_fields(conn, profile_user_key, display)
             av = _avatar_b64_for(conn, profile_user_key)
             recovery_code = _ensure_recovery_code(conn, profile_user_key)
+            key_backup_out = _encrypted_key_backup_for(conn, profile_user_key)
             return web.json_response({
                 "ok": True,
                 "created": False,
@@ -5135,6 +5212,7 @@ async def api_auth_quick(request):
                 "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                 "is_pro": is_pro,
                 "recovery_code": recovery_code,
+                "encrypted_key_backup": key_backup_out,
                 **vfields,
                 "profile": {"username": username, "display_name": display, "nickname": display,
                             "is_pro": is_pro, "is_banned": bool(row["is_banned"]),
@@ -5630,6 +5708,7 @@ async def api_dm_get(request):
     } for r in reversed(rows)]
     return web.json_response({
         "ok": True, "messages": out,
+        "peer_typing": bool(peer_status.get("is_typing", False)),
         "security": {
             "fingerprint": my_fp, "peer_fingerprint": friend_fp,
             "encrypted": _CRYPTO_OK,
@@ -5645,6 +5724,7 @@ async def api_dm_get(request):
             "last_seen_at": peer_status["last_seen_at"],
             "last_seen_ts": peer_status.get("last_seen_ts", 0),
             "is_typing": peer_status["is_typing"],
+            "peer_typing": bool(peer_status["is_typing"]),
             "battery_pct": peer_status["battery_pct"],
             "public_key": peer_public_key,
             "avatar_url": ("data:image/jpeg;base64," + peer_avatar) if peer_avatar else "",
@@ -5734,6 +5814,140 @@ async def api_dm_react(request):
         "ok": True, "message_id": msg_id,
         "reaction": new_reaction, "reaction_by": new_by,
     })
+
+
+async def api_dm_typing(request):
+    """POST /api/dm/typing — живой индикатор «✍️ печатает...» (TTL 4 сек).
+
+    Тело: {code: "<friend_code или user_key собеседника>"}.
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    raw_code = str(body.get("code") or body.get("to") or "").strip()
+    code = _norm_friend_code(raw_code) or raw_code
+    if not code:
+        return web.json_response({"ok": False, "error": "Не указан собеседник"}, status=400)
+    # chat_key = код диалога, по которому собеседник читает переписку:
+    # для обычного диалога это friend_code, для «Избранного» — user_key.
+    _typing_set(user_key, code)
+    return web.json_response({"ok": True, "typing": True, "ttl_sec": _TYPING_TTL_SEC})
+
+
+async def api_dm_threads(request):
+    """GET /api/dm/threads — список личных диалогов с последним сообщением,
+    онлайн-статусом и полем peer_typing (печатает ли собеседник прямо сейчас)."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        rows = conn.execute(
+            "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, "
+            "pf.is_verified, pf.last_seen_ts, pf.last_seen_at, pf.avatar_b64 "
+            "FROM chat_friends f JOIN chat_profiles pf ON pf.user_key=f.friend_key "
+            "WHERE f.user_key=?",
+            (user_key,),
+        ).fetchall()
+        rows = _dedup_people_rows(rows)
+        out = []
+        for r in rows:
+            fk = r["user_key"]
+            fc = r["friend_code"] or ""
+            st = _status_for(conn, fk, fc, user_key)
+            try:
+                last = conn.execute(
+                    "SELECT id, user_key, text, created, attachment_type FROM community_messages "
+                    "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
+                    "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (user_key, fk, fk, user_key, time.time()),
+                ).fetchone()
+            except sqlite3.Error:
+                last = None
+            out.append({
+                "user_key": fk,
+                "code": fc,
+                "username": r["username"] or "",
+                "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
+                "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+                "is_online": st.get("is_online", False),
+                "online_label": st.get("online_label", ""),
+                "last_seen_at": st.get("last_seen_at", 0),
+                "last_seen_ts": st.get("last_seen_ts", 0),
+                "is_typing": st.get("is_typing", False),
+                "peer_typing": bool(st.get("is_typing", False)),
+                "verified": bool(r["is_verified"]),
+                "is_verified": bool(r["is_verified"]),
+                "last_message": {
+                    "id": last["id"],
+                    "text": html_escape(_msg_decrypt(last["text"] or "")) if last["text"] else "",
+                    "mine": bool(last and last["user_key"] == user_key),
+                    "created": last["created"] if last else "",
+                    "attachment_type": (last["attachment_type"] or "text") if last else "text",
+                } if last else None,
+            })
+        out.sort(key=lambda t: -float(t.get("last_seen_ts") or 0))
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "threads": out, "count": len(out)})
+
+
+async def api_e2ee_backup_key(request):
+    """POST /api/e2ee/backup_key — сохранить зашифрованный бэкап приватного ключа.
+
+    Клиент шифрует приватный ключ E2EE мастер-ключом из пароля
+    (PBKDF2-SHA256 -> AES-256-GCM) и присылает Base64-блоб. Сервер не может
+    его расшифровать, но вернёт при входе на новом устройстве.
+    Тело: {encrypted_key_backup: "..."}.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
+    if not user_key or user_key == "guest":
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    blob = str(body.get("encrypted_key_backup") or body.get("backup") or "").strip()
+    if not blob or len(blob) > 4096:
+        return web.json_response({"ok": False, "error": "Некорректный бэкап ключа"}, status=400)
+    if not re.match(r"^[A-Za-z0-9+/=_.:-]+$", blob):
+        return web.json_response({"ok": False, "error": "Некорректный формат бэкапа"}, status=400)
+    conn = _db_conn()
+    try:
+        ok = _save_encrypted_key_backup(conn, user_key, blob)
+        stored = _encrypted_key_backup_for(conn, user_key) if ok else ""
+    finally:
+        conn.close()
+    if not ok:
+        return web.json_response({"ok": False, "error": "Не удалось сохранить бэкап"}, status=500)
+    return web.json_response({
+        "ok": True, "encrypted_key_backup": stored, "saved": True,
+        "note": "Бэкап ключа E2EE сохранён в облаке",
+    })
+
+
+async def api_users_search(request):
+    """GET /api/users/search?q=... — мгновенный поиск людей по @username и имени.
+
+    Частичное совпадение без учёта регистра (LIKE %q%); при пустом запросе
+    возвращает всех пользователей (включая только что зарегистрированных).
+    """
+    return await api_chat_search(request)
 
 
 async def api_keys_publish(request):
@@ -6171,49 +6385,97 @@ async def api_devices_list(request):
     return web.json_response({"ok": True, "devices": devices, "count": len(devices)})
 
 
-async def api_devices_link_init(request):
-    """POST /api/devices/link_init — создать 6-значный код для подключения нового устройства.
+LINK_CODE_TTL_SEC = 180
 
-    Только владелец (authenticated). Код живёт 5 минут, одноразовый after confirm.
+
+async def api_devices_link_init(request):
+    """POST /api/devices/link_init — создать сессию привязки нового устройства.
+
+    Вызывается с экрана входа на НОВОМ устройстве (авторизация не требуется):
+    создаёт одноразовый 6-значный код на 180 секунд. QR-код содержит данные
+    `altsvyaz://link?code=NNNNNN`. Если запрос уже авторизован (старое
+    устройство), код всё равно создаётся и может быть подтверждён с него же.
     """
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
-    user_key = _session_user_key(_session_token_from_request(request)) or _user_key(request)
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
     if not user_key or user_key == "guest":
-        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
-    code = f"{random.SystemRandom().randrange(100000, 1000000)}"
+        user_key = ""
     now = time.time()
     conn = _db_conn()
     try:
-        conn.execute("DELETE FROM device_link_codes WHERE owner_key=? AND status='pending'", (user_key,))
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        # Чистим просроченные и старые pending-коды.
+        try:
+            conn.execute(
+                "UPDATE device_link_codes SET status='expired' "
+                "WHERE status='pending' AND expires_at > 0 AND expires_at < ?",
+                (now,),
+            )
+            if user_key:
+                conn.execute(
+                    "DELETE FROM device_link_codes WHERE owner_key=? AND status='pending'",
+                    (user_key,),
+                )
+        except sqlite3.Error:
+            pass
+        code = ""
+        rnd = random.SystemRandom()
+        for _ in range(20):
+            cand = f"{rnd.randrange(100000, 1000000)}"
+            exists = conn.execute(
+                "SELECT 1 FROM device_link_codes WHERE code=?", (cand,)
+            ).fetchone()
+            if not exists:
+                code = cand
+                break
+        if not code:
+            return web.json_response({"ok": False, "error": "Не удалось создать код"}, status=500)
+        exp = now + LINK_CODE_TTL_SEC
         conn.execute(
             "INSERT INTO device_link_codes(code, owner_key, created_at, expires_at, status, attempts) "
             "VALUES(?,?,?,?,'pending',0)",
-            (code, user_key, datetime.now().isoformat(), now + 300),
+            (code, user_key, datetime.now().isoformat(), exp),
         )
         conn.commit()
     finally:
         conn.close()
-    return web.json_response({"ok": True, "code": code, "expires_at": now + 300,
-                             "expires_in_seconds": 300})
+    return web.json_response({
+        "ok": True,
+        "code": code,
+        "qr_data": f"altsvyaz://link?code={code}",
+        "expires_at": exp,
+        "expires_in_seconds": LINK_CODE_TTL_SEC,
+        "ttl_sec": LINK_CODE_TTL_SEC,
+    })
 
 
 async def api_devices_link_poll(request):
-    """GET /api/devices/link_poll?code=NNNNNN — опрос статуса кода подтверждения.
+    """GET /api/devices/link_poll?code=NNNNNN — опрос статуса привязки (новое устройство).
 
-    Возвращает pending / confirmed / expired / not_found. После подтверждения
-    код одноразовый: выдаётся сессия нового устройства и статус consumed.
+    pending -> ждём подтверждения; confirmed -> одноразово выдаём session_token,
+    профиль и encrypted_key_backup (чтобы E2EE-история сразу читалась на новом
+    устройстве); expired / consumed / not_found -> ошибка.
     """
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "status": "rate_limited", "error": rate_err}, status=429)
     code = (request.query.get("code") or "").strip()
+    code = re.sub(r"\D", "", code)[:6]
     if not re.fullmatch(r"\d{6}", code):
         return web.json_response({"ok": False, "status": "invalid", "error": "Некорректный код"}, status=400)
     now = time.time()
     conn = _db_conn()
     try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         row = conn.execute(
             "SELECT code, owner_key, status, expires_at, attempts, consumed_by FROM device_link_codes WHERE code=?",
             (code,),
@@ -6222,7 +6484,7 @@ async def api_devices_link_poll(request):
             return web.json_response({"ok": False, "status": "not_found"})
         status = (row["status"] or "pending")
         exp = float(row["expires_at"] or 0)
-        if exp and now > exp and status != "consumed":
+        if exp and now > exp and status == "pending":
             try:
                 conn.execute("UPDATE device_link_codes SET status='expired' WHERE code=?", (code,))
                 conn.commit()
@@ -6232,16 +6494,22 @@ async def api_devices_link_poll(request):
         if status == "consumed":
             return web.json_response({"ok": False, "status": "consumed"})
         if status == "pending":
-            return web.json_response({"ok": True, "status": "pending"})
+            return web.json_response({
+                "ok": True, "status": "pending",
+                "expires_in_seconds": max(0, int(exp - now)) if exp else 0,
+            })
         if status != "confirmed":
             return web.json_response({"ok": False, "status": status})
         # confirmed — выдаём сессию новому устройству (один раз).
         owner_key = row["owner_key"] or ""
+        if not owner_key:
+            return web.json_response({"ok": False, "status": "not_found"})
         prow = conn.execute(
-            "SELECT username, display_name FROM chat_profiles WHERE user_key=?", (owner_key,)
+            "SELECT username, display_name, nickname, is_verified, is_pro, recovery_code "
+            "FROM chat_profiles WHERE user_key=?", (owner_key,)
         ).fetchone()
         owner_username = (prow["username"] if prow else "") or ""
-        owner_display = (prow["display_name"] if prow else "") or owner_username
+        owner_display = (prow["display_name"] if prow else "") or (prow["nickname"] if prow else "") or owner_username
         device_fp = (request.headers.get("X-Device-FP") or "").strip()[:80] or ("link-" + uuid.uuid4().hex[:16])
         device_model = (request.headers.get("X-Device-Model") or "").strip()[:120]
         device_os = (request.headers.get("X-Device-OS") or "").strip()[:80]
@@ -6252,11 +6520,16 @@ async def api_devices_link_poll(request):
             token = ""
         if not token:
             return web.json_response({"ok": False, "status": "error", "error": "Не удалось создать сессию"}, status=500)
-        # Привязываем устройство к владельцу (device_aliases).
+        # Привязываем устройство к владельцу (device_aliases / devices).
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO device_aliases(alias, user_key, device_fp, ip_hash, seen_at) VALUES(?,?,?,?,?)",
                 ("link_" + uuid.uuid4().hex[:12], owner_key, device_fp, _ip_hash(request), datetime.now().isoformat()),
+            )
+            conn.execute(
+                "INSERT INTO devices(device_fp, user_key, ip_hash, ip_subnet, first_seen) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(device_fp) DO UPDATE SET user_key=excluded.user_key",
+                (device_fp, owner_key, _ip_hash(request), _ip_subnet(_client_ip(request)), datetime.now().isoformat()),
             )
         except sqlite3.Error:
             pass
@@ -6268,12 +6541,52 @@ async def api_devices_link_poll(request):
             conn.commit()
         except sqlite3.Error:
             pass
+        av = _avatar_b64_for(conn, owner_key)
+        key_backup = _encrypted_key_backup_for(conn, owner_key)
+        recovery_code = (prow["recovery_code"] if prow else "") or ""
+        if not recovery_code:
+            try:
+                recovery_code = _ensure_recovery_code(conn, owner_key)
+            except Exception:  # noqa: BLE001
+                recovery_code = ""
+        vfields = {}
+        try:
+            vfields = _verification_fields(conn, owner_key, owner_display)
+        except Exception:  # noqa: BLE001
+            pass
+        is_pro = bool(prow["is_pro"]) if prow else False
+        is_verified = bool(prow["is_verified"]) if prow else False
+        public_key = _public_key_for(conn, owner_key)
         return web.json_response({
             "ok": True, "status": "confirmed",
             "session_token": token,
+            "token": token,
             "user_key": owner_key,
             "username": owner_username,
             "display_name": html_escape(owner_display),
+            "avatar": av,
+            "avatar_b64": av,
+            "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+            "is_pro": is_pro,
+            "verified": is_verified,
+            "is_verified": is_verified,
+            "recovery_code": recovery_code,
+            "encrypted_key_backup": key_backup,
+            "public_key": public_key,
+            "profile": {
+                "user_key": owner_key,
+                "username": owner_username,
+                "display_name": html_escape(owner_display),
+                "nickname": html_escape(owner_display),
+                "avatar": av,
+                "avatar_b64": av,
+                "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+                "is_pro": is_pro,
+                "verified": is_verified,
+                "is_verified": is_verified,
+                **vfields,
+            },
+            **vfields,
             "note": "Устройство подключено",
         })
     finally:
@@ -6281,21 +6594,27 @@ async def api_devices_link_poll(request):
 
 
 async def api_devices_link_confirm(request):
-    """POST /api/devices/link_confirm — владелец подтверждает подключение устройства.
+    """POST /api/devices/link_confirm — подтверждение входа с авторизованного телефона.
 
-    Тело: {code}. Только владелец (authenticated) и только pending-код.
+    Тело: {code}. Требуется вход (session_token). Телефон может подтвердить
+    любой pending-код (обычно отсканированный камерой или введённый вручную),
+    после чего новый девайс получит сессию и профиль через link_poll.
     """
     rate_err = _rate_limited(request)
     if rate_err:
         return web.json_response({"ok": False, "error": rate_err}, status=429)
-    user_key = _session_user_key(_session_token_from_request(request)) or _user_key(request)
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
-    code = str(body.get("code") or "").strip()
+    raw_code = str(body.get("code") or "").strip()
+    # Принимаем и 6 цифр, и ссылку/строку altsvyaz://link?code=NNNNNN.
+    m = re.search(r"(\d{6})", raw_code)
+    code = m.group(1) if m else raw_code
     if not re.fullmatch(r"\d{6}", code):
         return web.json_response({"ok": False, "status": "invalid", "error": "Некорректный код"}, status=400)
     now = time.time()
@@ -6304,21 +6623,31 @@ async def api_devices_link_confirm(request):
         row = conn.execute(
             "SELECT code, owner_key, status, expires_at FROM device_link_codes WHERE code=?", (code,)
         ).fetchone()
-        if not row or row["owner_key"] != user_key:
+        if not row:
             return web.json_response({"ok": False, "status": "not_found", "error": "Код не найден"}, status=404)
         status = (row["status"] or "pending")
         exp = float(row["expires_at"] or 0)
-        if exp and now > exp:
+        if exp and now > exp and status == "pending":
             conn.execute("UPDATE device_link_codes SET status='expired' WHERE code=?", (code,))
             conn.commit()
             return web.json_response({"ok": False, "status": "expired", "error": "Код истёк"})
-        if status not in ("pending",):
+        if status == "confirmed" and row["owner_key"] == user_key:
+            return web.json_response({"ok": True, "status": "confirmed", "note": "Уже подтверждено"})
+        if status == "consumed":
+            return web.json_response({"ok": False, "status": "consumed", "error": "Код уже использован"}, status=409)
+        if status != "pending":
             return web.json_response({"ok": False, "status": status, "error": f"Код уже {status}"}, status=409)
-        conn.execute("UPDATE device_link_codes SET status='confirmed' WHERE code=?", (code,))
+        conn.execute(
+            "UPDATE device_link_codes SET status='confirmed', owner_key=? WHERE code=?",
+            (user_key, code),
+        )
         conn.commit()
     finally:
         conn.close()
-    return web.json_response({"ok": True, "status": "confirmed", "note": "Подтверждено"})
+    return web.json_response({
+        "ok": True, "status": "confirmed", "code": code,
+        "user_key": user_key, "note": "Устройство подтверждено",
+    })
 
 
 async def api_devices_terminate_others(request):
@@ -9007,7 +9336,14 @@ def _make_app():
     app.router.add_get("/api/chat/search", api_chat_search)
     app.router.add_post("/api/dm", api_dm_post)
     app.router.add_get("/api/dm", api_dm_get)
+    app.router.add_get("/api/dm/messages", api_dm_get)
+    app.router.add_get("/api/dm/threads", api_dm_threads)
+    app.router.add_post("/api/dm/typing", api_dm_typing)
     app.router.add_post("/api/dm/react", api_dm_react)
+    # Мгновенный поиск пользователей по @username и имени (в т.ч. пустой запрос).
+    app.router.add_get("/api/users/search", api_users_search)
+    # Облачный бэкап приватного ключа E2EE (PBKDF2-SHA256 -> AES-256-GCM).
+    app.router.add_post("/api/e2ee/backup_key", api_e2ee_backup_key)
     # Сквозное шифрование (E2EE): публикация публичного ключа устройства
     app.router.add_post("/api/keys/publish", api_keys_publish)
     # Безопасность диалога: Security Fingerprint (защита от подмены собеседника)
