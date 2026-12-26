@@ -665,6 +665,25 @@ _MIGRATION_COLUMNS = {
         ("expires_at", "REAL DEFAULT 0"),
         ("reaction", "TEXT DEFAULT ''"),
         ("reaction_by", "TEXT DEFAULT ''"),
+        # Удаление сообщений: deleted=1 — удалено для всех, hidden_for — ",key1,key2,",
+        # кому сообщение скрыто («Удалить только у себя»).
+        ("deleted", "INTEGER DEFAULT 0"),
+        ("hidden_for", "TEXT DEFAULT ''"),
+    ],
+    "official_posts": [
+        ("text", "TEXT"),
+        ("created_at", "INTEGER DEFAULT 0"),
+        ("attachment_b64", "TEXT"),
+        ("attachment_type", "TEXT DEFAULT 'text'"),
+        ("deleted", "INTEGER DEFAULT 0"),
+        ("hidden_for", "TEXT DEFAULT ''"),
+    ],
+    "channel_posts": [
+        ("channel_id", "INTEGER"),
+        ("text", "TEXT"),
+        ("created_at", "INTEGER DEFAULT 0"),
+        ("deleted", "INTEGER DEFAULT 0"),
+        ("hidden_for", "TEXT DEFAULT ''"),
     ],
     "dating_profiles": [
         ("interests", "TEXT DEFAULT ''"),
@@ -5438,6 +5457,10 @@ async def api_chat_public_get(request):
     _ensure_profile(_db_conn(), user_key)
     conn = _db_conn()
     try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         # Стартовое приветствие сообщества: если в общем чате ещё нет сообщений.
         try:
             has_any = conn.execute(
@@ -5459,7 +5482,10 @@ async def api_chat_public_get(request):
             pass
         rows = conn.execute(
             "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms FROM community_messages "
-            "WHERE to_key IS NULL ORDER BY id DESC LIMIT 60"
+            "WHERE to_key IS NULL AND COALESCE(deleted,0)=0 "
+            "AND instr(COALESCE(hidden_for,''), ',' || ? || ',') = 0 "
+            "ORDER BY id DESC LIMIT 60",
+            (user_key,),
         ).fetchall()
         my_status = _status_for(conn, user_key, "public", user_key)
         sender_ids = {r["user_key"] for r in rows if r["user_key"] != user_key}
@@ -6114,9 +6140,11 @@ async def api_dm_get(request):
             "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms,"
             "ttl_sec,expires_at,reaction,reaction_by FROM community_messages "
             "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
-            "AND id > ? AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) "
+            "AND id > ? AND COALESCE(deleted,0)=0 "
+            "AND instr(COALESCE(hidden_for,''), ',' || ? || ',') = 0 "
+            "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) "
             "ORDER BY id ASC LIMIT 80",
-            (user_key, friend["user_key"], friend["user_key"], user_key, since_id, now_ts),
+            (user_key, friend["user_key"], friend["user_key"], user_key, since_id, user_key, now_ts),
         ).fetchall()
         rows = list(reversed(rows))
     else:
@@ -6124,8 +6152,10 @@ async def api_dm_get(request):
             "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms,"
             "ttl_sec,expires_at,reaction,reaction_by FROM community_messages "
             "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
+            "AND COALESCE(deleted,0)=0 "
+            "AND instr(COALESCE(hidden_for,''), ',' || ? || ',') = 0 "
             "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) ORDER BY id DESC LIMIT 80",
-            (user_key, friend["user_key"], friend["user_key"], user_key, now_ts),
+            (user_key, friend["user_key"], friend["user_key"], user_key, user_key, now_ts),
         ).fetchall()
     my_fp = _security_fingerprint(conn, user_key)
     friend_fp = _security_fingerprint(conn, friend["user_key"])
@@ -6255,6 +6285,174 @@ async def api_dm_react(request):
         "ok": True, "message_id": msg_id,
         "reaction": new_reaction, "reaction_by": new_by,
     })
+
+
+def _hidden_mark(conn, table, msg_id, user_key) -> bool:
+    """Скрывает сообщение только для одного пользователя (scope=self).
+
+    Колонка hidden_for хранит список ключей в формате ",key1,key2," — такой
+    формат точно фильтруется через instr(..., ',key,') без ложных совпадений.
+    """
+    if not user_key:
+        return False
+    row = conn.execute(
+        f"SELECT COALESCE(hidden_for,'') AS hidden_for FROM {table} WHERE id=?",
+        (msg_id,),
+    ).fetchone()
+    if not row:
+        return False
+    parts = [p for p in (row["hidden_for"] or "").split(",") if p]
+    if user_key not in parts:
+        parts.append(user_key)
+        hf = "," + ",".join(parts) + ","
+        conn.execute(f"UPDATE {table} SET hidden_for=? WHERE id=?", (hf, msg_id))
+        conn.commit()
+    return True
+
+
+async def api_message_delete(request):
+    """POST /api/messages/delete — удаление сообщения для всех или только у себя.
+
+    Тело: {message_id: int, room: "dm"|"channel"|"public"|"userchannel:<id>",
+           peer?: "<код/ключ собеседника>", scope: "all"|"self"}.
+    Авторизация: Bearer-токен сессии, X-Session-Token, X-User-Key или user_key.
+
+    scope="all"  — запись помечается deleted=1 и удалённое сообщение сразу уходит
+                   WebSocket-событием message_deleted участникам (у собеседника
+                   баббл исчезает мгновенно). Доступно отправителю сообщения,
+                   владельцу пользовательского канала (owner_key) и создателю
+                   официального канала (is_creator / мастер-ключ).
+    scope="self" — сообщение скрывается только для текущего пользователя
+                   (hidden_for) и больше не отдаётся ему в истории.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
+    # Авторизация: Bearer / X-Session-Token, иначе X-User-Key / user_key.
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    try:
+        msg_id = int(body.get("message_id") or body.get("id") or 0)
+    except (TypeError, ValueError):  # noqa: BLE001
+        msg_id = 0
+    if msg_id <= 0:
+        return web.json_response({"ok": False, "error": "Не указан message_id"}, status=400)
+    scope = str(body.get("scope") or "all").strip().lower()
+    if scope not in ("all", "self"):
+        scope = "all"
+    room = str(body.get("room") or "").strip().lower()
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # --- Пользовательский канал: room = "userchannel:<id>" ---
+        if room.startswith("userchannel:"):
+            try:
+                ch_id = int(room.split(":", 1)[1])
+            except (TypeError, ValueError):  # noqa: BLE001
+                ch_id = 0
+            row = conn.execute(
+                "SELECT id, channel_id FROM channel_posts WHERE id=?", (msg_id,)
+            ).fetchone()
+            if not row:
+                return web.json_response({"ok": False, "error": "Сообщение не найдено"}, status=404)
+            ch = conn.execute(
+                "SELECT owner_key FROM channels WHERE id=?",
+                (ch_id or int(row["channel_id"] or 0),),
+            ).fetchone()
+            is_owner = bool(ch and (ch["owner_key"] or "") == user_key)
+            if scope == "all":
+                if not is_owner:
+                    return web.json_response(
+                        {"ok": False, "error": "Удалить для всех может только владелец канала"}, status=403)
+                conn.execute("UPDATE channel_posts SET deleted=1 WHERE id=?", (msg_id,))
+                conn.commit()
+            else:
+                _hidden_mark(conn, "channel_posts", msg_id, user_key)
+            payload = {"type": "message_deleted", "message_id": msg_id, "room": room,
+                       "scope": scope, "by": user_key}
+            _ws_broadcast(list(_WS_CLIENTS.keys()) if scope == "all" else [user_key], payload)
+            return web.json_response({"ok": True, "message_id": msg_id, "scope": scope, "room": room})
+
+        # --- Официальный канал «АльтСвязь · Новости»: room = "channel" ---
+        if room == "channel":
+            row = conn.execute(
+                "SELECT id FROM official_posts WHERE id=? AND COALESCE(deleted,0)=0", (msg_id,)
+            ).fetchone()
+            if not row:
+                return web.json_response({"ok": False, "error": "Пост не найден"}, status=404)
+            if scope == "all":
+                allowed = False
+                try:
+                    allowed = bool(
+                        _can_publish_channel(request) or _is_creator_user_key(conn, user_key)
+                    )
+                except Exception:  # noqa: BLE001
+                    allowed = False
+                if not allowed:
+                    return web.json_response(
+                        {"ok": False, "error": "Удалить пост в канале может только владелец канала"}, status=403)
+                conn.execute("UPDATE official_posts SET deleted=1 WHERE id=?", (msg_id,))
+                conn.commit()
+            else:
+                _hidden_mark(conn, "official_posts", msg_id, user_key)
+            payload = {"type": "message_deleted", "message_id": msg_id, "room": "channel",
+                       "scope": scope, "by": user_key}
+            _ws_broadcast(list(_WS_CLIENTS.keys()) if scope == "all" else [user_key], payload)
+            return web.json_response({"ok": True, "message_id": msg_id, "scope": scope, "room": "channel"})
+
+        # --- Сообщение из community_messages: общий чат или личка / «Избранное» ---
+        row = conn.execute(
+            "SELECT id, user_key, to_key FROM community_messages WHERE id=?", (msg_id,)
+        ).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "Сообщение не найдено"}, status=404)
+        owner_key = row["user_key"] or ""
+        target_key = row["to_key"] or ""
+        is_public = not target_key
+        if is_public and room != "public":
+            # Клиент не указал room для общего чата — определяем по to_key.
+            room = "public"
+        if not is_public and user_key not in (owner_key, target_key):
+            return web.json_response({"ok": False, "error": "Нет доступа к сообщению"}, status=403)
+        if scope == "all":
+            can_all = (owner_key == user_key)
+            if not can_all and is_public:
+                try:
+                    can_all = bool(_is_creator_user_key(conn, user_key))
+                except Exception:  # noqa: BLE001
+                    can_all = False
+            if not can_all:
+                return web.json_response(
+                    {"ok": False, "error": "Удалить для всех можно только своё сообщение"}, status=403)
+            conn.execute("UPDATE community_messages SET deleted=1 WHERE id=?", (msg_id,))
+            conn.commit()
+        else:
+            _hidden_mark(conn, "community_messages", msg_id, user_key)
+        payload = {"type": "message_deleted", "message_id": msg_id,
+                   "room": "public" if is_public else "dm", "scope": scope, "by": user_key}
+        if is_public:
+            targets = list(_WS_CLIENTS.keys()) if scope == "all" else [user_key]
+        else:
+            targets = [owner_key, target_key, user_key] if scope == "all" else [user_key]
+        _ws_broadcast(targets, payload)
+        return web.json_response({
+            "ok": True, "message_id": msg_id, "scope": scope,
+            "room": "public" if is_public else "dm",
+        })
+    finally:
+        conn.close()
 
 
 async def api_dm_typing(request):
@@ -6501,6 +6699,7 @@ async def api_channel_posts_get(request):
 
     При пустой таблице автоматически создаёт приветственный пост от создателя.
     """
+    user_key, _fp, _ip = _resolve_identity(request)
     # Стартовое наполнение канала: 3 приветственных поста.
     welcome_posts = (
         "🚀 Добро пожаловать в АльтСвязь! Быстрый и защищённый мессенджер без привязки к номеру телефона: "
@@ -6516,18 +6715,20 @@ async def api_channel_posts_get(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        rows = conn.execute(
-            "SELECT id,text,created_at,attachment_b64,attachment_type FROM official_posts ORDER BY id DESC"
+        rows_all = conn.execute(
+            "SELECT id,text,created_at,attachment_b64,attachment_type,"
+            "COALESCE(deleted,0) AS deleted, COALESCE(hidden_for,'') AS hidden_for "
+            "FROM official_posts ORDER BY id DESC"
         ).fetchall()
         legacy_welcome = (
-            len(rows) == 1
-            and (rows[0]["text"] or "").strip().startswith(
+            len(rows_all) == 1
+            and (rows_all[0]["text"] or "").strip().startswith(
                 "Добро пожаловать в официальный канал «АльтСвязь · Новости»!"
             )
         )
-        if not rows or legacy_welcome:
+        if not rows_all or legacy_welcome:
             if legacy_welcome:
-                conn.execute("DELETE FROM official_posts WHERE id=?", (rows[0]["id"],))
+                conn.execute("DELETE FROM official_posts WHERE id=?", (rows_all[0]["id"],))
             now_ms = int(time.time() * 1000)
             # Вставляем в обратном порядке, чтобы лента (id DESC) начиналась с поста №1.
             for idx, post_text in enumerate(reversed(welcome_posts)):
@@ -6536,11 +6737,19 @@ async def api_channel_posts_get(request):
                     (post_text, now_ms + idx, "", "text"),
                 )
             conn.commit()
-            rows = conn.execute(
-                "SELECT id,text,created_at,attachment_b64,attachment_type FROM official_posts ORDER BY id DESC"
+            rows_all = conn.execute(
+                "SELECT id,text,created_at,attachment_b64,attachment_type,"
+                "COALESCE(deleted,0) AS deleted, COALESCE(hidden_for,'') AS hidden_for "
+                "FROM official_posts ORDER BY id DESC"
             ).fetchall()
     finally:
         conn.close()
+    # Читатели не видят удалённые для всех посты и посты, скрытые лично для них.
+    viewer_token = "," + (user_key or "") + ","
+    rows = [
+        r for r in rows_all
+        if not int(r["deleted"] or 0) and viewer_token not in (r["hidden_for"] or "")
+    ]
     out = [{
         "id": r["id"],
         "text": html_escape(r["text"] or ""),
@@ -7172,10 +7381,13 @@ async def api_devices_terminate_others(request):
     })
 
 
-def _channel_out(r, conn):
+def _channel_out(r, conn, user_key=""):
     posts = conn.execute(
-        "SELECT id,text,created_at FROM channel_posts WHERE channel_id=? ORDER BY id DESC LIMIT 60",
-        (r["id"],),
+        "SELECT id,text,created_at FROM channel_posts WHERE channel_id=? "
+        "AND COALESCE(deleted,0)=0 "
+        "AND instr(COALESCE(hidden_for,''), ',' || ? || ',') = 0 "
+        "ORDER BY id DESC LIMIT 60",
+        (r["id"], user_key or ""),
     ).fetchall()
     owner_verified = False
     try:
@@ -7229,7 +7441,7 @@ async def api_channels_catalog_get(request):
             ).fetchall()
         out = []
         for r in rows:
-            item = _channel_out(r, conn)
+            item = _channel_out(r, conn, user_key)
             # Для пользовательских каналов отдельный счётчик подписчиков пока не ведётся.
             item["subscribers"] = 0
             out.append(item)
@@ -7244,6 +7456,10 @@ async def api_channels_get(request):
     q = (request.query.get("q") or "").strip().lower()
     conn = _db_conn()
     try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
         if q:
             like = f"%{q}%"
             rows = conn.execute(
@@ -7258,7 +7474,7 @@ async def api_channels_get(request):
                 "WHERE owner_key=? ORDER BY id DESC LIMIT 50",
                 (user_key,),
             ).fetchall()
-        out = [_channel_out(r, conn) for r in rows]
+        out = [_channel_out(r, conn, user_key) for r in rows]
     finally:
         conn.close()
     return web.json_response({"ok": True, "channels": out})
@@ -7293,7 +7509,7 @@ async def api_channels_post(request):
             "SELECT id,owner_key,title,description,created_at FROM channels WHERE id=?",
             (channel_id,),
         ).fetchone()
-        out = _channel_out(row, conn)
+        out = _channel_out(row, conn, user_key)
     finally:
         conn.close()
     return web.json_response({"ok": True, "channel": out})
@@ -11077,6 +11293,8 @@ def _make_app():
     app.router.add_get("/api/chats", api_chats)
     # Алиасы отправки/чтения личных сообщений.
     app.router.add_post("/api/messages/send", api_dm_post)
+    # Удаление сообщения: scope="all" (у всех) или scope="self" (только у себя).
+    app.router.add_post("/api/messages/delete", api_message_delete)
     app.router.add_get("/api/messages/{peer_id}", api_dm_get_peer)
     # Живое присутствие по heartbeat/offline (алиасы /api/presence/*).
     app.router.add_post("/api/users/heartbeat", api_presence_ping)
