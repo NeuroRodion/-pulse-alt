@@ -523,6 +523,12 @@ _MIGRATION_COLUMNS = {
         ("dm_privacy", "TEXT DEFAULT 'all'"),
         ("notify_new_logins", "INTEGER DEFAULT 1"),
         ("recovery_code", "TEXT DEFAULT ''"),
+        # Защита от подмены возраста (18+): метка «возраст < 18 указан» и
+        # ручная разблокировка создателем (POST /api/admin/age-unblock).
+        ("age_underage_flagged", "INTEGER DEFAULT 0"),
+        ("age_verified_by_admin", "INTEGER DEFAULT 0"),
+        ("age_flagged_at", "TEXT DEFAULT ''"),
+        ("age_flagged_device", "TEXT DEFAULT ''"),
     ],
     "auth_sessions": [
         ("token", "TEXT PRIMARY KEY"),
@@ -3296,7 +3302,9 @@ def _typing_active(user_key, chat_key):
     return ck == (chat_key or "")
 
 
-ONLINE_WINDOW_SEC = 60
+# Строгий таймаут онлайн-статуса: пользователь «в сети» ТОЛЬКО если держит
+# открытый WebSocket ИЛИ прислал POST /api/users/heartbeat не более 25 секунд назад.
+ONLINE_WINDOW_SEC = 25
 _PRESENCE_TOUCH = {}
 _SESSION_CACHE = {}
 _GEO_CACHE = {}
@@ -3322,17 +3330,56 @@ def _is_online(last_seen_at, stealth):
         return False
 
 
-def _online_label_for(last_seen_ts, stealth=False):
+def _gender_was(gender):
+    """«была» / «был» по полу (female -> была, male -> был, иначе «был(а)»)."""
+    g = str(gender or "").strip().lower()
+    if g in ("female", "ж", "f", "girl", "девушка"):
+        return "была"
+    if g in ("male", "м", "m", "boy", "парень"):
+        return "был"
+    return "был(а)"
+
+
+def _short_offline_label(ts, gender=""):
+    """Короткая естественная подпись офлайн-статуса без слова «в сети».
+
+      * < 1 мин  -> «была только что» / «был только что»
+      * < 60 мин -> «была 5 мин назад» / «был 5 мин назад»
+      * < 24 ч   -> «была 2 ч назад» / «был 2 ч назад»
+      * < 48 ч   -> «была вчера в HH:mm»
+      * иначе    -> «была давно» / «был давно»
+    """
+    was = _gender_was(gender)
+    try:
+        ts = float(ts or 0)
+    except Exception:
+        ts = 0.0
+    if ts <= 0:
+        return f"{was} давно"
+    diff = max(0.0, time.time() - ts)
+    if diff < 60:
+        return f"{was} только что"
+    if diff < 3600:
+        minutes = max(1, int(diff // 60))
+        return f"{was} {minutes} мин назад"
+    if diff < 24 * 3600:
+        hours = max(1, int(diff // 3600))
+        return f"{was} {hours} ч назад"
+    try:
+        dt = datetime.fromtimestamp(ts)
+        if diff < 48 * 3600:
+            return f"{was} вчера в " + dt.strftime("%H:%M")
+    except Exception:
+        pass
+    return f"{was} давно"
+
+
+def _online_label_for(last_seen_ts, stealth=False, gender=""):
     """Возвращает (is_online, online_label, ts) по last_seen_ts.
 
-    is_online = (now - last_seen_ts <= 60).
-    Текст статуса:
-      * <= 60 сек         -> «в сети»
-      * < 2 мин           -> «был(а) только что»
-      * < 60 мин          -> «был(а) N минут назад»
-      * < 24 ч            -> «был(а) N часов назад» / «был(а) в HH:MM»
-      * < 48 ч            -> «был(а) вчера в HH:MM»
-      * иначе             -> «был(а) недавно»
+    is_online = (now - last_seen_ts <= 25 секунд, ONLINE_WINDOW_SEC).
+    Иначе — короткая подпись: «только что», «5 мин назад», «2 ч назад»,
+    «вчера в HH:mm» (с учётом пола gender, иначе «был(а)»).
     """
     try:
         ts = float(last_seen_ts or 0)
@@ -3340,30 +3387,14 @@ def _online_label_for(last_seen_ts, stealth=False):
         ts = 0.0
     now = time.time()
     if ts <= 0:
-        return False, "был(а) недавно", ts
+        return False, _short_offline_label(0, gender), ts
     diff = max(0.0, now - ts)
     hidden = bool(int(stealth or 0))
     if diff <= ONLINE_WINDOW_SEC and not hidden:
         return True, "в сети", ts
     if hidden:
-        return False, "был(а) недавно", ts
-    if diff < 120:
-        return False, "был(а) только что", ts
-    if diff < 3600:
-        minutes = max(1, int(diff // 60))
-        word = _plural_ru(minutes, "минуту", "минуты", "минут")
-        return False, f"был(а) {minutes} {word} назад", ts
-    if diff < 24 * 3600:
-        hours = int(diff // 3600)
-        word = _plural_ru(hours, "час", "часа", "часов")
-        return False, f"был(а) {hours} {word} назад", ts
-    try:
-        dt = datetime.fromtimestamp(ts)
-        if diff < 48 * 3600:
-            return False, "был(а) вчера в " + dt.strftime("%H:%M"), ts
-    except Exception:
-        pass
-    return False, "был(а) недавно", ts
+        return False, _short_offline_label(ts, gender), ts
+    return False, _short_offline_label(ts, gender), ts
 
 
 def _touch_presence(user_key, ts=None, force=False):
@@ -3563,13 +3594,25 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     battery = int(row["battery_pct"] if row["battery_pct"] is not None else -1)
     stealth = int(row["stealth_mode"] or 0)
     flag_online = bool(int(row["is_online"] or 0)) if "is_online" in keys else False
+    # Пол собеседника для короткой подписи («была 5 мин назад» / «был 5 мин назад» / «был(а)»).
+    gender = ""
+    try:
+        grow = conn.execute(
+            "SELECT gender FROM dating_profiles WHERE user_key=? LIMIT 1", (user_key,)
+        ).fetchone()
+        if grow and grow["gender"]:
+            gender = str(grow["gender"]).strip()
+    except Exception:  # noqa: BLE001
+        gender = ""
+    # Строгий онлайн: открытый WebSocket ИЛИ heartbeat/POST не старше 25 секунд.
+    has_ws = bool(_WS_CLIENTS.get(user_key))
     fresh = effective_ts > 0 and (time.time() - effective_ts) <= ONLINE_WINDOW_SEC
     if stealth:
-        online, label, ts_out = False, "был(а) недавно", effective_ts
-    elif flag_online and fresh:
+        online, label, ts_out = False, _short_offline_label(effective_ts, gender), effective_ts
+    elif has_ws or (flag_online and fresh):
         online, label, ts_out = True, "в сети", effective_ts
     else:
-        online, label, ts_out = False, _offline_label_for(effective_ts), effective_ts
+        online, label, ts_out = False, _short_offline_label(effective_ts, gender), effective_ts
     is_typing = False
     if chat_key:
         is_typing = _typing_active(user_key, chat_key)
@@ -5212,8 +5255,23 @@ async def api_auth_quick(request):
             except (TypeError, ValueError):
                 return web.json_response({"ok": False, "error": "Некорректный возраст"}, status=400)
             if age_val < 18:
+                # Возраст < 18 указан при входе/регистрации — навсегда фиксируем метку.
+                try:
+                    fuk, ffp, _fip = _resolve_identity(request)
+                    fconn = _db_conn()
+                    try:
+                        try:
+                            _run_migrations(fconn)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _flag_underage(fconn, fuk, ffp)
+                    finally:
+                        fconn.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 return web.json_response(
-                    {"ok": False, "error": "Доступ разрешён только пользователям старше 18 лет"},
+                    {"ok": False, "age_underage_flagged": True,
+                     "error": "Доступ разрешён только пользователям старше 18 лет"},
                     status=403,
                 )
 
@@ -5619,22 +5677,42 @@ def _is_official_channel_query(q: str) -> bool:
     return any(marker in norm for marker in OFFICIAL_CHANNEL_QUERY_MARKERS)
 
 
+def _official_channel_subscriber_count(conn) -> int:
+    """Число реальных подписчиков официального канала без аккаунта создателя."""
+    try:
+        hidden = set(_creator_user_keys(conn))
+    except Exception:  # noqa: BLE001
+        hidden = set()
+    try:
+        rows = conn.execute(
+            "SELECT user_key FROM channel_subscribers WHERE channel_id=0"
+        ).fetchall()
+    except sqlite3.Error:
+        return 0
+    return sum(1 for r in rows if (r["user_key"] or "") not in hidden)
+
+
 def _official_channel_info(conn, user_key: str) -> dict:
     """Официальный канал: подписан ли текущий пользователь и число подписчиков."""
     subscribed = False
     subscribers = 0
+    try:
+        is_creator_req = bool(_is_creator_user_key(conn, user_key))
+    except Exception:  # noqa: BLE001
+        is_creator_req = False
     try:
         if user_key and user_key != "guest":
             subscribed = conn.execute(
                 "SELECT 1 FROM channel_subscribers WHERE channel_id=0 AND user_key=? LIMIT 1",
                 (user_key,),
             ).fetchone() is not None
-        row = conn.execute(
-            "SELECT COUNT(*) AS c FROM channel_subscribers WHERE channel_id=0"
-        ).fetchone()
-        subscribers = int(row["c"] or 0) if row else 0
+        subscribers = _official_channel_subscriber_count(conn)
     except sqlite3.Error:
         pass
+    is_creator = is_creator_req
+    if is_creator:
+        # Создатель не отображается как подписчик официального канала.
+        subscribed = False
     return {
         "id": "official",
         "title": OFFICIAL_CHANNEL_TITLE,
@@ -5643,6 +5721,7 @@ def _official_channel_info(conn, user_key: str) -> dict:
         "is_verified": True,
         "subscribed": subscribed,
         "subscribers": subscribers,
+        "is_creator": is_creator,
     }
 
 
@@ -6797,7 +6876,7 @@ async def api_devices_link_init(request):
     return web.json_response({
         "ok": True,
         "code": code,
-        "qr_data": f"altsvyaz://link?code={code}",
+        "qr_data": f"altsvyaz://login?code={code}",
         "expires_at": exp,
         "expires_in_seconds": LINK_CODE_TTL_SEC,
         "ttl_sec": LINK_CODE_TTL_SEC,
@@ -7059,6 +7138,46 @@ def _channel_out(r, conn):
         "posts": [{"id": p["id"], "text": html_escape(p["text"] or ""),
                    "created_at": int(p["created_at"] or 0)} for p in posts],
     }
+
+
+async def api_channels_catalog_get(request):
+    """GET /api/channels/catalog — публичный каталог для кнопки «🔍 Поиск каналов».
+
+    Всегда возвращает официальный канал «АльтСвязь · Новости» с реальным
+    счётчиком подписчиков (channel_subscribers, channel_id=0) и признаком
+    is_creator, а также публичные пользовательские каналы (с фильтром ?q=).
+    """
+    user_key, _fp, _ip = _resolve_identity(request)
+    q = (request.query.get("q") or "").strip().lower()
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        official = _official_channel_info(conn, user_key)
+        if q:
+            like = f"%{q}%"
+            rows = conn.execute(
+                "SELECT id,owner_key,title,description,created_at FROM channels "
+                "WHERE LOWER(title) LIKE ? OR LOWER(description) LIKE ? "
+                "ORDER BY id DESC LIMIT 100",
+                (like, like),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id,owner_key,title,description,created_at FROM channels "
+                "ORDER BY id DESC LIMIT 100"
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = _channel_out(r, conn)
+            # Для пользовательских каналов отдельный счётчик подписчиков пока не ведётся.
+            item["subscribers"] = 0
+            out.append(item)
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "official": official, "channels": out})
 
 
 async def api_channels_get(request):
@@ -7609,6 +7728,218 @@ async def api_auth_reset_password(request):
     })
 
 
+# ---------------------------------------------------------------------------
+# Защита от подмены возраста (18+)
+# Пользователь, указавший возраст < 18 (или нажавший «Мне нет 18 лет»), навсегда
+# получает метку age_underage_flagged = 1. Снять её может только создатель через
+# «Разблокировать 18+» (POST /api/admin/age-unblock -> age_verified_by_admin = 1).
+# ---------------------------------------------------------------------------
+def _creator_user_keys(conn):
+    """user_key всех аккаунтов создателя (is_creator == 1)."""
+    keys = []
+    try:
+        for r in conn.execute(
+            "SELECT user_key, username, display_name, nickname FROM chat_profiles"
+        ).fetchall():
+            uk = (r["user_key"] or "").strip()
+            if uk and _is_creator_profile_row(r):
+                keys.append(uk)
+    except sqlite3.Error:
+        pass
+    return keys
+
+
+def _age_flag_state(conn, user_key):
+    """(age_underage_flagged, age_verified_by_admin, username, display_name)."""
+    try:
+        row = conn.execute(
+            "SELECT age_underage_flagged, age_verified_by_admin, username, display_name, nickname "
+            "FROM chat_profiles WHERE user_key=?",
+            (user_key,),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0, 0, "", ""
+    if not row:
+        return 0, 0, "", ""
+    keys = row.keys()
+    flagged = int(row["age_underage_flagged"] or 0) if "age_underage_flagged" in keys else 0
+    verified = int(row["age_verified_by_admin"] or 0) if "age_verified_by_admin" in keys else 0
+    return flagged, verified, (row["username"] or ""), (row["display_name"] or row["nickname"] or "")
+
+
+def _age_blocked_for(conn, user_key):
+    """True, если доступ в «Знакомства 18+» запрещён (метка < 18 и нет разблокировки создателем).
+
+    Аккаунт создателя возрастными ограничениями не ограничивается никогда.
+    """
+    if not user_key or user_key == "guest":
+        return False
+    try:
+        if _is_creator_user_key(conn, user_key):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    flagged, verified, _u, _d = _age_flag_state(conn, user_key)
+    return bool(flagged) and not bool(verified)
+
+
+def _flag_underage(conn, user_key, device_fp=""):
+    """Навсегда ставит метку age_underage_flagged = 1 для userId и устройства."""
+    if not user_key or user_key == "guest":
+        return False
+    try:
+        if _is_creator_user_key(conn, user_key):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _ensure_profile(conn, user_key)
+        conn.execute(
+            "UPDATE chat_profiles SET age_underage_flagged=1, age_verified_by_admin=0, "
+            "age_flagged_at=?, age_flagged_device=? WHERE user_key=?",
+            (datetime.now().isoformat(), (device_fp or "")[:80], user_key),
+        )
+        try:
+            conn.execute("UPDATE dating_profiles SET is_active=0 WHERE user_key=?", (user_key,))
+        except sqlite3.Error:
+            pass
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _notify_creator_age_bypass(conn, user_key, device_fp=""):
+    """Создаёт новое обращение в «Поддержке» для создателя (is_creator == 1)."""
+    _flagged, _verified, username, display = _age_flag_state(conn, user_key)
+    creator_keys = _creator_user_keys(conn)
+    if not creator_keys:
+        return False
+    uname = username or user_key
+    text = (
+        f"⚠️ Попытка подмены возраста (18+): пользователь @{uname} (ID: {user_key}) "
+        "ранее указал возраст до 18 лет, а затем попытался войти в раздел «Знакомства 18+»"
+    )
+    now_ms = time.time()
+    now = datetime.now().isoformat()
+    made = 0
+    for ck in creator_keys:
+        try:
+            conn.execute(
+                "INSERT INTO support_chat(user_key,username,display_name,sender,text,ts,is_read,created) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (ck, uname, display or uname, "user", text, now_ms, 0, now),
+            )
+            made += 1
+        except sqlite3.Error:
+            pass
+    if made:
+        try:
+            conn.commit()
+        except sqlite3.Error:
+            pass
+        try:
+            _start_github_sync()
+        except Exception:  # noqa: BLE001
+            pass
+    return made > 0
+
+
+def _age_bypass_denied(conn, user_key, device_fp=""):
+    """Реакция на попытку обхода возраста: сигнал создателю + отказ."""
+    try:
+        _notify_creator_age_bypass(conn, user_key, device_fp)
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response(
+        {
+            "ok": False,
+            "age_blocked": True,
+            "error": "Доступ в раздел «Знакомства 18+» ограничен: ранее указанный возраст до 18 лет. "
+                     "Обратитесь в поддержку для разблокировки создателем.",
+        },
+        status=403,
+    )
+
+
+async def api_age_flag_underage(request):
+    """POST /api/age/flag-underage — навсегда зафиксировать возраст < 18 (userId + устройство)."""
+    try:
+        await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    device_fp = _device_fp(request)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        _ensure_profile(conn, user_key)
+        if _is_creator_user_key(conn, user_key):
+            # На создателя возрастные ограничения не действуют.
+            return web.json_response({"ok": True, "age_underage_flagged": 0, "creator": True})
+        _flag_underage(conn, user_key, device_fp)
+    finally:
+        conn.close()
+    return web.json_response({"ok": True, "age_underage_flagged": 1, "user_key": user_key})
+
+
+async def api_admin_age_unblock(request):
+    """POST /api/admin/age-unblock — создатель снимает запрет 18+ для пользователя.
+
+    Тело: {user_key} или {username}. Ставит age_verified_by_admin = 1 и снимает
+    age_underage_flagged. Доступно только создателю (_admin_authorized).
+    """
+    if not _admin_authorized(request):
+        return web.json_response({"ok": False, "error": "Доступно только создателю"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    target_key = str(body.get("user_key") or body.get("userKey") or "").strip()
+    target_username = str(body.get("username") or "").strip().lstrip("@").lower()
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        row = None
+        if target_key:
+            row = conn.execute(
+                "SELECT user_key, username FROM chat_profiles WHERE user_key=?", (target_key,)
+            ).fetchone()
+        if row is None and target_username:
+            row = conn.execute(
+                "SELECT user_key, username FROM chat_profiles WHERE LOWER(username)=? LIMIT 1",
+                (target_username,),
+            ).fetchone()
+        if row is None:
+            return web.json_response({"ok": False, "error": "Пользователь не найден"}, status=404)
+        conn.execute(
+            "UPDATE chat_profiles SET age_underage_flagged=0, age_verified_by_admin=1, "
+            "age_flagged_at='', age_flagged_device='' WHERE user_key=?",
+            (row["user_key"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "user_key": row["user_key"],
+        "username": row["username"] or "",
+        "age_verified_by_admin": 1,
+        "note": "Доступ в «Знакомства 18+» разблокирован",
+    })
+
+
 async def api_dating_profile(request):
     """POST /api/dating/profile — сохранить/обновить анкету «Знакомства 18+»."""
     try:
@@ -7623,6 +7954,19 @@ async def api_dating_profile(request):
     except (TypeError, ValueError):
         age = 0
     if age < 18:
+        # Указан возраст < 18 — навсегда фиксируем метку на сервере.
+        try:
+            fconn = _db_conn()
+            try:
+                try:
+                    _run_migrations(fconn)
+                except Exception:  # noqa: BLE001
+                    pass
+                _flag_underage(fconn, user_key, _device_fp(request))
+            finally:
+                fconn.close()
+        except Exception:  # noqa: BLE001
+            pass
         return web.json_response(
             {"ok": False, "error": "Доступ разрешён только пользователям старше 18 лет"}, status=403
         )
@@ -7713,6 +8057,10 @@ async def api_dating_feed(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
+        # Защита от подмены возраста: пользователь с меткой < 18 не допускается
+        # в «Знакомства 18+», а при каждой попытке создатель получает сигнал.
+        if _age_blocked_for(conn, user_key):
+            return _age_bypass_denied(conn, user_key, _device_fp(request))
         # Разовая очистка: удаляем ранее автоматически добавленные стартовые анкеты,
         # чтобы в ленте остались только реальные пользователи.
         try:
@@ -9525,19 +9873,25 @@ async def api_room_members(request):
                 "ORDER BY COALESCE(NULLIF(display_name,''), NULLIF(nickname,''), username, '') COLLATE NOCASE"
             ).fetchall()
         # Скрытие личного аккаунта создателя из канала «АльтСвязь · Новости»:
-        # официальный канал публикуется только под своей фирменной подписью.
-        # Создатель в своей вкладке «Подписчики» видит всех реальных подписчиков,
-        # включая себя; остальным его личный профиль в списке не показывается.
+        # официальный канал публикуется строго от имени канала — аккаунт создателя
+        # (is_creator == true) полностью исключается из подписчиков для всех.
         creator_keys = set()
-        for r in rows:
-            uname = (r["username"] or "").strip().lower()
-            if uname in CREATOR_USERNAMES:
-                creator_keys.add(r["user_key"])
+        if room_key == "channel":
+            for r in rows:
+                try:
+                    if _is_creator_profile_row(r):
+                        creator_keys.add(r["user_key"])
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                creator_keys.update(_creator_user_keys(conn))
+            except Exception:  # noqa: BLE001
+                pass
         members = []
         online_count = 0
         for r in rows:
             uk = r["user_key"]
-            if room_key == "channel" and uk in creator_keys and not requester_is_creator:
+            if room_key == "channel" and uk in creator_keys:
                 continue
             try:
                 st = _status_for(conn, uk, "", requester_key)
@@ -9601,25 +9955,31 @@ async def api_channel_subscribe(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
+        is_creator_sub = _is_creator_user_key(conn, user_key)
         if unsubscribe:
             conn.execute(
                 "DELETE FROM channel_subscribers WHERE channel_id=0 AND user_key=?",
                 (user_key,),
             )
-        else:
+        elif not is_creator_sub:
+            # Личный аккаунт создателя не входит в подписчики официального канала:
+            # посты публикуются строго от имени канала «АльтСвязь · Новости».
             conn.execute(
                 "INSERT OR IGNORE INTO channel_subscribers(channel_id, user_key) VALUES(0, ?)",
                 (user_key,),
             )
+        else:
+            conn.execute(
+                "DELETE FROM channel_subscribers WHERE channel_id=0 AND user_key=?",
+                (user_key,),
+            )
         conn.commit()
-        total = conn.execute(
-            "SELECT COUNT(*) AS c FROM channel_subscribers WHERE channel_id=0"
-        ).fetchone()["c"]
+        total = _official_channel_subscriber_count(conn)
     finally:
         conn.close()
     return web.json_response({
         "ok": True,
-        "subscribed": not unsubscribe,
+        "subscribed": (not unsubscribe) and not is_creator_sub,
         "subscribers": int(total or 0),
     })
 
@@ -9992,6 +10352,15 @@ def _make_app():
     app.router.add_post("/api/devices/link_init", api_devices_link_init)
     app.router.add_get("/api/devices/link_poll", api_devices_link_poll)
     app.router.add_post("/api/devices/link_confirm", api_devices_link_confirm)
+    # Вход по QR-коду на новом устройстве: altsvyaz://login?code=NNNNNN
+    app.router.add_post("/api/auth/qr/init", api_devices_link_init)
+    app.router.add_get("/api/auth/qr/status", api_devices_link_poll)
+    app.router.add_post("/api/auth/qr/confirm", api_devices_link_confirm)
+    # Защита от подмены возраста (18+): фиксация возраста < 18 и разблокировка создателем.
+    app.router.add_post("/api/age/flag-underage", api_age_flag_underage)
+    app.router.add_post("/api/admin/age-unblock", api_admin_age_unblock)
+    # Восстановление доступа по резервному коду ALT-XXXX-XXXX.
+    app.router.add_post("/api/auth/recover", api_auth_reset_password)
     app.router.add_get("/api/auth/devices", api_devices_list)
     app.router.add_post("/api/auth/logout_others", api_devices_terminate_others)
     app.router.add_post("/api/privacy/update", api_privacy_update)
@@ -10001,6 +10370,7 @@ def _make_app():
     app.router.add_get("/api/dating/feed", api_dating_feed)
     app.router.add_post("/api/dating/like", api_dating_like)
     app.router.add_post("/api/dating/report", api_dating_report)
+    app.router.add_get("/api/channels/catalog", api_channels_catalog_get)
     app.router.add_get("/api/channels", api_channels_get)
     app.router.add_post("/api/channels", api_channels_post)
     # Отзывы
