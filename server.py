@@ -5728,7 +5728,7 @@ def _official_channel_info(conn, user_key: str) -> dict:
 async def api_chat_search(request):
     """Поиск людей по имени или @username (с аватарами) + официальный канал."""
     user_key = _user_key(request)
-    q = (request.query.get("q") or "").strip()
+    q = (request.query.get("q") or "").strip().lstrip("@").strip()
     conn = _db_conn()
     rows = []
     select_cols = ("user_key,nickname,username,display_name,friend_code,is_verified,"
@@ -5902,6 +5902,27 @@ async def api_chats(request):
             ).fetchone()
         except sqlite3.Error:
             last_fav = None
+        # Официальный канал попадает в общий список чатов ТОЛЬКО подписанным
+        # (добровольная подписка POST /api/channel/subscribe) и владельцу (is_creator == 1).
+        channel_chat = None
+        try:
+            off = _official_channel_info(conn, user_key)
+            if off.get("subscribed") or off.get("is_creator"):
+                channel_chat = {
+                    "id": "channel",
+                    "type": "channel",
+                    "title": off["title"],
+                    "subtitle": "Официальный канал обновлений",
+                    "verified": True,
+                    "is_verified": True,
+                    "is_creator": bool(off.get("is_creator")),
+                    "subscribed": bool(off.get("subscribed")),
+                    "subscribers": int(off.get("subscribers") or 0),
+                    "pinned": False,
+                    "unread": 0,
+                }
+        except Exception:  # noqa: BLE001
+            channel_chat = None
     finally:
         conn.close()
     system_chats = [
@@ -5919,12 +5940,14 @@ async def api_chats(request):
             } if last_fav else None,
         },
     ]
+    all_chats = system_chats + ([channel_chat] if channel_chat else []) + conversations
     return web.json_response({
         "ok": True,
-        "chats": system_chats + conversations,
+        "chats": all_chats,
         "system": system_chats,
+        "official_channel": channel_chat,
         "conversations": conversations,
-        "count": len(system_chats) + len(conversations),
+        "count": len(all_chats),
     })
 
 
@@ -6080,13 +6103,28 @@ async def api_dm_get(request):
     if not friend:
         conn.close()
         return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
-    rows = conn.execute(
-        "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms,"
-        "ttl_sec,expires_at,reaction,reaction_by FROM community_messages "
-        "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
-        "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) ORDER BY id DESC LIMIT 80",
-        (user_key, friend["user_key"], friend["user_key"], user_key, now_ts),
-    ).fetchall()
+    try:
+        since_id = int(request.query.get("since_id") or 0)
+    except (TypeError, ValueError):
+        since_id = 0
+    if since_id > 0:
+        rows = conn.execute(
+            "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms,"
+            "ttl_sec,expires_at,reaction,reaction_by FROM community_messages "
+            "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
+            "AND id > ? AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) "
+            "ORDER BY id ASC LIMIT 80",
+            (user_key, friend["user_key"], friend["user_key"], user_key, since_id, now_ts),
+        ).fetchall()
+        rows = list(reversed(rows))
+    else:
+        rows = conn.execute(
+            "SELECT id,user_key,sender_nick,to_key,text,created,attachment_b64,attachment_type,duration_ms,"
+            "ttl_sec,expires_at,reaction,reaction_by FROM community_messages "
+            "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
+            "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) ORDER BY id DESC LIMIT 80",
+            (user_key, friend["user_key"], friend["user_key"], user_key, now_ts),
+        ).fetchall()
     my_fp = _security_fingerprint(conn, user_key)
     friend_fp = _security_fingerprint(conn, friend["user_key"])
     peer_status = _status_for(conn, friend["user_key"], friend["friend_code"], user_key)
@@ -6235,6 +6273,23 @@ async def api_dm_typing(request):
     # chat_key = код диалога, по которому собеседник читает переписку:
     # для обычного диалога это friend_code, для «Избранного» — user_key.
     _typing_set(user_key, code)
+    # Мгновенное WebSocket-уведомление собеседника: «печатает...».
+    try:
+        tconn = _db_conn()
+        try:
+            trow = tconn.execute(
+                "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+            ).fetchone()
+            if not trow:
+                trow = tconn.execute(
+                    "SELECT user_key FROM chat_profiles WHERE user_key=?", (code,)
+                ).fetchone()
+        finally:
+            tconn.close()
+        if trow and trow["user_key"] and trow["user_key"] != user_key:
+            _ws_broadcast([trow["user_key"]], {"type": "typing", "from": user_key, "peer": trow["user_key"]})
+    except Exception:  # noqa: BLE001
+        pass
     return web.json_response({"ok": True, "typing": True, "ttl_sec": _TYPING_TTL_SEC})
 
 
@@ -10037,6 +10092,11 @@ async def api_channel_subscribe(request):
     except Exception:  # noqa: BLE001
         body = {}
     unsubscribe = bool(body.get("unsubscribe")) if isinstance(body, dict) else False
+    try:
+        if request.path.rstrip("/").lower().endswith("/unsubscribe"):
+            unsubscribe = True
+    except Exception:  # noqa: BLE001
+        pass
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
@@ -10414,6 +10474,368 @@ async def _on_app_cleanup(app):
         task.cancel()
 
 
+
+
+# ---------------------------------------------------------------------------
+# «АльтСвязь 2.0.6»: единый поиск людей и каналов от 2 символов
+# ---------------------------------------------------------------------------
+async def api_search_all(request):
+    """GET /api/search?q=... — мгновенный поиск людей (display_name, @username)
+    и каналов (официальный «АльтСвязь · Новости» + публичные каналы) от 2 символов.
+
+    Поиск без учёта регистра и символа @. Возвращает разделы people и channels.
+    """
+    user_key, _fp, _ip = _resolve_identity(request)
+    raw_q = (request.query.get("q") or "").strip()
+    q = raw_q.lstrip("@").strip().lower().replace("ё", "е")
+    if len(q) < 2:
+        return web.json_response({"ok": True, "query": q, "people": [], "channels": [],
+                                  "min_len": 2, "official": None})
+    like = f"%{q}%"
+    conn = _db_conn()
+    people = []
+    channels = []
+    official_payload = None
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        # --- Люди: по display_name / nickname / @username ---
+        try:
+            rows = conn.execute(
+                "SELECT user_key,nickname,username,display_name,friend_code,is_verified,"
+                "last_seen_ts,last_seen_at FROM chat_profiles "
+                "WHERE LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(nickname) LIKE ? "
+                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
+                (like, like, like),
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        try:
+            rows = _dedup_people_rows(rows)
+        except Exception:  # noqa: BLE001
+            pass
+        for r in rows:
+            uk = r["user_key"] or ""
+            if not uk or uk == user_key or uk == "guest":
+                continue
+            name = r["display_name"] or r["nickname"] or r["username"] or ""
+            try:
+                has_conv = _has_messages_for(conn, user_key, uk) if user_key != "guest" else False
+            except Exception:  # noqa: BLE001
+                has_conv = False
+            try:
+                if _should_hide_account(name, (r["username"] or ""), has_conv, raw_q, r["friend_code"]):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                st = _status_for(conn, uk, r["friend_code"] or "", user_key)
+            except Exception:  # noqa: BLE001
+                st = {}
+            av = _avatar_b64_for(conn, uk)
+            people.append({
+                "user_key": uk,
+                "nick": html_escape(name),
+                "display_name": html_escape(name),
+                "username": r["username"] or "",
+                "code": r["friend_code"] or "",
+                "friend_code": r["friend_code"] or "",
+                "public_key": _public_key_for(conn, uk),
+                "is_online": bool(st.get("is_online", False)),
+                "online_label": st.get("online_label", ""),
+                "last_seen_at": st.get("last_seen_at", 0),
+                "last_seen_ts": st.get("last_seen_ts", 0),
+                "is_typing": bool(st.get("is_typing", False)),
+                "battery_pct": st.get("battery_pct", -1),
+                "verified": bool(r["is_verified"]),
+                "is_verified": bool(r["is_verified"]),
+                "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+                "has_conversation": has_conv,
+                "type": "user",
+            })
+        # --- Каналы: официальный «АльтСвязь · Новости» ---
+        off = _official_channel_info(conn, user_key)
+        off_title = str(off.get("title") or OFFICIAL_CHANNEL_TITLE).lower().replace("ё", "е")
+        if (q in off_title) or (q in "альтсвязь") or (q in "новости") or (q in "altsvyaz") \
+                or _is_official_channel_query(q):
+            official_payload = {
+                "id": "official",
+                "official": True,
+                "type": "channel",
+                "title": off["title"],
+                "description": off.get("subtitle", "Официальный канал обновлений"),
+                "verified": True,
+                "is_verified": True,
+                "subscribed": bool(off.get("subscribed")),
+                "subscribers": int(off.get("subscribers") or 0),
+                "is_creator": bool(off.get("is_creator")),
+            }
+            channels.append(official_payload)
+        # --- Публичные каналы ---
+        try:
+            ch_rows = conn.execute(
+                "SELECT id,owner_key,title,description,created_at FROM channels "
+                "WHERE LOWER(title) LIKE ? OR LOWER(description) LIKE ? ORDER BY id DESC LIMIT 30",
+                (like, like),
+            ).fetchall()
+        except sqlite3.Error:
+            ch_rows = []
+        for c in ch_rows:
+            channels.append({
+                "id": c["id"],
+                "official": False,
+                "type": "channel",
+                "title": c["title"] or "",
+                "description": c["description"] or "",
+                "owner_key": c["owner_key"] or "",
+                "created_at": c["created_at"] or 0,
+                "verified": False,
+                "is_verified": False,
+                "subscribed": False,
+                "subscribers": 0,
+                "is_creator": (c["owner_key"] or "") == (user_key or ""),
+            })
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "query": q,
+        "min_len": 2,
+        "people": people[:40],
+        "channels": channels[:40],
+        "official": official_payload,
+    })
+
+
+# ---------------------------------------------------------------------------
+# «АльтСвязь 2.0.6»: входящие звонки (POST /api/calls/invite и др.)
+# ---------------------------------------------------------------------------
+_CALL_INVITES = {}
+CALL_INVITE_TTL_SEC = 45.0
+
+
+def _call_peer_user_key(conn, raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    code = _norm_friend_code(raw) or raw
+    row = None
+    try:
+        row = conn.execute("SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)).fetchone()
+        if not row and raw:
+            row = conn.execute("SELECT user_key FROM chat_profiles WHERE user_key=?", (raw,)).fetchone()
+        if not row and raw:
+            uname = raw.lower().lstrip("@")
+            if uname:
+                row = conn.execute("SELECT user_key FROM chat_profiles WHERE LOWER(username)=?", (uname,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    return (row["user_key"] or "") if row else ""
+
+
+async def api_calls_invite(request):
+    """POST /api/calls/invite — сигнал входящего аудио-/видеозвонка собеседнику.
+
+    Тело: {peer|code|to, room, audio_only}. Собеседнику мгновенно уходит
+    WebSocket-событие call_invite, а также оно доступно через GET /api/calls/pending.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
+    room = str(body.get("room") or "").strip()[:64]
+    audio_only = bool(body.get("audio_only", True))
+    if not raw_peer or not room:
+        return web.json_response({"ok": False, "error": "Нужен собеседник и комната звонка"}, status=400)
+    conn = _db_conn()
+    try:
+        peer_key = _call_peer_user_key(conn, raw_peer)
+        from_name = ""
+        try:
+            row = conn.execute(
+                "SELECT display_name, nickname, username FROM chat_profiles WHERE user_key=?",
+                (user_key,),
+            ).fetchone()
+            if row:
+                from_name = (row["display_name"] or row["nickname"] or row["username"] or "").strip()
+        except sqlite3.Error:
+            pass
+    finally:
+        conn.close()
+    if not peer_key or peer_key == "guest":
+        return web.json_response({"ok": False, "error": "Собеседник не найден"}, status=404)
+    entry = {
+        "room": room,
+        "audio_only": audio_only,
+        "from_key": user_key,
+        "from_name": from_name,
+        "ts": time.time(),
+    }
+    _CALL_INVITES[peer_key] = entry
+    _ws_broadcast([peer_key], {
+        "type": "call_invite",
+        "room": room,
+        "audio_only": audio_only,
+        "from": user_key,
+        "from_key": user_key,
+        "from_name": from_name,
+    })
+    return web.json_response({
+        "ok": True, "peer_key": peer_key, "room": room,
+        "audio_only": audio_only, "from_name": from_name,
+    })
+
+
+async def api_calls_pending(request):
+    """GET /api/calls/pending — входящий звонок, ожидающий ответа (резерв для WebSocket)."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "call": None}, status=401)
+    inv = None
+    now = time.time()
+    for k in list(_CALL_INVITES.keys()):
+        it = _CALL_INVITES.get(k) or {}
+        if now - float(it.get("ts") or 0) > CALL_INVITE_TTL_SEC:
+            _CALL_INVITES.pop(k, None)
+            continue
+        if k == user_key:
+            inv = it
+    if not inv:
+        return web.json_response({"ok": True, "call": None})
+    return web.json_response({"ok": True, "call": {
+        "room": inv["room"],
+        "audio_only": bool(inv.get("audio_only", True)),
+        "from_key": inv.get("from_key", ""),
+        "from_name": inv.get("from_name", ""),
+    }})
+
+
+async def api_calls_decline(request):
+    """POST /api/calls/decline — отклонить/завершить входящий звонок."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    inv = _CALL_INVITES.pop(user_key, None) if user_key else None
+    peer = ""
+    if inv:
+        peer = inv.get("from_key", "")
+    if not peer:
+        raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or "").strip()
+        if raw_peer:
+            conn = _db_conn()
+            try:
+                peer = _call_peer_user_key(conn, raw_peer)
+            finally:
+                conn.close()
+    if peer and peer != user_key:
+        _ws_broadcast([peer], {"type": "call_declined", "from": user_key})
+    return web.json_response({"ok": True, "declined": True})
+
+
+# ---------------------------------------------------------------------------
+# «АльтСвязь 2.0.6»: удаление собственного аккаунта навсегда
+# ---------------------------------------------------------------------------
+async def api_users_delete(request):
+    """POST /api/users/delete — пользователь навсегда удаляет свой аккаунт.
+
+    Удаляет профиль, сессии, устройства, переписки, подписки, истории,
+    обращения в поддержку и закрывает все WebSocket-сессии пользователя.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    conn = _db_conn()
+    username = ""
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            row = conn.execute(
+                "SELECT username, display_name FROM chat_profiles WHERE user_key=?", (user_key,)
+            ).fetchone()
+            username = (row["username"] or "") if row else ""
+        except sqlite3.Error:
+            username = ""
+        statements = [
+            ("DELETE FROM users WHERE user_key=?", (user_key,)),
+            ("DELETE FROM user_avatars WHERE user_key=?", (user_key,)),
+            ("DELETE FROM chat_profiles WHERE user_key=?", (user_key,)),
+            ("DELETE FROM auth_sessions WHERE user_key=?", (user_key,)),
+            ("DELETE FROM devices WHERE user_key=?", (user_key,)),
+            ("DELETE FROM device_aliases WHERE user_key=?", (user_key,)),
+            ("DELETE FROM community_messages WHERE user_key=? OR to_key=?", (user_key, user_key)),
+            ("DELETE FROM chat_friends WHERE user_key=? OR friend_key=?", (user_key, user_key)),
+            ("DELETE FROM channel_subscribers WHERE user_key=?", (user_key,)),
+            ("DELETE FROM room_members WHERE user_key=?", (user_key,)),
+            ("DELETE FROM stories WHERE user_id=?", (user_key,)),
+            ("DELETE FROM support_chat WHERE user_key=?", (user_key,)),
+            ("DELETE FROM support_tickets WHERE user_key=?", (user_key,)),
+            ("DELETE FROM max_bindings WHERE user_key=?", (user_key,)),
+            ("DELETE FROM chat_reports WHERE reporter_key=? OR target_key=?", (user_key, user_key)),
+            ("DELETE FROM dating_profiles WHERE user_key=?", (user_key,)),
+        ]
+        if username:
+            statements.append(("DELETE FROM pro_subscriptions WHERE username=?", (username,)))
+        with _DB_LOCK:
+            for sql, args in statements:
+                try:
+                    conn.execute(sql, args)
+                except sqlite3.Error:
+                    pass
+            conn.commit()
+    finally:
+        conn.close()
+    # Закрываем все живые WebSocket-сессии удалённого аккаунта.
+    try:
+        loop = asyncio.get_event_loop()
+        for ws in list(_WS_CLIENTS.get(user_key, ())):
+            try:
+                loop.create_task(ws.close())
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    _WS_CLIENTS.pop(user_key, None)
+    try:
+        _typing_clear(user_key)
+    except Exception:  # noqa: BLE001
+        pass
+    _CALL_INVITES.pop(user_key, None)
+    try:
+        _log_activity("account_delete", username, "", "Аккаунт удалён навсегда", ref="auth")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        schedule_backup(delay=0.0)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _SESSION_CACHE.clear()
+    except Exception:  # noqa: BLE001
+        pass
+    return web.json_response({"ok": True, "deleted": True, "note": "Аккаунт удалён навсегда"})
+
+
 def _make_app():
     app = web.Application(
         middlewares=[_cors_middleware, _security_headers_middleware],
@@ -10462,6 +10884,16 @@ def _make_app():
     app.router.add_get("/ws", api_ws)
     # Мгновенный поиск пользователей по @username и имени (в т.ч. пустой запрос).
     app.router.add_get("/api/users/search", api_users_search)
+    # Единый мгновенный поиск людей и каналов от 2 символов (АльтСвязь 2.0.6).
+    app.router.add_get("/api/search", api_search_all)
+    # Живой индикатор «печатает...» (алиас /api/dm/typing).
+    app.router.add_post("/api/typing", api_dm_typing)
+    # Входящие звонки: сигнал собеседнику, ожидающий звонок, отклонение.
+    app.router.add_post("/api/calls/invite", api_calls_invite)
+    app.router.add_get("/api/calls/pending", api_calls_pending)
+    app.router.add_post("/api/calls/decline", api_calls_decline)
+    # Удаление собственного аккаунта навсегда.
+    app.router.add_post("/api/users/delete", api_users_delete)
     # Облачный бэкап приватного ключа E2EE (PBKDF2-SHA256 -> AES-256-GCM).
     app.router.add_post("/api/e2ee/backup_key", api_e2ee_backup_key)
     # Сквозное шифрование (E2EE): публикация публичного ключа устройства
@@ -10523,6 +10955,7 @@ def _make_app():
     app.router.add_post("/api/channel/posts", api_channel_posts_post)
     # Самостоятельная подписка на канал «АльтСвязь · Новости» (без ручного добавления)
     app.router.add_post("/api/channel/subscribe", api_channel_subscribe)
+    app.router.add_post("/api/channel/unsubscribe", api_channel_subscribe)
     app.router.add_get("/api/channel/status", api_channel_status)
     app.router.add_get("/api/channel/subscribers", api_channel_subscribers)
     # Онлайн-статусы и пользовательские каналы
