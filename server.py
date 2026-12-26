@@ -10799,6 +10799,15 @@ async def api_ws(request):
                 elif mtype == "typing":
                     peer = str(data.get("peer") or data.get("to") or "").strip()
                     if peer:
+                        # Мгновенная пересылка в тот же тик; если передан код чата,
+                        # резолвим его в user_key только когда такого WS-адресата нет.
+                        if registered and peer not in _WS_CLIENTS:
+                            try:
+                                resolved = _call_resolve_peer(peer)
+                                if resolved:
+                                    peer = resolved
+                            except Exception:  # noqa: BLE001
+                                pass
                         _ws_broadcast([peer], {"type": "typing", "from": user_key})
                 elif mtype == "offline":
                     if registered:
@@ -10980,6 +10989,35 @@ async def api_search_all(request):
 # ---------------------------------------------------------------------------
 _CALL_INVITES = {}
 CALL_INVITE_TTL_SEC = 45.0
+_CALL_ROOM_STATUS = {}
+CALL_STATUS_TTL_SEC = 300.0
+
+
+def _call_set_status(room, status, reason=""):
+    """Сохраняет статус комнаты звонка: ringing / active / ended (+ reason rejected/ended)."""
+    room = str(room or "").strip()
+    if not room:
+        return
+    now = time.time()
+    if len(_CALL_ROOM_STATUS) > 500:
+        for k in list(_CALL_ROOM_STATUS.keys()):
+            it = _CALL_ROOM_STATUS.get(k) or {}
+            if now - float(it.get("ts") or 0) > CALL_STATUS_TTL_SEC:
+                _CALL_ROOM_STATUS.pop(k, None)
+    _CALL_ROOM_STATUS[room] = {"status": status, "reason": reason, "ts": now}
+
+
+def _call_get_status(room):
+    room = str(room or "").strip()
+    if not room:
+        return None
+    it = _CALL_ROOM_STATUS.get(room)
+    if not it:
+        return None
+    if time.time() - float(it.get("ts") or 0) > CALL_STATUS_TTL_SEC:
+        _CALL_ROOM_STATUS.pop(room, None)
+        return None
+    return it
 
 
 def _call_peer_user_key(conn, raw):
@@ -11049,6 +11087,7 @@ async def api_calls_invite(request):
         "ts": time.time(),
     }
     _CALL_INVITES[peer_key] = entry
+    _call_set_status(room, "ringing")
     _ws_broadcast([peer_key], {
         "type": "call_invite",
         "room": room,
@@ -11110,9 +11149,26 @@ async def api_calls_decline(request):
                 conn.close()
     if peer and peer != user_key:
         room = (inv.get("room", "") if inv else "") or str(body.get("room") or "")
+        _call_set_status(room, "ended", "rejected")
+        _ws_broadcast([peer], {"type": "call_rejected", "from": user_key, "room": room})
         _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
         _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
     return web.json_response({"ok": True, "declined": True, "rejected": True})
+
+
+async def api_calls_status(request):
+    """GET /api/calls/status?room=... — резервная проверка статуса комнаты звонка."""
+    room = (request.query.get("room") or "").strip()
+    if not room:
+        return web.json_response({"ok": False, "error": "Нужна комната"}, status=400)
+    it = _call_get_status(room)
+    if not it:
+        return web.json_response({"ok": True, "status": "unknown", "reason": ""})
+    return web.json_response({
+        "ok": True,
+        "status": it.get("status", ""),
+        "reason": it.get("reason", ""),
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -11180,6 +11236,8 @@ async def api_calls_answer(request):
     peer = _call_peer_from_body(user_key, body, inv)
     room = str(body.get("room") or (inv.get("room") if inv else "") or "")
     audio_only = bool(body.get("audio_only", inv.get("audio_only", True) if inv else True))
+    if room:
+        _call_set_status(room, "active")
     if peer and peer != user_key:
         _ws_broadcast([peer], {
             "type": "call_answer",
@@ -11203,7 +11261,9 @@ async def api_calls_reject(request):
     inv = _CALL_INVITES.pop(user_key, None) if user_key else None
     peer = _call_peer_from_body(user_key, body, inv)
     room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    _call_set_status(room, "ended", "rejected")
     if peer and peer != user_key:
+        _ws_broadcast([peer], {"type": "call_rejected", "from": user_key, "room": room})
         _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
         _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
     return web.json_response({"ok": True, "rejected": True})
@@ -11223,7 +11283,9 @@ async def api_calls_end(request):
     inv = _CALL_INVITES.pop(user_key, None)
     peer = _call_peer_from_body(user_key, body, inv)
     room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    _call_set_status(room, "ended", "ended")
     if peer and peer != user_key:
+        _ws_broadcast([peer], {"type": "call_ended", "from": user_key, "room": room})
         _ws_broadcast([peer], {"type": "call_end", "from": user_key, "room": room})
     return web.json_response({"ok": True, "ended": True})
 
@@ -11469,6 +11531,7 @@ def _make_app():
     app.router.add_post("/api/calls/answer", api_calls_answer)
     app.router.add_post("/api/calls/reject", api_calls_reject)
     app.router.add_post("/api/calls/end", api_calls_end)
+    app.router.add_get("/api/calls/status", api_calls_status)
     app.router.add_post("/api/calls/signal", api_calls_signal)
     app.router.add_get("/api/calls/signals", api_calls_signals)
     # Удаление собственного аккаунта навсегда.
