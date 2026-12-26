@@ -9840,6 +9840,74 @@ async def api_ai_assist(request):
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
+def _clean_user_key(raw):
+    """Очищает user_key из заголовка или параметра запроса."""
+    key = (raw or "").strip()
+    if not key or len(key) > 128:
+        return ""
+    return re.sub(r"[^A-Za-z0-9_-]", "", key) or ""
+
+
+def _channel_viewer_keys(request):
+    """Кандидаты user_key зрителя канала «АльтСвязь · Новости».
+
+    Принимает идентификацию по Authorization: Bearer <token> / X-Session-Token,
+    по заголовку X-User-Key и по параметрам user_key / user_id в query
+    (включая канонический ключ устройства через device_fp и device_aliases).
+    """
+    keys = []
+    try:
+        token = _session_token_from_request(request)
+    except Exception:  # noqa: BLE001
+        token = ""
+    if token:
+        try:
+            uk = (_session_user_key(token) or "").strip()
+        except Exception:  # noqa: BLE001
+            uk = ""
+        if uk:
+            keys.append(uk)
+    hdr = _clean_user_key(request.headers.get("X-User-Key") or "")
+    if hdr:
+        keys.append(hdr)
+    for qname in ("user_key", "user_id", "userKey"):
+        qv = _clean_user_key(request.query.get(qname) or "")
+        if qv:
+            keys.append(qv)
+    try:
+        device_fp = (request.headers.get("X-Device-FP", "") or "").strip()[:128]
+        conn = _db_conn()
+        try:
+            for k in list(keys):
+                try:
+                    row = conn.execute(
+                        "SELECT user_key FROM device_aliases WHERE alias=? LIMIT 1", (k,)
+                    ).fetchone()
+                    if row and (row["user_key"] or "").strip():
+                        keys.append((row["user_key"] or "").strip())
+                except sqlite3.Error:
+                    pass
+            if device_fp:
+                try:
+                    row = conn.execute(
+                        "SELECT user_key FROM devices WHERE device_fp=? LIMIT 1", (device_fp,)
+                    ).fetchone()
+                    if row and (row["user_key"] or "").strip():
+                        keys.append((row["user_key"] or "").strip())
+                except sqlite3.Error:
+                    pass
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for k in keys:
+        k = _clean_user_key(k)
+        if k and k != "guest" and k not in out:
+            out.append(k)
+    return out
+
+
 async def api_room_members(request):
     """Живой список участников сообщества / подписчиков официального канала."""
     room_raw = (request.query.get("room") or "general").strip().lower()
@@ -9849,15 +9917,28 @@ async def api_room_members(request):
     else:
         room_key = "general"
         room_label = "Участники"
-    requester_key, _fp, _ip = _resolve_identity(request)
+    viewer_keys = _channel_viewer_keys(request)
+    requester_key = viewer_keys[0] if viewer_keys else "guest"
     conn = _db_conn()
     try:
-        _ensure_profile(conn, requester_key)
+        if requester_key != "guest":
+            try:
+                _ensure_profile(conn, requester_key)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        requester_is_creator = _is_creator_user_key(conn, requester_key)
+        requester_is_creator = False
+        for k in viewer_keys:
+            try:
+                if _is_creator_user_key(conn, k):
+                    requester_is_creator = True
+                    requester_key = k
+                    break
+            except Exception:  # noqa: BLE001
+                pass
         if room_key == "channel":
             # «АльтСвязь · Новости»: только реальные подписчики, которые подписались
             # сами через POST /api/channel/subscribe. Ручного добавления людей в канал нет.
@@ -9932,6 +10013,7 @@ async def api_room_members(request):
         "total_count": total_count,
         "online_count": online_count,
         "members": members[:500],
+        "subscribers": members[:500] if room_key == "channel" else [],
         "members_hidden": members_hidden,
     })
 
@@ -10012,18 +10094,36 @@ async def api_channel_subscribers(request):
 
     Список доступен только создателю (is_creator == true); обычным пользователям
     возвращается 403. Сам аккаунт создателя в список не включается.
+
+    Идентификация создателя: Authorization: Bearer <token> (или X-Session-Token),
+    заголовок X-User-Key, параметры user_key / user_id в query.
     """
-    user_key, _fp, _ip = _resolve_identity(request)
+    viewer_keys = _channel_viewer_keys(request)
+    requester_key = viewer_keys[0] if viewer_keys else "guest"
     conn = _db_conn()
     try:
-        _ensure_profile(conn, user_key)
+        if requester_key != "guest":
+            try:
+                _ensure_profile(conn, requester_key)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        if not _is_creator_user_key(conn, user_key):
+        requester_is_creator = False
+        for k in viewer_keys:
+            try:
+                if _is_creator_user_key(conn, k):
+                    requester_is_creator = True
+                    requester_key = k
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+        if not requester_is_creator:
             return web.json_response(
-                {"ok": False, "error": "Список подписчиков доступен только владельцу канала"},
+                {"ok": False, "error": "Список подписчиков доступен только владельцу канала",
+                 "total_count": 0, "subscribers": []},
                 status=403,
             )
         rows = conn.execute(
@@ -10036,7 +10136,13 @@ async def api_channel_subscribers(request):
             creator_keys.update(_creator_user_keys(conn))
         except Exception:  # noqa: BLE001
             pass
-        creator_keys.add(user_key)
+        creator_keys.add(requester_key)
+        for k in viewer_keys:
+            try:
+                if _is_creator_user_key(conn, k):
+                    creator_keys.add(k)
+            except Exception:  # noqa: BLE001
+                pass
         subscribers = []
         for r in rows:
             uk = r["user_key"]
@@ -10048,7 +10154,7 @@ async def api_channel_subscribers(request):
             except Exception:  # noqa: BLE001
                 pass
             try:
-                st = _status_for(conn, uk, "", user_key)
+                st = _status_for(conn, uk, "", requester_key)
             except Exception:  # noqa: BLE001
                 st = {"is_online": False, "online_label": "был(а) давно"}
             is_online = bool(st.get("is_online", False))
