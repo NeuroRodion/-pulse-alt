@@ -3560,7 +3560,7 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     """
     empty = {
         "is_online": False, "online_label": "был(а) давно", "last_seen_at": 0,
-        "last_seen_ts": 0.0, "is_typing": False, "battery_pct": -1,
+        "last_seen_ts": 0.0, "is_typing": False, "battery_pct": -1, "gender": "",
     }
     try:
         row = conn.execute(
@@ -3623,6 +3623,7 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
         "last_seen_ts": ts_out,
         "is_typing": is_typing,
         "battery_pct": battery if (not stealth and requester_user_key != user_key) else -1,
+        "gender": gender,
     }
 
 
@@ -5869,6 +5870,7 @@ async def api_chats(request):
                 "online_label": st.get("online_label", ""),
                 "last_seen_at": st.get("last_seen_at", 0),
                 "last_seen_ts": st.get("last_seen_ts", 0),
+                "gender": st.get("gender", ""),
                 "verified": bool(r["is_verified"]),
                 "is_verified": bool(r["is_verified"]),
                 "is_creator": _is_creator_profile_row(r),
@@ -6161,6 +6163,7 @@ async def api_dm_get(request):
             "online_label": peer_status.get("online_label", ""),
             "last_seen_at": peer_status["last_seen_at"],
             "last_seen_ts": peer_status.get("last_seen_ts", 0),
+            "gender": peer_status.get("gender", ""),
             "is_typing": peer_status["is_typing"],
             "peer_typing": bool(peer_status["is_typing"]),
             "battery_pct": peer_status["battery_pct"],
@@ -8607,6 +8610,7 @@ async def api_user_profile(request):
         "online_label": st.get("online_label", "") or "",
         "last_seen_at": int(st.get("last_seen_at", 0) or 0),
         "last_seen_ts": float(st.get("last_seen_ts", 0) or 0),
+        "gender": st.get("gender", "") or "",
     })
 
 
@@ -10451,6 +10455,19 @@ async def api_ws(request):
                 elif mtype == "offline":
                     if registered:
                         _mark_online_state(user_key, False)
+                elif mtype in ("call_answer", "call_reject", "call_end",
+                               "webrtc_offer", "webrtc_answer", "webrtc_ice"):
+                    peer_raw = str(data.get("peer") or data.get("to") or "").strip()
+                    peer_key = _call_resolve_peer(peer_raw) if peer_raw else ""
+                    if registered and peer_key and peer_key != user_key:
+                        relay = dict(data)
+                        relay["type"] = mtype
+                        relay["from"] = user_key
+                        relay["from_key"] = user_key
+                        if mtype in ("webrtc_offer", "webrtc_answer", "webrtc_ice"):
+                            _call_signal_store(peer_key, relay)
+                        else:
+                            _ws_broadcast([peer_key], relay)
             elif msg.type == web.WSMsgType.ERROR:
                 break
     finally:
@@ -10547,6 +10564,7 @@ async def api_search_all(request):
                 "online_label": st.get("online_label", ""),
                 "last_seen_at": st.get("last_seen_at", 0),
                 "last_seen_ts": st.get("last_seen_ts", 0),
+                "gender": st.get("gender", ""),
                 "is_typing": bool(st.get("is_typing", False)),
                 "battery_pct": st.get("battery_pct", -1),
                 "verified": bool(r["is_verified"]),
@@ -10743,8 +10761,191 @@ async def api_calls_decline(request):
             finally:
                 conn.close()
     if peer and peer != user_key:
-        _ws_broadcast([peer], {"type": "call_declined", "from": user_key})
-    return web.json_response({"ok": True, "declined": True})
+        room = (inv.get("room", "") if inv else "") or str(body.get("room") or "")
+        _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
+        _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
+    return web.json_response({"ok": True, "declined": True, "rejected": True})
+
+
+# ---------------------------------------------------------------------------
+# «АльтСвязь 2.0.7»: нативный P2P WebRTC — сигнализация звонка через сервер
+# ---------------------------------------------------------------------------
+_CALL_SIGNALS = {}
+_CALL_SIGNAL_SEQ = 0
+CALL_SIGNAL_TTL_SEC = 90.0
+
+
+def _call_resolve_peer(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    conn = _db_conn()
+    try:
+        return _call_peer_user_key(conn, raw)
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _call_signal_store(peer_key, payload):
+    """Кладёт сигнал в очередь получателя и мгновенно шлёт его по WebSocket."""
+    global _CALL_SIGNAL_SEQ
+    now = time.time()
+    _CALL_SIGNAL_SEQ += 1
+    item = dict(payload or {})
+    item["id"] = _CALL_SIGNAL_SEQ
+    item["ts"] = now
+    if not peer_key:
+        return item["id"]
+    lst = _CALL_SIGNALS.get(peer_key) or []
+    lst = [x for x in lst if now - float(x.get("ts") or 0) <= CALL_SIGNAL_TTL_SEC]
+    lst.append(item)
+    _CALL_SIGNALS[peer_key] = lst[-120:]
+    event = {k: v for k, v in item.items() if k != "ts"}
+    _ws_broadcast([peer_key], event)
+    return item["id"]
+
+
+def _call_peer_from_body(user_key, body, inv=None):
+    if inv and inv.get("from_key"):
+        return inv.get("from_key", "")
+    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
+    return _call_resolve_peer(raw_peer) if raw_peer else ""
+
+
+async def api_calls_answer(request):
+    """POST /api/calls/answer — собеседник принял входящий звонок (call_answer)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    inv = _CALL_INVITES.pop(user_key, None)
+    peer = _call_peer_from_body(user_key, body, inv)
+    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    audio_only = bool(body.get("audio_only", inv.get("audio_only", True) if inv else True))
+    if peer and peer != user_key:
+        _ws_broadcast([peer], {
+            "type": "call_answer",
+            "from": user_key,
+            "from_key": user_key,
+            "room": room,
+            "audio_only": audio_only,
+        })
+    return web.json_response({"ok": True, "answered": True, "peer_key": peer, "room": room})
+
+
+async def api_calls_reject(request):
+    """POST /api/calls/reject — собеседник отклонил входящий звонок (call_reject)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    inv = _CALL_INVITES.pop(user_key, None) if user_key else None
+    peer = _call_peer_from_body(user_key, body, inv)
+    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    if peer and peer != user_key:
+        _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
+        _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
+    return web.json_response({"ok": True, "rejected": True})
+
+
+async def api_calls_end(request):
+    """POST /api/calls/end — завершение активного звонка (call_end)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    inv = _CALL_INVITES.pop(user_key, None)
+    peer = _call_peer_from_body(user_key, body, inv)
+    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    if peer and peer != user_key:
+        _ws_broadcast([peer], {"type": "call_end", "from": user_key, "room": room})
+    return web.json_response({"ok": True, "ended": True})
+
+
+async def api_calls_signal(request):
+    """POST /api/calls/signal — WebRTC SDP/ICE сигнал собеседнику.
+
+    Тело: {peer|code|to, room, type: "offer"|"answer"|"ice", sdp?, candidate?,
+           sdpMid?, sdpMLineIndex?}. События: webrtc_offer / webrtc_answer / webrtc_ice.
+    """
+    rate_err = _rate_limited(request)
+    if rate_err:
+        return web.json_response({"ok": False, "error": rate_err}, status=429)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
+    peer_key = _call_resolve_peer(raw_peer)
+    if not peer_key or peer_key == "guest":
+        return web.json_response({"ok": False, "error": "Собеседник не найден"}, status=404)
+    raw_type = str(body.get("type") or "").strip().lower()
+    room = str(body.get("room") or "")[:64]
+    if raw_type == "offer":
+        event_type = "webrtc_offer"
+    elif raw_type == "answer":
+        event_type = "webrtc_answer"
+    elif raw_type == "ice":
+        event_type = "webrtc_ice"
+    else:
+        return web.json_response({"ok": False, "error": "Неизвестный тип сигнала"}, status=400)
+    event = {
+        "type": event_type,
+        "from": user_key,
+        "from_key": user_key,
+        "room": room,
+    }
+    if event_type == "webrtc_ice":
+        event["candidate"] = body.get("candidate")
+        if body.get("sdpMid") is not None:
+            event["sdpMid"] = body.get("sdpMid")
+        if body.get("sdpMLineIndex") is not None:
+            event["sdpMLineIndex"] = body.get("sdpMLineIndex")
+    else:
+        event["sdp"] = str(body.get("sdp") or "")
+    sid = _call_signal_store(peer_key, event)
+    return web.json_response({"ok": True, "id": sid, "to": peer_key})
+
+
+async def api_calls_signals(request):
+    """GET /api/calls/signals?since=<id> — очередь WebRTC-сигналов (резерв для WebSocket)."""
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "signals": []}, status=401)
+    try:
+        since = int(request.query.get("since") or 0)
+    except (TypeError, ValueError):
+        since = 0
+    now = time.time()
+    lst = _CALL_SIGNALS.get(user_key) or []
+    alive = [x for x in lst if now - float(x.get("ts") or 0) <= CALL_SIGNAL_TTL_SEC]
+    if alive or user_key in _CALL_SIGNALS:
+        _CALL_SIGNALS[user_key] = alive
+    out = [{k: v for k, v in x.items() if k != "ts"} for x in alive if int(x.get("id") or 0) > since]
+    return web.json_response({"ok": True, "signals": out})
 
 
 # ---------------------------------------------------------------------------
@@ -10888,10 +11089,15 @@ def _make_app():
     app.router.add_get("/api/search", api_search_all)
     # Живой индикатор «печатает...» (алиас /api/dm/typing).
     app.router.add_post("/api/typing", api_dm_typing)
-    # Входящие звонки: сигнал собеседнику, ожидающий звонок, отклонение.
+    # Входящие звонки: сигнал собеседнику, ожидающий звонок, отклонение и WebRTC-сигнализация.
     app.router.add_post("/api/calls/invite", api_calls_invite)
     app.router.add_get("/api/calls/pending", api_calls_pending)
     app.router.add_post("/api/calls/decline", api_calls_decline)
+    app.router.add_post("/api/calls/answer", api_calls_answer)
+    app.router.add_post("/api/calls/reject", api_calls_reject)
+    app.router.add_post("/api/calls/end", api_calls_end)
+    app.router.add_post("/api/calls/signal", api_calls_signal)
+    app.router.add_get("/api/calls/signals", api_calls_signals)
     # Удаление собственного аккаунта навсегда.
     app.router.add_post("/api/users/delete", api_users_delete)
     # Облачный бэкап приватного ключа E2EE (PBKDF2-SHA256 -> AES-256-GCM).
@@ -10931,6 +11137,7 @@ def _make_app():
     app.router.add_post("/api/profile/update", api_profile_update)
     app.router.add_post("/api/profile/details", api_profile_details)
     app.router.add_get("/api/user/profile", api_user_profile)
+    app.router.add_get("/api/users/profile", api_user_profile)
     # Автоматическая проверка личности (синяя галочка)
     app.router.add_post("/api/verification/auto-check", api_verification_auto_check)
     app.router.add_get("/api/verification/status", api_verification_status)
