@@ -483,6 +483,7 @@ _MIGRATION_COLUMNS = {
         ("security_fingerprint", "TEXT"),
         ("last_seen_at", "INTEGER DEFAULT 0"),
         ("last_seen_ts", "REAL DEFAULT 0"),
+        ("is_online", "INTEGER DEFAULT 0"),
         ("battery_pct", "INTEGER DEFAULT -1"),
         ("is_verified", "INTEGER DEFAULT 0"),
         ("verify_code", "TEXT DEFAULT ''"),
@@ -3466,25 +3467,57 @@ def _geo_city_for_ip(ip):
     return city
 
 
+def _offline_label_for(ts):
+    """Точный статус офлайн: «был(а) в сети в HH:mm» (локальное время сервера)."""
+    try:
+        ts = float(ts or 0)
+    except Exception:  # noqa: BLE001
+        return "был(а) недавно"
+    if ts <= 0:
+        return "был(а) недавно"
+    diff = max(0.0, time.time() - ts)
+    try:
+        dt = datetime.fromtimestamp(ts)
+    except Exception:  # noqa: BLE001
+        return "был(а) недавно"
+    if diff < 24 * 3600:
+        return "был(а) в сети в " + dt.strftime("%H:%M")
+    if diff < 48 * 3600:
+        return "был(а) вчера в " + dt.strftime("%H:%M")
+    return "был(а) " + dt.strftime("%d.%m в %H:%M")
+
+
 def _status_for(conn, user_key, chat_key, requester_user_key=None):
-    """Возвращает {is_online, online_label, last_seen_ts, last_seen_at, is_typing, battery_pct}."""
+    """Возвращает {is_online, online_label, last_seen_ts, last_seen_at, is_typing, battery_pct}.
+
+    Онлайн определяется явным флагом is_online (heartbeat каждые 15 сек, пока приложение
+    на экране) + свежестью last_seen_ts. При сворачивании/разрыве соединения флаг
+    сбрасывается мгновенно, а last_seen_ts хранит точное время ухода.
+    """
     empty = {
         "is_online": False, "online_label": "был(а) давно", "last_seen_at": 0,
         "last_seen_ts": 0.0, "is_typing": False, "battery_pct": -1,
     }
     try:
         row = conn.execute(
-            "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+            "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode, is_online "
+            "FROM chat_profiles WHERE user_key=?",
             (user_key,),
         ).fetchone()
     except Exception:
         try:
             row = conn.execute(
-                "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+                "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
                 (user_key,),
             ).fetchone()
         except Exception:
-            return empty
+            try:
+                row = conn.execute(
+                    "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
+                    (user_key,),
+                ).fetchone()
+            except Exception:
+                return empty
     if row is None:
         return empty
     keys = row.keys()
@@ -3496,7 +3529,14 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     effective_ts = last_seen_ts if last_seen_ts > 0 else float(last_seen or 0)
     battery = int(row["battery_pct"] if row["battery_pct"] is not None else -1)
     stealth = int(row["stealth_mode"] or 0)
-    online, label, ts_out = _online_label_for(effective_ts, stealth)
+    flag_online = bool(int(row["is_online"] or 0)) if "is_online" in keys else False
+    fresh = effective_ts > 0 and (time.time() - effective_ts) <= ONLINE_WINDOW_SEC
+    if stealth:
+        online, label, ts_out = False, "был(а) недавно", effective_ts
+    elif flag_online and fresh:
+        online, label, ts_out = True, "в сети", effective_ts
+    else:
+        online, label, ts_out = False, _offline_label_for(effective_ts), effective_ts
     is_typing = False
     if chat_key:
         is_typing = _typing_active(user_key, chat_key)
@@ -3508,6 +3548,27 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
         "is_typing": is_typing,
         "battery_pct": battery if (not stealth and requester_user_key != user_key) else -1,
     }
+
+
+def _mark_online_state(user_key, online, ts=None):
+    """Явно выставляет флаг присутствия is_online и точное время last_seen_ts."""
+    if not user_key or user_key == "guest":
+        return
+    now = float(ts) if ts is not None else time.time()
+    try:
+        conn = _db_conn()
+        try:
+            _ensure_profile(conn, user_key)
+            conn.execute(
+                "UPDATE chat_profiles SET is_online=?, last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+                (1 if online else 0, now, int(now), user_key),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    _PRESENCE_TOUCH[user_key] = now if online else 0.0
 
 
 def _norm_friend_code(code: str) -> str:
@@ -5477,11 +5538,15 @@ async def api_chat_people(request):
     rows = _dedup_people_rows(rows)
     out = []
     for r in rows:
-        st = _status_for(conn, r["user_key"], "", user_key)
-        av = _avatar_b64_for(conn, r["user_key"])
-        has_conv = _has_messages_for(conn, user_key, r["user_key"])
+        # В списке чатов — только реальные переписки (есть хотя бы 1 сообщение).
+        # Посторонние зарегистрированные люди находятся только через поиск.
+        has_conv = _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False
+        if not has_conv:
+            continue
         if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, "", r["friend_code"]):
             continue
+        st = _status_for(conn, r["user_key"], "", user_key)
+        av = _avatar_b64_for(conn, r["user_key"])
         out.append({
             "user_key": r["user_key"],
             "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
@@ -5497,8 +5562,9 @@ async def api_chat_people(request):
             "battery_pct": st.get("battery_pct", -1),
             "verified": bool(r["is_verified"]),
             "is_verified": bool(r["is_verified"]),
+            "is_creator": _is_creator_profile_row(r),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
-            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
+            "has_conversation": True,
         })
     conn.close()
     return web.json_response({"ok": True, "people": out})
@@ -5634,6 +5700,125 @@ async def api_friends_list(request):
     return web.json_response({"ok": True, "friends": out})
 
 
+async def api_chats(request):
+    """GET /api/chats — список чатов пользователя.
+
+    Возвращает ТОЛЬКО системные чаты («Поддержка», «Избранное») и реальные
+    переписки (есть хотя бы 1 сообщение между пользователями). Посторонние
+    зарегистрированные люди сюда не попадают — они находятся через поиск
+    (/api/users/search) и появляются в чатах после первого сообщения.
+    """
+    user_key, _fp, _ip = _resolve_identity(request)
+    if not user_key or user_key == "guest":
+        return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
+    conn = _db_conn()
+    try:
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        rows = conn.execute(
+            "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, "
+            "pf.is_verified, pf.last_seen_ts, pf.last_seen_at FROM chat_friends f "
+            "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
+            (user_key,),
+        ).fetchall()
+        rows = _dedup_people_rows(rows)
+        now_ts = time.time()
+        conversations = []
+        for r in rows:
+            fk = r["user_key"]
+            if not _has_messages_for(conn, user_key, fk):
+                continue
+            last = conn.execute(
+                "SELECT id, user_key, text, created, attachment_type FROM community_messages "
+                "WHERE ((user_key=? AND to_key=?) OR (user_key=? AND to_key=?)) "
+                "AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?) "
+                "ORDER BY id DESC LIMIT 1",
+                (user_key, fk, fk, user_key, now_ts),
+            ).fetchone()
+            if last is None:
+                continue
+            st = _status_for(conn, fk, r["friend_code"] or "", user_key)
+            av = _avatar_b64_for(conn, fk)
+            conversations.append({
+                "id": fk,
+                "type": "user",
+                "user_key": fk,
+                "code": r["friend_code"] or "",
+                "username": r["username"] or "",
+                "title": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
+                "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+                "is_online": st.get("is_online", False),
+                "online_label": st.get("online_label", ""),
+                "last_seen_at": st.get("last_seen_at", 0),
+                "last_seen_ts": st.get("last_seen_ts", 0),
+                "verified": bool(r["is_verified"]),
+                "is_verified": bool(r["is_verified"]),
+                "is_creator": _is_creator_profile_row(r),
+                "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
+                "last_message": {
+                    "id": last["id"],
+                    "text": html_escape(_msg_decrypt(last["text"] or "")) if last["text"] else "",
+                    "mine": bool(last["user_key"] == user_key),
+                    "created": last["created"] or "",
+                    "attachment_type": last["attachment_type"] or "text",
+                },
+                "unread": 0,
+            })
+        conversations.sort(key=lambda t: float(t.get("last_seen_ts") or 0), reverse=True)
+        support_unread = 0
+        try:
+            sr = conn.execute(
+                "SELECT COUNT(*) AS c FROM support_chat WHERE user_key=? AND sender='support' "
+                "AND COALESCE(is_read,0)=0",
+                (user_key,),
+            ).fetchone()
+            support_unread = int(sr["c"] or 0) if sr else 0
+        except sqlite3.Error:
+            support_unread = 0
+        last_fav = None
+        try:
+            last_fav = conn.execute(
+                "SELECT id, text, created FROM community_messages "
+                "WHERE user_key=? AND to_key=? ORDER BY id DESC LIMIT 1",
+                (user_key, user_key),
+            ).fetchone()
+        except sqlite3.Error:
+            last_fav = None
+    finally:
+        conn.close()
+    system_chats = [
+        {
+            "id": "support", "type": "support", "title": "Поддержка",
+            "subtitle": "Официальная поддержка АльтСвязь",
+            "verified": True, "unread": support_unread, "pinned": True,
+        },
+        {
+            "id": "favorites", "type": "favorites", "title": "Избранное",
+            "subtitle": (html_escape(_msg_decrypt(last_fav["text"] or "")) if last_fav and last_fav["text"] else "Заметки, фото и файлы"),
+            "pinned": True, "last_message": {
+                "id": last_fav["id"], "text": html_escape(_msg_decrypt(last_fav["text"] or "")) if last_fav and last_fav["text"] else "",
+                "created": last_fav["created"] if last_fav else "",
+            } if last_fav else None,
+        },
+    ]
+    return web.json_response({
+        "ok": True,
+        "chats": system_chats + conversations,
+        "system": system_chats,
+        "conversations": conversations,
+        "count": len(system_chats) + len(conversations),
+    })
+
+
+async def api_dm_get_peer(request):
+    """GET /api/messages/{peer_id} — история диалога с пользователем (алиас /api/dm)."""
+    peer_id = (request.match_info.get("peer_id") or "").strip()
+    url = request.rel_url.with_query({"code": peer_id})
+    return await api_dm_get(request.clone(rel_url=url))
+
+
 async def api_dm_post(request):
     rate_err = _rate_limited(request)
     if rate_err:
@@ -5643,7 +5828,8 @@ async def api_dm_post(request):
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "Некорректный JSON"}, status=400)
     user_key, _fp, _ip = _resolve_identity(request)
-    raw_code = (body.get("code") or "").strip()
+    raw_code = (body.get("code") or body.get("peer_id") or body.get("to")
+                or body.get("user_key") or body.get("username") or "").strip()
     code = _norm_friend_code(raw_code)
     text = (body.get("text") or "").strip()
     attachment_type = (body.get("attachment_type") or "text").strip().lower()
@@ -5664,9 +5850,6 @@ async def api_dm_post(request):
         ttl_sec = 0
     if not code and not raw_code:
         return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
-    # Сообщение самому себе: принимаем и friend_code, и user_key прямо в code.
-    if not code and raw_code and raw_code != user_key:
-        return web.json_response({"ok": False, "error": "Нужен код друга"}, status=400)
     if not text and not attachment_b64:
         return web.json_response({"ok": False, "error": "Нужен текст или вложение"}, status=400)
     # Если у собеседника ещё нет E2EE-ключа, клиент присылает обычный текст:
@@ -5680,46 +5863,61 @@ async def api_dm_post(request):
         return web.json_response({"ok": False, "error": "Слишком много сообщений. Подождите несколько секунд."}, status=429)
     conn = _db_conn()
     friend = None
-    if code:
-        friend = conn.execute(
-            "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
-        ).fetchone()
-    if not friend and raw_code == user_key:
-        friend = conn.execute(
-            "SELECT user_key FROM chat_profiles WHERE user_key=?", (raw_code,)
-        ).fetchone()
-    if not friend:
-        conn.close()
-        return web.json_response({"ok": False, "error": "Получатель не найден"}, status=404)
-    is_self = friend["user_key"] == user_key
-    is_friend = True
-    privacy_blocked = False
-    if not is_self:
-        # Разрешаем только друзьям (защита от спама).
-        is_friend = conn.execute(
-            "SELECT 1 FROM chat_friends WHERE user_key=? AND friend_key=?",
-            (user_key, friend["user_key"]),
-        ).fetchone()
-        # Настройка получателя «Кто может писать мне» (создатель может писать всегда).
-        if is_friend and not _is_creator_user_key(conn, user_key):
-            recipient_privacy = _dm_privacy_for(conn, friend["user_key"])
+    try:
+        if code:
+            friend = conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+            ).fetchone()
+        if not friend and raw_code:
+            friend = conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE user_key=?", (raw_code,)
+            ).fetchone()
+        if not friend and raw_code:
+            uname = raw_code.strip().lower().lstrip("@")
+            if uname:
+                friend = conn.execute(
+                    "SELECT user_key FROM chat_profiles WHERE LOWER(username)=?", (uname,)
+                ).fetchone()
+        if not friend:
+            return web.json_response({"ok": False, "error": "Получатель не найден"}, status=404)
+        peer_key = friend["user_key"]
+        is_self = peer_key == user_key
+        privacy_blocked = False
+        if not is_self and not _is_creator_user_key(conn, user_key):
+            recipient_privacy = _dm_privacy_for(conn, peer_key)
             if recipient_privacy == "nobody":
                 privacy_blocked = True
-            elif recipient_privacy == "contacts" and not _has_messages_for(conn, user_key, friend["user_key"]):
+            elif recipient_privacy == "contacts" and not _has_messages_for(conn, user_key, peer_key):
                 privacy_blocked = True
-    conn.close()
-    if is_friend and privacy_blocked:
-        return web.json_response(
-            {"ok": False, "error": "Пользователь ограничил круг лиц, которые могут ему писать"},
-            status=403,
-        )
-    if not is_friend:
-        return web.json_response({"ok": False, "error": "Можно писать только друзьям"}, status=403)
+        if privacy_blocked:
+            return web.json_response(
+                {"ok": False, "error": "Пользователь ограничил круг лиц, которые могут ему писать"},
+                status=403,
+            )
+        if not is_self:
+            # Любой пользователь может написать найденному через поиск собеседнику.
+            # После первого сообщения пара появляется в списке чатов у обоих.
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_friends(user_key, friend_key) VALUES(?,?)",
+                    (user_key, peer_key),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_friends(user_key, friend_key) VALUES(?,?)",
+                    (peer_key, user_key),
+                )
+                conn.commit()
+            except sqlite3.Error:
+                pass
+    finally:
+        conn.close()
     # Самому себе: user_key записи = to_key (оба равны собственному ключу).
     msg = _send_msg(
-        friend["user_key"] if is_self else user_key, friend["user_key"], text,
+        peer_key if is_self else user_key, peer_key, text,
         attachment_b64, attachment_type, duration_ms, ttl_sec=ttl_sec,
     )
+    # Мгновенная WebSocket-рассылка обоим участникам диалога.
+    _ws_notify_dm(peer_key, user_key, msg)
     return web.json_response({"ok": True, "message": msg})
 
 
@@ -5750,11 +5948,19 @@ async def api_dm_get(request):
         friend = conn.execute(
             "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE friend_code=?", (code,)
         ).fetchone()
-    # Чат с самим собой («Избранное»): code может быть собственным user_key.
-    if not friend and raw_code == user_key:
+    # code может быть user_key собеседника (GET /api/messages/{peer_id})
+    # или собственным user_key («Избранное»).
+    if not friend and raw_code:
         friend = conn.execute(
             "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE user_key=?", (raw_code,)
         ).fetchone()
+    if not friend and raw_code:
+        uname = raw_code.strip().lower().lstrip("@")
+        if uname:
+            friend = conn.execute(
+                "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE LOWER(username)=?",
+                (uname,),
+            ).fetchone()
     if not friend:
         conn.close()
         return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
@@ -5951,6 +6157,9 @@ async def api_dm_threads(request):
                 ).fetchone()
             except sqlite3.Error:
                 last = None
+            # Список диалогов = только реальные переписки (хотя бы 1 сообщение).
+            if last is None:
+                continue
             out.append({
                 "user_key": fk,
                 "code": fc,
@@ -6263,10 +6472,17 @@ async def api_chat_ping(request):
     try:
         _ensure_profile(conn, user_key)
         now_ts = time.time()
-        conn.execute(
-            "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=?, battery_pct=? WHERE user_key=?",
-            (int(now_ts), now_ts, battery, user_key),
-        )
+        try:
+            conn.execute(
+                "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=?, battery_pct=?, is_online=1 "
+                "WHERE user_key=?",
+                (int(now_ts), now_ts, battery, user_key),
+            )
+        except sqlite3.Error:
+            conn.execute(
+                "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=?, battery_pct=? WHERE user_key=?",
+                (int(now_ts), now_ts, battery, user_key),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -6288,17 +6504,23 @@ async def api_chat_offline(request):
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
-        off_ts = time.time() - 65
-        conn.execute(
-            "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=? WHERE user_key=?",
-            (int(off_ts), off_ts, user_key),
-        )
+        off_ts = time.time()
+        try:
+            conn.execute(
+                "UPDATE chat_profiles SET is_online=0, last_seen_at=?, last_seen_ts=? WHERE user_key=?",
+                (int(off_ts), off_ts, user_key),
+            )
+        except sqlite3.Error:
+            conn.execute(
+                "UPDATE chat_profiles SET last_seen_at=?, last_seen_ts=? WHERE user_key=?",
+                (int(off_ts), off_ts, user_key),
+            )
         conn.commit()
     finally:
         conn.close()
     _PRESENCE_TOUCH[user_key] = 0.0
     _typing_clear(user_key)
-    return web.json_response({"ok": True})
+    return web.json_response({"ok": True, "is_online": False, "last_seen_ts": off_ts})
 
 
 async def api_presence_ping(request):
@@ -6322,10 +6544,16 @@ async def api_presence_ping(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        conn.execute(
-            "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
-            (now, int(now), user_key),
-        )
+        try:
+            conn.execute(
+                "UPDATE chat_profiles SET is_online=1, last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+                (now, int(now), user_key),
+            )
+        except sqlite3.Error:
+            conn.execute(
+                "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+                (now, int(now), user_key),
+            )
         if token_hash:
             try:
                 conn.execute("UPDATE auth_sessions SET last_active=? WHERE token=?", (now, token_hash))
@@ -6353,7 +6581,7 @@ async def api_presence_offline(request):
         user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не удалось распознать пользователя"}, status=400)
-    off_ts = time.time() - 65
+    off_ts = time.time()
     conn = _db_conn()
     try:
         _ensure_profile(conn, user_key)
@@ -6361,10 +6589,16 @@ async def api_presence_offline(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        conn.execute(
-            "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
-            (off_ts, int(off_ts), user_key),
-        )
+        try:
+            conn.execute(
+                "UPDATE chat_profiles SET is_online=0, last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+                (off_ts, int(off_ts), user_key),
+            )
+        except sqlite3.Error:
+            conn.execute(
+                "UPDATE chat_profiles SET last_seen_ts=?, last_seen_at=? WHERE user_key=?",
+                (off_ts, int(off_ts), user_key),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -9502,6 +9736,94 @@ async def _stories_cleanup_loop(app):
         pass
 
 
+# ---------------------------------------------------------------------------
+# WebSocket: реальное присутствие «в сети» и мгновенная рассылка сообщений
+# ---------------------------------------------------------------------------
+_WS_CLIENTS = {}
+
+
+def _ws_broadcast(user_keys, payload):
+    """Отправляет JSON-событие всем открытым WebSocket-сессиям указанных пользователей."""
+    targets = [uk for uk in (user_keys or []) if uk and uk != "guest"]
+    if not targets:
+        return
+    try:
+        loop = asyncio.get_event_loop()
+    except Exception:  # noqa: BLE001
+        return
+    if loop.is_closed():
+        return
+    for uk in targets:
+        for ws in list(_WS_CLIENTS.get(uk, ())):
+            try:
+                loop.create_task(ws.send_json(payload))
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _ws_notify_dm(peer_key, sender_key, msg):
+    """Мгновенная доставка нового личного сообщения через WebSocket."""
+    payload = {"type": "message", "peer": sender_key, "message": msg}
+    _ws_broadcast([peer_key, sender_key], payload)
+
+
+async def api_ws(request):
+    """GET /ws?token=... — WebSocket пользователя.
+
+    Пока соединение открыто, пользователь считается онлайн (is_online=1).
+    При разрыве соединения (если других WS-сессий нет) — мгновенно офлайн
+    с точным временем last_seen_ts = now.
+    """
+    token = (request.query.get("token") or "").strip()
+    if not token:
+        token = _session_token_from_request(request)
+    user_key = _session_user_key(token) if token else ""
+    if not user_key:
+        user_key = (request.query.get("user_key") or "").strip()
+    if not user_key:
+        user_key = _user_key(request)
+    ws = web.WebSocketResponse(heartbeat=25, max_msg_size=65536)
+    await ws.prepare(request)
+    registered = bool(user_key and user_key != "guest")
+    if registered:
+        _WS_CLIENTS.setdefault(user_key, set()).add(ws)
+        _mark_online_state(user_key, True)
+    try:
+        await ws.send_json({"type": "hello", "user_key": user_key, "ts": time.time(), "is_online": registered})
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except Exception:  # noqa: BLE001
+                    data = {}
+                mtype = str(data.get("type") or "").lower()
+                if mtype in ("ping", "heartbeat"):
+                    if registered:
+                        _mark_online_state(user_key, True)
+                    try:
+                        await ws.send_json({"type": "pong", "ts": time.time()})
+                    except Exception:  # noqa: BLE001
+                        break
+                elif mtype == "typing":
+                    peer = str(data.get("peer") or data.get("to") or "").strip()
+                    if peer:
+                        _ws_broadcast([peer], {"type": "typing", "from": user_key})
+                elif mtype == "offline":
+                    if registered:
+                        _mark_online_state(user_key, False)
+            elif msg.type == web.WSMsgType.ERROR:
+                break
+    finally:
+        if registered:
+            conns = _WS_CLIENTS.get(user_key)
+            if conns is not None:
+                conns.discard(ws)
+                if not conns:
+                    _WS_CLIENTS.pop(user_key, None)
+                    _mark_online_state(user_key, False)
+    return ws
+
+
 async def _on_app_startup(app):
     app["stories_cleanup_task"] = asyncio.ensure_future(_stories_cleanup_loop(app))
 
@@ -9548,6 +9870,16 @@ def _make_app():
     app.router.add_get("/api/dm/threads", api_dm_threads)
     app.router.add_post("/api/dm/typing", api_dm_typing)
     app.router.add_post("/api/dm/react", api_dm_react)
+    # Список чатов: только системные + реальные переписки (с хотя бы 1 сообщением).
+    app.router.add_get("/api/chats", api_chats)
+    # Алиасы отправки/чтения личных сообщений.
+    app.router.add_post("/api/messages/send", api_dm_post)
+    app.router.add_get("/api/messages/{peer_id}", api_dm_get_peer)
+    # Живое присутствие по heartbeat/offline (алиасы /api/presence/*).
+    app.router.add_post("/api/users/heartbeat", api_presence_ping)
+    app.router.add_post("/api/users/offline", api_presence_offline)
+    # WebSocket: онлайн-присутствие и мгновенная доставка сообщений.
+    app.router.add_get("/ws", api_ws)
     # Мгновенный поиск пользователей по @username и имени (в т.ч. пустой запрос).
     app.router.add_get("/api/users/search", api_users_search)
     # Облачный бэкап приватного ключа E2EE (PBKDF2-SHA256 -> AES-256-GCM).
