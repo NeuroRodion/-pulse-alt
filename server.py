@@ -11296,6 +11296,27 @@ async def api_calls_signals(request):
     return web.json_response({"ok": True, "signals": out})
 
 
+async def api_call_page(request):  # noqa: ARG001
+    """GET /call.html — собственная страница WebRTC-звонка для WebView приложения.
+
+    Никакого Jitsi: браузерный RTCPeerConnection + getUserMedia + WebSocket
+    нашего сервера. Голос/видео идут напрямую между устройствами (P2P),
+    сигнализация — через /api/calls/signal и /ws.
+    """
+    path = os.path.join(BASE_DIR, "call.html")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            html = f.read()
+    except OSError:
+        return web.Response(status=404, text="call.html not found", content_type="text/plain")
+    return web.Response(
+        text=html,
+        content_type="text/html",
+        charset="utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 # ---------------------------------------------------------------------------
 # «АльтСвязь 2.0.6»: удаление собственного аккаунта навсегда
 # ---------------------------------------------------------------------------
@@ -11433,6 +11454,8 @@ def _make_app():
     app.router.add_post("/api/users/offline", api_presence_offline)
     # WebSocket: онлайн-присутствие и мгновенная доставка сообщений.
     app.router.add_get("/ws", api_ws)
+    # Собственная страница WebRTC-звонка для WebView (без Jitsi и нативных .so).
+    app.router.add_get("/call.html", api_call_page)
     # Мгновенный поиск пользователей по @username и имени (в т.ч. пустой запрос).
     app.router.add_get("/api/users/search", api_users_search)
     # Единый мгновенный поиск людей и каналов от 2 символов (АльтСвязь 2.0.6).

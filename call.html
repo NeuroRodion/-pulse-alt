@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>АльтСвязь — звонок</title>
+<style>
+  html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}
+  #remote{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+  #local{position:fixed;right:12px;top:56px;width:28vw;max-width:168px;aspect-ratio:3/4;object-fit:cover;border-radius:14px;background:#000;display:none}
+  body.audio #remote{width:1px;height:1px;opacity:.01;pointer-events:none}
+  body.audio #local{display:none!important}
+  body.video #local{display:block}
+</style>
+</head>
+<body>
+<video id="remote" autoplay playsinline></video>
+<video id="local" autoplay muted playsinline></video>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var room = q.get('room') || '';
+  var peer = q.get('peer') || '';
+  var uk = q.get('user_key') || '';
+  var token = q.get('token') || '';
+  var audioOnly = q.get('audio_only') === '1';
+  var isCaller = q.get('caller') === '1';
+  var bridge = window.AltSvyazBridge || {};
+  function notify(fn, arg) { try { if (bridge[fn]) bridge[fn](arg); } catch (e) {} }
+  document.body.className = audioOnly ? 'audio' : 'video';
+  var remote = document.getElementById('remote');
+  var local = document.getElementById('local');
+  var pc = null, ws = null, localStream = null, facing = 'user';
+  var wsOpen = false, mediaReady = false, offerSent = false, remoteSet = false;
+  var pendingIce = [], queued = [], seen = {}, lastId = 0;
+
+  function api(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-User-Key': uk, 'X-Session-Token': token},
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json(); });
+  }
+  function signal(type, extra) {
+    var body = Object.assign({peer: peer, room: room, type: type}, extra || {});
+    return api('/api/calls/signal', body).catch(function () {});
+  }
+
+  function createPc() {
+    pc = new RTCPeerConnection({
+      iceServers: [
+        {urls: 'stun:stun.l.google.com:19302'},
+        {urls: 'stun:stun1.l.google.com:19302'}
+      ]
+    });
+    pc.onicecandidate = function (e) {
+      if (e.candidate) {
+        signal('ice', {
+          candidate: e.candidate.candidate,
+          sdpMid: e.candidate.sdpMid,
+          sdpMLineIndex: e.candidate.sdpMLineIndex
+        });
+      }
+    };
+    pc.ontrack = function (e) {
+      var stream = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
+      remote.srcObject = stream;
+      try { remote.play(); } catch (err) {}
+      notify('onRemoteVideo', !audioOnly);
+    };
+    pc.onconnectionstatechange = function () {
+      var st = pc.connectionState;
+      if (st === 'connected' || st === 'completed') notify('onConnected');
+      else if (st === 'failed') notify('onFailed', 'Соединение не установлено');
+    };
+  }
+
+  function maybeOffer() {
+    if (!isCaller || offerSent || !mediaReady || !wsOpen) return;
+    offerSent = true;
+    pc.createOffer().then(function (offer) {
+      return pc.setLocalDescription(offer).then(function () {
+        return signal('offer', {sdp: offer.sdp});
+      });
+    }).catch(function () { notify('onFailed', 'Не удалось начать звонок'); });
+  }
+
+  function flushIce() {
+    var list = pendingIce.splice(0);
+    return list.reduce(function (chain, c) {
+      return chain.then(function () { return pc.addIceCandidate(c).catch(function () {}); });
+    }, Promise.resolve());
+  }
+
+  function handleSignal(sig) {
+    if (!sig || !sig.type) return Promise.resolve();
+    var sigRoom = sig.room || '';
+    if (sigRoom && room && sigRoom !== room) return Promise.resolve();
+    var id = sig.id || 0;
+    if (id) {
+      if (seen[id]) return Promise.resolve();
+      seen[id] = true;
+      if (id > lastId) lastId = id;
+    }
+    var t = sig.type;
+    if (t === 'webrtc_offer' && !isCaller) {
+      if (remoteSet) return Promise.resolve();
+      remoteSet = true;
+      return pc.setRemoteDescription({type: 'offer', sdp: sig.sdp || ''})
+        .then(flushIce)
+        .then(function () { return pc.createAnswer(); })
+        .then(function (ans) {
+          return pc.setLocalDescription(ans).then(function () {
+            return signal('answer', {sdp: ans.sdp});
+          });
+        }).catch(function () {});
+    }
+    if (t === 'webrtc_answer' && isCaller) {
+      if (remoteSet || !sig.sdp) return Promise.resolve();
+      remoteSet = true;
+      return pc.setRemoteDescription({type: 'answer', sdp: sig.sdp})
+        .then(flushIce).catch(function () {});
+    }
+    if (t === 'webrtc_ice') {
+      var c = sig.candidate;
+      if (c && typeof c === 'object') c = c.candidate;
+      if (!c) return Promise.resolve();
+      var init = {candidate: c, sdpMid: sig.sdpMid, sdpMLineIndex: sig.sdpMLineIndex};
+      if (!remoteSet) { pendingIce.push(init); return Promise.resolve(); }
+      return pc.addIceCandidate(init).catch(function () {});
+    }
+    if (t === 'call_end' || t === 'call_reject' || t === 'call_declined') {
+      notify('onFailed', 'Звонок завершён');
+    }
+    return Promise.resolve();
+  }
+
+  function drain() {
+    if (!mediaReady || !pc) return;
+    while (queued.length) { handleSignal(queued.shift()); }
+  }
+
+  function onEvent(obj) {
+    if (!obj || !obj.type) return;
+    if (!mediaReady || !pc) { queued.push(obj); return; }
+    handleSignal(obj);
+  }
+
+  function connectWs() {
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws?user_key=' + encodeURIComponent(uk) +
+      '&token=' + encodeURIComponent(token));
+    ws.onopen = function () {
+      wsOpen = true;
+      try { ws.send(JSON.stringify({type: 'ping'})); } catch (e) {}
+      maybeOffer();
+    };
+    ws.onmessage = function (e) {
+      try { onEvent(JSON.parse(e.data)); } catch (err) {}
+    };
+    ws.onclose = function () {
+      wsOpen = false;
+      setTimeout(function () { try { connectWs(); } catch (err) {} }, 1500);
+    };
+    ws.onerror = function () {};
+    setInterval(function () {
+      try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'ping'})); } catch (e) {}
+    }, 20000);
+  }
+
+  // Резервный опрос очереди сигналов сервера: offer/answer/ICE не теряются.
+  setInterval(function () {
+    fetch('/api/calls/signals?since=' + lastId, {
+      headers: {'X-User-Key': uk, 'X-Session-Token': token}
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      (j.signals || []).forEach(onEvent);
+    }).catch(function () {});
+  }, 1000);
+
+  function startMedia() {
+    var constraints = {audio: true, video: audioOnly ? false : {facingMode: facing}};
+    return navigator.mediaDevices.getUserMedia(constraints).then(function (stream) {
+      localStream = stream;
+      local.srcObject = stream;
+      try { local.play(); } catch (e) {}
+      stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
+      mediaReady = true;
+      drain();
+      maybeOffer();
+    });
+  }
+
+  window.AltSvyazCall = {
+    setMic: function (on) {
+      if (!localStream) return;
+      localStream.getAudioTracks().forEach(function (t) { t.enabled = !!on; });
+    },
+    setVideo: function (on) {
+      if (!localStream) return;
+      localStream.getVideoTracks().forEach(function (t) { t.enabled = !!on; });
+    },
+    switchCamera: function () {
+      if (audioOnly || !localStream || !pc) return;
+      var tracks = localStream.getVideoTracks();
+      if (!tracks.length) return;
+      facing = (facing === 'user') ? 'environment' : 'user';
+      navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: facing}}).then(function (fresh) {
+        var nt = fresh.getVideoTracks()[0];
+        var sender = pc.getSenders().filter(function (s) { return s.track && s.track.kind === 'video'; })[0];
+        if (sender) sender.replaceTrack(nt);
+        try { localStream.removeTrack(tracks[0]); tracks[0].stop(); } catch (e) {}
+        localStream.addTrack(nt);
+        local.srcObject = localStream;
+      }).catch(function () {});
+    }
+  };
+
+  try {
+    createPc();
+    connectWs();
+    startMedia().catch(function () {
+      notify('onFailed', 'Нет доступа к микрофону или камере');
+    });
+  } catch (e) {
+    notify('onFailed', 'Звонок недоступен на этом устройстве');
+  }
+})();
+</script>
+</body>
+</html>
