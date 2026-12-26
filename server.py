@@ -9917,6 +9917,12 @@ async def api_room_members(request):
         total_count = len(members)
         # Онлайн-участники — в начале списка.
         members.sort(key=lambda m: (not m["is_online"], m["display_name"].lower()))
+        members_hidden = bool(room_key == "channel" and not requester_is_creator)
+        if members_hidden:
+            # Список подписчиков официального канала виден только его владельцу.
+            # Обычные пользователи видят лишь реальный счётчик подписчиков.
+            members = []
+            online_count = 0
     finally:
         conn.close()
     return web.json_response({
@@ -9926,6 +9932,7 @@ async def api_room_members(request):
         "total_count": total_count,
         "online_count": online_count,
         "members": members[:500],
+        "members_hidden": members_hidden,
     })
 
 
@@ -9997,6 +10004,76 @@ async def api_channel_status(request):
         "subscribed": bool(info["subscribed"]),
         "subscribers": int(info["subscribers"]),
         "channel": info,
+    })
+
+
+async def api_channel_subscribers(request):
+    """GET /api/channel/subscribers — подписчики «АльтСвязь · Новости» для владельца канала.
+
+    Список доступен только создателю (is_creator == true); обычным пользователям
+    возвращается 403. Сам аккаунт создателя в список не включается.
+    """
+    user_key, _fp, _ip = _resolve_identity(request)
+    conn = _db_conn()
+    try:
+        _ensure_profile(conn, user_key)
+        try:
+            _run_migrations(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        if not _is_creator_user_key(conn, user_key):
+            return web.json_response(
+                {"ok": False, "error": "Список подписчиков доступен только владельцу канала"},
+                status=403,
+            )
+        rows = conn.execute(
+            "SELECT p.user_key, p.username, p.display_name, p.nickname, p.friend_code, p.is_verified "
+            "FROM channel_subscribers cs JOIN chat_profiles p ON p.user_key = cs.user_key "
+            "WHERE cs.channel_id = 0 ORDER BY cs.rowid ASC"
+        ).fetchall()
+        creator_keys = set()
+        try:
+            creator_keys.update(_creator_user_keys(conn))
+        except Exception:  # noqa: BLE001
+            pass
+        creator_keys.add(user_key)
+        subscribers = []
+        for r in rows:
+            uk = r["user_key"]
+            if not uk or uk in creator_keys:
+                continue
+            try:
+                if _is_creator_profile_row(r):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                st = _status_for(conn, uk, "", user_key)
+            except Exception:  # noqa: BLE001
+                st = {"is_online": False, "online_label": "был(а) давно"}
+            is_online = bool(st.get("is_online", False))
+            av = _avatar_b64_for(conn, uk)
+            display = (r["display_name"] or r["nickname"] or r["username"] or "Пользователь").strip()
+            subscribers.append({
+                "user_key": uk,
+                "username": r["username"] or "",
+                "display_name": html_escape(display),
+                "friend_code": r["friend_code"] or "",
+                "code": r["friend_code"] or "",
+                "avatar_b64": av,
+                "verified": bool(r["is_verified"]),
+                "is_verified": bool(r["is_verified"]),
+                "is_online": is_online,
+                "online_label": st.get("online_label", "") or ("в сети" if is_online else "был(а) давно"),
+            })
+        subscribers.sort(key=lambda m: (not m["is_online"], m["display_name"].lower()))
+    finally:
+        conn.close()
+    return web.json_response({
+        "ok": True,
+        "total_count": len(subscribers),
+        "online_count": sum(1 for m in subscribers if m["is_online"]),
+        "subscribers": subscribers[:500],
     })
 
 
@@ -10341,6 +10418,7 @@ def _make_app():
     # Самостоятельная подписка на канал «АльтСвязь · Новости» (без ручного добавления)
     app.router.add_post("/api/channel/subscribe", api_channel_subscribe)
     app.router.add_get("/api/channel/status", api_channel_status)
+    app.router.add_get("/api/channel/subscribers", api_channel_subscribers)
     # Онлайн-статусы и пользовательские каналы
     app.router.add_post("/api/chat/ping", api_chat_ping)
     app.router.add_post("/api/chat/offline", api_chat_offline)
