@@ -427,6 +427,41 @@ def _resolve_identity(request: web.Request):
         conn.close()
 
 
+def _allocate_new_account_key(conn, proposed_key: str, username: str) -> str:
+    """Возвращает чистый user_key для нового аккаунта.
+
+    Новый аккаунт не должен переиспользовать строку профиля другого аккаунта
+    (общее устройство / старый алиас), иначе он наследует is_verified/is_creator
+    и чужие данные. Если proposed_key уже занят другим @username — выдаём новый.
+    """
+    proposed = (proposed_key or "").strip()
+    uname = (username or "").strip().lower()
+    if proposed and proposed != "guest":
+        try:
+            row = conn.execute(
+                "SELECT username, is_verified, is_creator FROM chat_profiles WHERE user_key=?",
+                (proposed,),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is None:
+            return proposed
+        existing = (row["username"] or "").strip().lower()
+        if not existing or existing == uname:
+            return proposed
+    for _ in range(12):
+        candidate = "u_" + uuid.uuid4().hex[:16]
+        try:
+            taken = conn.execute(
+                "SELECT 1 FROM chat_profiles WHERE user_key=? LIMIT 1", (candidate,)
+            ).fetchone()
+        except sqlite3.Error:
+            taken = None
+        if taken is None:
+            return candidate
+    return "u_" + uuid.uuid4().hex
+
+
 # ---------------------------------------------------------------------------
 # База: Eдиная схема (лимиты, устройства, рефералы, оплата, бюджет, чат, отзывы)
 # ---------------------------------------------------------------------------
@@ -435,10 +470,9 @@ def _resolve_identity(request: web.Request):
 # CREATE TABLE IF NOT EXISTS не добавляет колонок в уже существующую таблицу,
 # поэтому проверяем текущие колонки через PRAGMA table_info и безопасно
 # добавляем недостающие через ALTER TABLE ADD COLUMN (в try/except).
-# Создатели АльтСвязь и официальный канал подтверждаются автоматически.
-CREATOR_USERNAMES = frozenset({
-    "rod_2026", "rodska_2026", "rodion_dev", "rod_2027", "rod_2025", "rids_2026",
-})
+# Главный аккаунт создателя АльтСвязь (синяя галочка только у него, у
+# официальной «Поддержки», канала «АльтСвязь · Новости» и одобренных модерацией).
+CREATOR_USERNAMES = frozenset({"rids_2026"})
 
 # Справочник медийных личностей: при совпадении имени пользователю
 # предлагается автоматическая проверка подлинности (needs_auto_verify).
@@ -519,6 +553,8 @@ _MIGRATION_COLUMNS = {
         ("is_online", "INTEGER DEFAULT 0"),
         ("battery_pct", "INTEGER DEFAULT -1"),
         ("is_verified", "INTEGER DEFAULT 0"),
+        ("is_creator", "INTEGER DEFAULT 0"),
+        ("verified_by_creator", "INTEGER DEFAULT 0"),
         ("verify_code", "TEXT DEFAULT ''"),
         ("dm_privacy", "TEXT DEFAULT 'all'"),
         ("notify_new_logins", "INTEGER DEFAULT 1"),
@@ -741,16 +777,35 @@ def _run_migrations(conn):
         )
     except sqlite3.Error:
         pass
-    # Синяя галочка остаётся только у создателя и одобренных заявок
-    # verification_requests (status='approved'); у обычных пользователей — 0.
+    # Флаг создателя жёстко привязан только к главному @username @rids_2026.
+    try:
+        ph_cr = ",".join("?" for _ in CREATOR_USERNAMES)
+        conn.execute(
+            f"UPDATE chat_profiles SET is_creator = CASE "
+            f"WHEN LOWER(COALESCE(username,'')) IN ({ph_cr}) THEN 1 ELSE 0 END",
+            tuple(CREATOR_USERNAMES),
+        )
+    except sqlite3.Error:
+        pass
+    # Синяя галочка остаётся только у главного создателя (@rids_2026) и
+    # одобренных через модерацию заявок verification_requests (status='approved').
+    # У обычных и новых пользователей — строго 0 (никаких привязок по устройству/алиасам).
     try:
         keep_keys = set()
         for row in conn.execute(
-            "SELECT user_key, username, display_name, nickname FROM chat_profiles"
+            "SELECT user_key, username, display_name, nickname, is_creator, verified_by_creator FROM chat_profiles"
         ).fetchall():
             uk = (row["user_key"] or "").strip()
-            if uk and _is_creator_profile_row(row):
+            if not uk:
+                continue
+            if _is_creator_profile_row(row):
                 keep_keys.add(uk)
+                continue
+            try:
+                if int(row["verified_by_creator"] or 0) == 1:
+                    keep_keys.add(uk)
+            except (KeyError, TypeError, ValueError):
+                pass
         try:
             has_vr = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verification_requests'"
@@ -1018,6 +1073,8 @@ def _db_conn():
                 last_seen_ts REAL DEFAULT 0,
                 battery_pct INTEGER DEFAULT -1,
                 is_verified INTEGER DEFAULT 0,
+                is_creator INTEGER DEFAULT 0,
+                verified_by_creator INTEGER DEFAULT 0,
                 verify_code TEXT DEFAULT '',
                 dm_privacy TEXT DEFAULT 'all',
                 notify_new_logins INTEGER DEFAULT 1,
@@ -1967,9 +2024,14 @@ def _verification_fields(conn, user_key, display_name):
         code, verified = _ensure_verify_code(conn, user_key)
     except Exception:  # noqa: BLE001
         code, verified = "", 0
+    try:
+        is_creator = bool(_is_creator_user_key(conn, user_key))
+    except Exception:  # noqa: BLE001
+        is_creator = False
     return {
         "is_verified": bool(verified),
         "verified": bool(verified),
+        "is_creator": is_creator,
         "verify_code": code,
         "needs_auto_verify": bool(_is_public_figure(display_name) and not verified),
     }
@@ -3583,36 +3645,46 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     }
     try:
         row = conn.execute(
-            "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode, is_online "
-            "FROM chat_profiles WHERE user_key=?",
+            "SELECT * FROM chat_profiles WHERE user_key=?",
             (user_key,),
         ).fetchone()
     except Exception:
-        try:
-            row = conn.execute(
-                "SELECT last_seen_at, last_seen_ts, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
-                (user_key,),
-            ).fetchone()
-        except Exception:
-            try:
-                row = conn.execute(
-                    "SELECT last_seen_at, battery_pct, stealth_mode FROM chat_profiles WHERE user_key=?",
-                    (user_key,),
-                ).fetchone()
-            except Exception:
-                return empty
+        return empty
     if row is None:
         return empty
     keys = row.keys()
-    last_seen = int(row["last_seen_at"] or 0)
+    last_seen = int(row["last_seen_at"] or 0) if "last_seen_at" in keys else 0
     try:
         last_seen_ts = float(row["last_seen_ts"] or 0) if "last_seen_ts" in keys else 0.0
     except Exception:
         last_seen_ts = 0.0
     effective_ts = last_seen_ts if last_seen_ts > 0 else float(last_seen or 0)
-    battery = int(row["battery_pct"] if row["battery_pct"] is not None else -1)
-    stealth = int(row["stealth_mode"] or 0)
+    battery = int(row["battery_pct"] or -1) if "battery_pct" in keys else -1
+    stealth = int(row["stealth_mode"] or 0) if "stealth_mode" in keys else 0
     flag_online = bool(int(row["is_online"] or 0)) if "is_online" in keys else False
+    has_ws = bool(_WS_CLIENTS.get(user_key))
+    # Если last_seen_ts пустой: для онлайн-пользователя подставляем текущее время,
+    # для остальных — дату создания профиля (created_at / created), чтобы клиент
+    # не показывал ложное «был(а) давно».
+    if effective_ts <= 0:
+        if flag_online or has_ws:
+            effective_ts = time.time()
+        else:
+            created_fallback = 0.0
+            if "created_at" in keys:
+                try:
+                    created_fallback = float(row["created_at"] or 0)
+                    if created_fallback > 1e11:
+                        created_fallback /= 1000.0
+                except (TypeError, ValueError):
+                    created_fallback = 0.0
+            if created_fallback <= 0 and "created" in keys and row["created"]:
+                try:
+                    created_fallback = datetime.fromisoformat(str(row["created"])).timestamp()
+                except Exception:  # noqa: BLE001
+                    created_fallback = 0.0
+            if created_fallback > 0:
+                effective_ts = created_fallback
     # Пол собеседника для короткой подписи («была 5 мин назад» / «был 5 мин назад» / «был(а)»).
     gender = ""
     try:
@@ -3624,7 +3696,6 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     except Exception:  # noqa: BLE001
         gender = ""
     # Строгий онлайн: открытый WebSocket ИЛИ heartbeat/POST не старше 25 секунд.
-    has_ws = bool(_WS_CLIENTS.get(user_key))
     fresh = effective_ts > 0 and (time.time() - effective_ts) <= ONLINE_WINDOW_SEC
     if stealth:
         online, label, ts_out = False, _short_offline_label(effective_ts, gender), effective_ts
@@ -3671,6 +3742,52 @@ def _norm_friend_code(code: str) -> str:
     c = (code or "").strip().upper()
     m = re.match(r"^PA-?([A-Z0-9]{4})$", c)
     return ("PA-" + m.group(1)) if m else ""
+
+
+def _find_profile_row(conn, ref: str):
+    """Ищет профиль по @username, user_key, коду PA-XXXX или старому алиасу устройства.
+
+    Возвращает строку chat_profiles (реальный @username и все поля) либо None.
+    """
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    try:
+        uname = ref.lstrip("@").strip().lower()
+        if uname:
+            row = conn.execute(
+                "SELECT * FROM chat_profiles WHERE LOWER(username)=? LIMIT 1", (uname,)
+            ).fetchone()
+            if row is not None:
+                return row
+        row = conn.execute(
+            "SELECT * FROM chat_profiles WHERE user_key=? LIMIT 1", (ref,)
+        ).fetchone()
+        if row is not None:
+            return row
+        code = _norm_friend_code(ref)
+        if code:
+            row = conn.execute(
+                "SELECT * FROM chat_profiles WHERE friend_code=? LIMIT 1", (code,)
+            ).fetchone()
+            if row is not None:
+                return row
+        try:
+            alias = conn.execute(
+                "SELECT user_key FROM device_aliases WHERE alias=? LIMIT 1", (ref,)
+            ).fetchone()
+            if alias and alias["user_key"]:
+                row = conn.execute(
+                    "SELECT * FROM chat_profiles WHERE user_key=? LIMIT 1",
+                    (alias["user_key"],),
+                ).fetchone()
+                if row is not None:
+                    return row
+        except sqlite3.Error:
+            pass
+    except sqlite3.Error:
+        return None
+    return None
 
 
 
@@ -3838,12 +3955,12 @@ def _has_messages_for(conn, user_key, other_key):
         return False
 
 def _is_creator_user_key(conn, user_key):
-    """Создатель ли пользователь (по @username / имени профиля)."""
+    """Создатель ли пользователь (строго по @rids_2026 / is_creator=1)."""
     if not user_key:
         return False
     try:
         row = conn.execute(
-            "SELECT username, display_name, nickname FROM chat_profiles WHERE user_key=?",
+            "SELECT username, display_name, nickname, is_creator FROM chat_profiles WHERE user_key=?",
             (user_key,),
         ).fetchone()
         return _is_creator_profile_row(row)
@@ -4737,7 +4854,10 @@ async def api_admin_user_verify(request):
             return web.json_response({"ok": False, "error": "Пользователь не найден"}, status=400)
         updated = []
         for uk in keys:
-            conn.execute("UPDATE chat_profiles SET is_verified=? WHERE user_key=?", (1 if want_verified else 0, uk))
+            conn.execute(
+                "UPDATE chat_profiles SET is_verified=?, verified_by_creator=? WHERE user_key=?",
+                (1 if want_verified else 0, 1 if want_verified else 0, uk),
+            )
             try:
                 conn.execute("UPDATE users SET is_verified=? WHERE user_key=?", (1 if want_verified else 0, uk))
             except sqlite3.Error:
@@ -5087,6 +5207,10 @@ async def api_auth_register(request):
         return web.json_response({"ok": False, "error": "Пароль минимум 6 символов"}, status=400)
 
     conn = _db_conn()
+    try:
+        _run_migrations(conn)
+    except Exception:  # noqa: BLE001
+        pass
     # Проверки на занятость.
     taken = conn.execute("SELECT 1 FROM chat_profiles WHERE username=?", (username,)).fetchone()
     if taken:
@@ -5101,13 +5225,22 @@ async def api_auth_register(request):
     p_hash = _hash_password(password, salt)
     key_backup_in = (body.get("encrypted_key_backup") or "").strip()
     with _DB_LOCK:
+        # Новый аккаунт получает собственный чистый user_key и строго
+        # is_verified=0, is_creator=0 (никакого наследования по устройству/алиасам).
+        user_key = _allocate_new_account_key(conn, user_key, username)
         _ensure_profile(conn, user_key)
         _ensure_user(conn, user_key, name)
+        is_main_creator = 1 if username in CREATOR_USERNAMES else 0
         conn.execute(
             "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
-            "password_hash=?, password_salt=? WHERE user_key=?",
-            (username, name, name, email, p_hash, salt, user_key),
+            "password_hash=?, password_salt=?, is_banned=0, is_verified=?, is_creator=?, "
+            "verified_by_creator=0, verify_code='' WHERE user_key=?",
+            (username, name, name, email, p_hash, salt, is_main_creator, is_main_creator, user_key),
         )
+        try:
+            conn.execute("UPDATE users SET is_verified=0 WHERE user_key=?", (user_key,))
+        except sqlite3.Error:
+            pass
         conn.commit()
     if key_backup_in:
         _save_encrypted_key_backup(conn, user_key, key_backup_in)
@@ -5324,17 +5457,26 @@ async def api_auth_quick(request):
 
             if row is None:
                 # ---- Автоматическая регистрация ----
+                # Чистый новый аккаунт: не переиспользуем чужой профиль с общего
+                # устройства/алиаса и жёстко обнуляем is_verified/is_creator.
+                user_key = _allocate_new_account_key(conn, user_key, username)
                 salt = _gen_password_salt()
                 p_hash = _hash_password(password, salt)
                 _ensure_profile(conn, user_key)
                 _ensure_user(conn, user_key, display_name)
+                is_main_creator = 1 if username in CREATOR_USERNAMES else 0
                 conn.execute(
                     "UPDATE chat_profiles SET username=?, display_name=?, nickname=?, email=?, "
-                    "password_hash=?, password_salt=?, is_banned=0, is_verified=0, verify_code='', "
-                    "is_pro=is_pro "
+                    "password_hash=?, password_salt=?, is_banned=0, is_verified=?, is_creator=?, "
+                    "verified_by_creator=0, verify_code='', is_pro=is_pro "
                     "WHERE user_key=?",
-                    (username, display_name, display_name, username, p_hash, salt, user_key),
+                    (username, display_name, display_name, username, p_hash, salt,
+                     is_main_creator, is_main_creator, user_key),
                 )
+                try:
+                    conn.execute("UPDATE users SET is_verified=0 WHERE user_key=?", (user_key,))
+                except sqlite3.Error:
+                    pass
                 conn.execute("UPDATE chat_profiles SET last_seen_ts=? WHERE user_key=?", (time.time(), user_key))
                 conn.commit()
                 key_backup_in = (body.get("encrypted_key_backup") or "").strip()
@@ -5860,13 +6002,17 @@ async def api_chats(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        rows = conn.execute(
-            "SELECT pf.user_key, pf.nickname, pf.username, pf.display_name, pf.friend_code, "
-            "pf.is_verified, pf.last_seen_ts, pf.last_seen_at FROM chat_friends f "
-            "JOIN chat_profiles pf ON pf.user_key=f.friend_key WHERE f.user_key=?",
-            (user_key,),
+        # Друзья могут быть записаны старым user_key/алиасом устройства —
+        # резолвим каждый профиль по username / user_key / device_aliases.
+        friend_refs = conn.execute(
+            "SELECT friend_key FROM chat_friends WHERE user_key=?", (user_key,)
         ).fetchall()
-        rows = _dedup_people_rows(rows)
+        resolved_rows = []
+        for fr in friend_refs:
+            prof = _find_profile_row(conn, fr["friend_key"] or "")
+            if prof is not None:
+                resolved_rows.append(prof)
+        rows = _dedup_people_rows(resolved_rows)
         now_ts = time.time()
         conversations = []
         for r in rows:
@@ -5884,14 +6030,17 @@ async def api_chats(request):
                 continue
             st = _status_for(conn, fk, r["friend_code"] or "", user_key)
             av = _avatar_b64_for(conn, fk)
+            real_username = (r["username"] or "").strip()
+            if real_username.upper().startswith("PA-"):
+                real_username = ""
             conversations.append({
                 "id": fk,
                 "type": "user",
                 "user_key": fk,
                 "code": r["friend_code"] or "",
-                "username": r["username"] or "",
-                "title": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
-                "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
+                "username": real_username,
+                "title": html_escape(r["display_name"] or r["nickname"] or real_username or ""),
+                "nick": html_escape(r["nickname"] or r["display_name"] or real_username or ""),
                 "is_online": st.get("is_online", False),
                 "online_label": st.get("online_label", ""),
                 "last_seen_at": st.get("last_seen_at", 0),
@@ -6031,20 +6180,9 @@ async def api_dm_post(request):
     conn = _db_conn()
     friend = None
     try:
-        if code:
-            friend = conn.execute(
-                "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
-            ).fetchone()
+        friend = _find_profile_row(conn, code) if code else None
         if not friend and raw_code:
-            friend = conn.execute(
-                "SELECT user_key FROM chat_profiles WHERE user_key=?", (raw_code,)
-            ).fetchone()
-        if not friend and raw_code:
-            uname = raw_code.strip().lower().lstrip("@")
-            if uname:
-                friend = conn.execute(
-                    "SELECT user_key FROM chat_profiles WHERE LOWER(username)=?", (uname,)
-                ).fetchone()
+            friend = _find_profile_row(conn, raw_code)
         if not friend:
             return web.json_response({"ok": False, "error": "Получатель не найден"}, status=404)
         peer_key = friend["user_key"]
@@ -6111,23 +6249,11 @@ async def api_dm_get(request):
     except sqlite3.Error:
         pass
     friend = None
+    # Ищем по @username, user_key, коду PA-XXXX и старым алиасам устройства.
     if code:
-        friend = conn.execute(
-            "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE friend_code=?", (code,)
-        ).fetchone()
-    # code может быть user_key собеседника (GET /api/messages/{peer_id})
-    # или собственным user_key («Избранное»).
+        friend = _find_profile_row(conn, code)
     if not friend and raw_code:
-        friend = conn.execute(
-            "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE user_key=?", (raw_code,)
-        ).fetchone()
-    if not friend and raw_code:
-        uname = raw_code.strip().lower().lstrip("@")
-        if uname:
-            friend = conn.execute(
-                "SELECT user_key, friend_code, is_verified, username FROM chat_profiles WHERE LOWER(username)=?",
-                (uname,),
-            ).fetchone()
+        friend = _find_profile_row(conn, raw_code)
     if not friend:
         conn.close()
         return web.json_response({"ok": False, "error": "Друг не найден"}, status=404)
@@ -6159,6 +6285,9 @@ async def api_dm_get(request):
         ).fetchall()
     my_fp = _security_fingerprint(conn, user_key)
     friend_fp = _security_fingerprint(conn, friend["user_key"])
+    peer_username = (friend["username"] or "").strip()
+    if peer_username.upper().startswith("PA-"):
+        peer_username = ""
     peer_status = _status_for(conn, friend["user_key"], friend["friend_code"], user_key)
     my_status = _status_for(conn, user_key, friend["friend_code"], friend["user_key"])
     peer_public_key = _public_key_for(conn, friend["user_key"])
@@ -6186,7 +6315,8 @@ async def api_dm_get(request):
         },
         "peer": {
             "user_key": friend["user_key"],
-            "username": (friend["username"] or "").strip(),
+            "username": peer_username,
+            "is_creator": _is_creator_profile_row(friend),
             "verified": bool(friend["is_verified"]),
             "is_verified": bool(friend["is_verified"]),
             "is_online": peer_status["is_online"],
@@ -8776,24 +8906,11 @@ async def api_user_profile(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        if target_key and target_key != user_key:
-            row = conn.execute(
-                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
-                "FROM chat_profiles WHERE user_key=?",
-                (target_key,),
-            ).fetchone()
-        elif target_username:
-            row = conn.execute(
-                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
-                "FROM chat_profiles WHERE LOWER(username)=?",
-                (target_username,),
-            ).fetchone()
+        # Ищем профиль по @username, user_key, коду PA-XXXX или старому алиасу устройства.
+        if (target_key and target_key != user_key) or target_username:
+            row = _find_profile_row(conn, target_key or target_username)
         else:
-            row = conn.execute(
-                "SELECT user_key, username, display_name, nickname, bio, mood_status, interests, is_verified, avatar_b64 "
-                "FROM chat_profiles WHERE user_key=?",
-                (user_key,),
-            ).fetchone()
+            row = _find_profile_row(conn, user_key)
         if not row:
             return web.json_response({"ok": False, "error": "Профиль не найден"}, status=404)
         display = (row["display_name"] or row["nickname"] or row["username"] or "").strip()
@@ -8809,16 +8926,20 @@ async def api_user_profile(request):
             st = {"is_online": False, "online_label": "", "last_seen_at": 0, "last_seen_ts": 0}
     finally:
         conn.close()
+    real_username = (row["username"] or "").strip()
+    if real_username.upper().startswith("PA-"):
+        real_username = ""
     return web.json_response({
         "ok": True,
         "user_key": row["user_key"] or "",
-        "username": row["username"] or "",
+        "username": real_username,
         "display_name": display,
         "bio": bio,
         "mood_status": mood_status,
         "interests": interests,
         "verified": bool(row["is_verified"]),
         "is_verified": bool(row["is_verified"]),
+        "is_creator": _is_creator_profile_row(row),
         "avatar": av,
         "avatar_b64": av,
         "avatar_url": avatar_url,
@@ -9855,14 +9976,25 @@ _BACKUP_TABLES = (
 
 
 def _is_creator_profile_row(row) -> bool:
-    """Создатель по строке профиля: username rod*/rid* или имя Родион/Родя."""
+    """Создатель строго по главному @username @rids_2026 либо флагу is_creator=1.
+
+    Имя «Родион/Родя/Rod» НЕ делает аккаунт создателем: обычный пользователь
+    с таким именем не должен получать синюю галочку или права создателя.
+    """
     if not row:
         return False
+    try:
+        keys = row.keys()
+    except Exception:  # noqa: BLE001
+        keys = []
+    if "is_creator" in keys:
+        try:
+            if int(row["is_creator"] or 0) == 1:
+                return True
+        except (TypeError, ValueError):
+            pass
     uname = (row["username"] or "").strip().lower()
-    if uname and uname in CREATOR_USERNAMES:
-        return True
-    dname = _norm_person_name(row["display_name"] or row["nickname"] or "")
-    return dname in ("родион", "родя", "rodion", "rod")
+    return bool(uname) and uname in CREATOR_USERNAMES
 
 
 def _admin_authorized(request) -> bool:
