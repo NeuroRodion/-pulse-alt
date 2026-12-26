@@ -84,19 +84,52 @@ from aiohttp import web
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+def _migrate_legacy_db(target_path: str, legacy_path: str) -> None:
+    """Переносит прежнюю базу pulsealt.db в altsvyaz.db, чтобы аккаунты не терялись."""
+    try:
+        if os.path.abspath(target_path) == os.path.abspath(legacy_path):
+            return
+        if os.path.exists(legacy_path) and not os.path.exists(target_path):
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            os.replace(legacy_path, target_path)
+            for suffix in ("-wal", "-shm"):
+                if os.path.exists(legacy_path + suffix):
+                    try:
+                        os.replace(legacy_path + suffix, target_path + suffix)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def _resolve_db_path() -> str:
-    """Постоянная директория для SQLite: /app/data (Bothost volume), иначе ./data."""
+    """Постоянный каталог для SQLite: /data/altsvyaz.db (если есть /data),
+    иначе /app/data/altsvyaz.db (Bothost volume), иначе ./data/altsvyaz.db."""
     env_db = (os.environ.get("PULSEALT_DB") or "").strip()
     if env_db:
         return env_db
+    candidates = []
+    if os.path.isdir("/data"):
+        candidates.append("/data")
     if os.path.isdir("/app") or os.environ.get("PULSEALT_FORCE_APP_DATA") == "1":
+        candidates.append("/app/data")
+    for d in candidates:
         try:
-            os.makedirs("/app/data", exist_ok=True)
-            if os.access("/app/data", os.W_OK):
-                return "/app/data/pulsealt.db"
+            os.makedirs(d, exist_ok=True)
+            if os.access(d, os.W_OK):
+                target = os.path.join(d, "altsvyaz.db")
+                _migrate_legacy_db(target, os.path.join(d, "pulsealt.db"))
+                return target
         except OSError:
             pass
-    return os.path.join(BASE_DIR, "data", "pulsealt.db")
+    local_dir = os.path.join(BASE_DIR, "data")
+    try:
+        os.makedirs(local_dir, exist_ok=True)
+    except OSError:
+        pass
+    target = os.path.join(local_dir, "altsvyaz.db")
+    _migrate_legacy_db(target, os.path.join(local_dir, "pulsealt.db"))
+    return target
 
 
 DB_PATH = _resolve_db_path()
@@ -5239,6 +5272,9 @@ async def api_auth_quick(request):
                 schedule_backup(delay=0.0)
                 vfields = _verification_fields(conn, user_key, display_name)
                 recovery_code = _ensure_recovery_code(conn, user_key)
+                # Принудительная фиксация транзакции: новый аккаунт записан на диск
+                # до ответа клиенту и не пропадёт после перезапуска сервера.
+                conn.commit()
                 av = _avatar_b64_for(conn, user_key)
                 key_backup_out = _encrypted_key_backup_for(conn, user_key)
                 return web.json_response({
@@ -5305,8 +5341,9 @@ async def api_auth_quick(request):
             _log_activity("login", username, display,
                           "Вход (быстрый)", ip_hash=ip_hash, ref="auth")
             vfields = _verification_fields(conn, profile_user_key, display)
-            av = _avatar_b64_for(conn, profile_user_key)
             recovery_code = _ensure_recovery_code(conn, profile_user_key)
+            conn.commit()
+            av = _avatar_b64_for(conn, profile_user_key)
             key_backup_out = _encrypted_key_backup_for(conn, profile_user_key)
             return web.json_response({
                 "ok": True,
