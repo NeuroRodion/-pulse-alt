@@ -6308,6 +6308,26 @@ async def api_dm_post(request):
     )
     # Мгновенная WebSocket-рассылка обоим участникам диалога.
     _ws_notify_dm(peer_key, user_key, msg)
+    # Отправка сообщения означает конец набора текста: вместе с new_message
+    # сразу шлём получателю typing_stop, чтобы «печатает...» гасло мгновенно
+    # без 4-секундного зависания (и без ожидания TTL _typing_state).
+    try:
+        if not is_self:
+            _typing_clear(user_key)
+            stop_username = _profile_username_for_key(user_key)
+            stop_targets = {peer_key}
+            try:
+                stop_targets.update(_call_identity_keys(peer_key))
+            except Exception:  # noqa: BLE001
+                pass
+            _ws_broadcast(sorted(stop_targets), {
+                "type": "typing_stop",
+                "from_key": user_key,
+                "from_username": stop_username,
+                "peer": peer_key,
+            })
+    except Exception:  # noqa: BLE001
+        pass
     return web.json_response({"ok": True, "message": msg})
 
 
