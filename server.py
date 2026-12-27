@@ -5896,63 +5896,54 @@ def _official_channel_info(conn, user_key: str) -> dict:
 
 async def api_chat_search(request):
     """Поиск людей по имени или @username (с аватарами) + официальный канал."""
-    user_key = _user_key(request)
+    user_key, _fp, _ip = _resolve_identity(request)
     q = (request.query.get("q") or "").strip().lstrip("@").strip()
     conn = _db_conn()
     rows = []
-    select_cols = ("user_key,nickname,username,display_name,friend_code,is_verified,"
-                   "last_seen_ts,last_seen_at,updated_at,created")
     # Людей показываем только по поисковому запросу, а не всем списком сразу.
     if not q:
         conn.close()
         return web.json_response({"ok": True, "people": [], "channel": None})
+    try:
+        _run_migrations(conn)
+    except Exception:  # noqa: BLE001
+        pass
     channel_info = _official_channel_info(conn, user_key) if _is_official_channel_query(q) else None
-    code = _norm_friend_code(q)
-    like = f"%{_norm_search(q)}%"
-    if code:
-        rows = conn.execute(
-            "SELECT " + select_cols + " FROM chat_profiles "
-            "WHERE friend_code=? ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
-            (code,),
-        ).fetchall()
-    elif like != "%%":
-        rows = conn.execute(
-            "SELECT " + select_cols + " FROM chat_profiles "
-            "WHERE LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? "
-            "OR LOWER(display_name) LIKE ? OR friend_code LIKE ? "
-            "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 80",
-            (like, like, like, like),
-        ).fetchall()
-    else:
+    try:
+        rows = _search_accounts_rows(conn, q, user_key) if len(q.lstrip("@").strip()) >= 2 else []
+        if not rows:
+            # Точное совпадение по другу-коду PA-XXXX.
+            code = _norm_friend_code(q)
+            if code:
+                rows = _search_accounts_rows(conn, code, user_key)
+    except Exception:  # noqa: BLE001
         rows = []
-    rows = _dedup_people_rows(rows)
     status_map = {}
     for r in rows:
         status_map[r["user_key"]] = _status_for(conn, r["user_key"], "", user_key)
     out = []
-    for r in rows:
-        av = _avatar_b64_for(conn, r["user_key"])
-        st = status_map.get(r["user_key"], {})
-        has_conv = _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False
-        if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, q, r["friend_code"]):
-            continue
+    for r in rows[:80]:
+        uk = r["user_key"]
+        av = _avatar_b64_for(conn, uk)
+        st = status_map.get(uk, {})
+        has_conv = _has_messages_for(conn, user_key, uk) if user_key != "guest" else False
         out.append({
-            "user_key": r["user_key"],
+            "user_key": uk,
             "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
             "username": r["username"] or "",
             "display_name": html_escape(r["display_name"] or r["nickname"] or r["username"] or ""),
-            "code": r["friend_code"],
-            "public_key": _public_key_for(conn, r["user_key"]),
+            "code": r["friend_code"] or "",
+            "public_key": _public_key_for(conn, uk),
             "is_online": st.get("is_online", False),
             "online_label": st.get("online_label", ""),
             "last_seen_at": st.get("last_seen_at", 0),
             "last_seen_ts": st.get("last_seen_ts", 0),
             "is_typing": st.get("is_typing", False),
             "battery_pct": st.get("battery_pct", -1),
-            "verified": bool(r["is_verified"]),
-            "is_verified": bool(r["is_verified"]),
+            "verified": bool(r.get("is_verified")),
+            "is_verified": bool(r.get("is_verified")),
             "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
-            "has_conversation": _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False,
+            "has_conversation": has_conv,
         })
     conn.close()
     return web.json_response({"ok": True, "people": out, "channel": channel_info})
@@ -6608,17 +6599,22 @@ async def api_dm_typing(request):
     try:
         tconn = _db_conn()
         try:
-            trow = tconn.execute(
-                "SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)
+            trow = _find_profile_row(tconn, code)
+            from_row = tconn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=? LIMIT 1", (user_key,)
             ).fetchone()
-            if not trow:
-                trow = tconn.execute(
-                    "SELECT user_key FROM chat_profiles WHERE user_key=?", (code,)
-                ).fetchone()
+            from_username = (from_row["username"] or "").strip().lstrip("@") if from_row else ""
         finally:
             tconn.close()
         if trow and trow["user_key"] and trow["user_key"] != user_key:
-            _ws_broadcast([trow["user_key"]], {"type": "typing", "from": user_key, "peer": trow["user_key"]})
+            peer_key = trow["user_key"]
+            _ws_broadcast(sorted(_call_identity_keys(peer_key) | {peer_key}), {
+                "type": "typing",
+                "from": user_key,
+                "from_key": user_key,
+                "from_username": from_username,
+                "peer": peer_key,
+            })
     except Exception:  # noqa: BLE001
         pass
     return web.json_response({"ok": True, "typing": True, "ttl_sec": _TYPING_TTL_SEC})
@@ -10808,7 +10804,27 @@ async def api_ws(request):
                                     peer = resolved
                             except Exception:  # noqa: BLE001
                                 pass
-                        _ws_broadcast([peer], {"type": "typing", "from": user_key})
+                        from_username = ""
+                        try:
+                            tconn = _db_conn()
+                            try:
+                                prow = tconn.execute(
+                                    "SELECT username FROM chat_profiles WHERE user_key=? LIMIT 1",
+                                    (user_key,),
+                                ).fetchone()
+                                if prow:
+                                    from_username = (prow["username"] or "").strip().lstrip("@")
+                            finally:
+                                tconn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _ws_broadcast(sorted(_call_identity_keys(peer) | {peer}), {
+                            "type": "typing",
+                            "from": user_key,
+                            "from_key": user_key,
+                            "from_username": from_username,
+                            "peer": peer,
+                        })
                 elif mtype == "offline":
                     if registered:
                         _mark_online_state(user_key, False)
@@ -10853,6 +10869,106 @@ async def _on_app_cleanup(app):
 # ---------------------------------------------------------------------------
 # «АльтСвязь 2.0.6»: единый поиск людей и каналов от 2 символов
 # ---------------------------------------------------------------------------
+def _search_accounts_rows(conn, raw_q, exclude_key=""):
+    """Ищет зарегистрированные аккаунты в users и chat_profiles от 2 символов.
+
+    Очищает запрос от @ и пробелов, сравнивает без учёта регистра (включая
+    кириллицу через Python .lower(), т.к. SQLite LOWER() не знает кириллицу),
+    исключает только самого текущего пользователя и технические guest-записи.
+    Возвращает список словарей с полями профиля (user_key, username,
+    display_name, nickname, friend_code, is_verified, last_seen_ts, last_seen_at).
+    """
+    q = (raw_q or "").strip().lstrip("@").strip().lower().replace("ё", "е")
+    if len(q) < 2:
+        return []
+
+    def _norm(v):
+        return (v or "").strip().lower().replace("ё", "е")
+
+    merged = {}
+
+    def _touch(uk, username="", display_name="", nickname="", friend_code="",
+               is_verified=0, last_seen_ts=0.0, last_seen_at=0, updated_at=0.0):
+        uk = (uk or "").strip()
+        if not uk or uk == "guest" or uk.lower().startswith("guest"):
+            return
+        if exclude_key and uk == exclude_key:
+            return
+        cur = merged.get(uk)
+        if cur is None:
+            cur = {
+                "user_key": uk, "username": "", "display_name": "", "nickname": "",
+                "friend_code": "", "is_verified": 0, "last_seen_ts": 0.0,
+                "last_seen_at": 0, "updated_at": 0.0,
+            }
+            merged[uk] = cur
+        if username and not cur["username"]:
+            cur["username"] = str(username).strip()
+        if display_name and not cur["display_name"]:
+            cur["display_name"] = str(display_name).strip()
+        if nickname and not cur["nickname"]:
+            cur["nickname"] = str(nickname).strip()
+        if friend_code and not cur["friend_code"]:
+            cur["friend_code"] = str(friend_code).strip()
+        try:
+            cur["is_verified"] = max(int(cur.get("is_verified") or 0), int(is_verified or 0))
+        except (TypeError, ValueError):
+            pass
+        for fld in ("last_seen_ts", "last_seen_at", "updated_at"):
+            try:
+                val = float(locals().get(fld) or 0)
+                if val > float(cur.get(fld) or 0):
+                    cur[fld] = val
+            except (TypeError, ValueError):
+                pass
+
+    # 1) Профили пользователей (username / display_name / nickname)
+    try:
+        for r in conn.execute(
+            "SELECT user_key, username, display_name, nickname, friend_code, is_verified, "
+            "last_seen_ts, last_seen_at, updated_at FROM chat_profiles"
+        ).fetchall():
+            _touch(
+                r["user_key"], r["username"], r["display_name"], r["nickname"],
+                r["friend_code"], r["is_verified"], r["last_seen_ts"],
+                r["last_seen_at"], r["updated_at"],
+            )
+    except sqlite3.Error:
+        pass
+
+    # 2) Вся таблица users (username/display_name добавляются, если колонки есть)
+    try:
+        ucols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "user_key" in ucols:
+            sel = ["user_key"]
+            sel.append("nickname" if "nickname" in ucols else "'' AS nickname")
+            sel.append("username" if "username" in ucols else "'' AS username")
+            sel.append("display_name" if "display_name" in ucols else "'' AS display_name")
+            sel.append("is_verified" if "is_verified" in ucols else "0 AS is_verified")
+            for r in conn.execute("SELECT " + ",".join(sel) + " FROM users").fetchall():
+                _touch(
+                    r["user_key"], r["username"], r["display_name"], r["nickname"],
+                    "", r["is_verified"],
+                )
+    except sqlite3.Error:
+        pass
+
+    out = []
+    for row in merged.values():
+        uname = _norm(row.get("username")).lstrip("@")
+        dname = _norm(row.get("display_name"))
+        nname = _norm(row.get("nickname"))
+        code = _norm(row.get("friend_code"))
+        if q in uname or q in dname or q in nname or (code and q == code):
+            row["_rank"] = 0 if (uname == q or uname.startswith(q) or nname.startswith(q) or dname.startswith(q)) else 1
+            out.append(row)
+    out.sort(key=lambda r: (
+        r.get("_rank", 1),
+        -max(float(r.get("last_seen_ts") or 0), float(r.get("last_seen_at") or 0), float(r.get("updated_at") or 0)),
+    ))
+    return out
+
+
 async def api_search_all(request):
     """GET /api/search?q=... — мгновенный поиск людей (display_name, @username)
     и каналов (официальный «АльтСвязь · Новости» + публичные каналы) от 2 символов.
@@ -10861,11 +10977,11 @@ async def api_search_all(request):
     """
     user_key, _fp, _ip = _resolve_identity(request)
     raw_q = (request.query.get("q") or "").strip()
-    q = raw_q.lstrip("@").strip().lower().replace("ё", "е")
+    q = raw_q.lstrip("@").strip().lower()
     if len(q) < 2:
         return web.json_response({"ok": True, "query": q, "people": [], "channels": [],
                                   "min_len": 2, "official": None})
-    like = f"%{q}%"
+    like = f"%{q.replace('ё', 'е')}%"
     conn = _db_conn()
     people = []
     channels = []
@@ -10875,37 +10991,22 @@ async def api_search_all(request):
             _run_migrations(conn)
         except Exception:  # noqa: BLE001
             pass
-        # --- Люди: по display_name / nickname / @username ---
+        # --- Люди: вся таблица users + профили по @username / имени / нику ---
         try:
-            rows = conn.execute(
-                "SELECT user_key,nickname,username,display_name,friend_code,is_verified,"
-                "last_seen_ts,last_seen_at FROM chat_profiles "
-                "WHERE LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(nickname) LIKE ? "
-                "ORDER BY COALESCE(last_seen_ts,0) DESC LIMIT 60",
-                (like, like, like),
-            ).fetchall()
-        except sqlite3.Error:
-            rows = []
-        try:
-            rows = _dedup_people_rows(rows)
+            rows = _search_accounts_rows(conn, raw_q, user_key)
         except Exception:  # noqa: BLE001
-            pass
-        for r in rows:
-            uk = r["user_key"] or ""
+            rows = []
+        for r in rows[:60]:
+            uk = r.get("user_key") or ""
             if not uk or uk == user_key or uk == "guest":
                 continue
-            name = r["display_name"] or r["nickname"] or r["username"] or ""
+            name = r.get("display_name") or r.get("nickname") or r.get("username") or ""
             try:
                 has_conv = _has_messages_for(conn, user_key, uk) if user_key != "guest" else False
             except Exception:  # noqa: BLE001
                 has_conv = False
             try:
-                if _should_hide_account(name, (r["username"] or ""), has_conv, raw_q, r["friend_code"]):
-                    continue
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                st = _status_for(conn, uk, r["friend_code"] or "", user_key)
+                st = _status_for(conn, uk, r.get("friend_code") or "", user_key)
             except Exception:  # noqa: BLE001
                 st = {}
             av = _avatar_b64_for(conn, uk)
@@ -10913,9 +11014,9 @@ async def api_search_all(request):
                 "user_key": uk,
                 "nick": html_escape(name),
                 "display_name": html_escape(name),
-                "username": r["username"] or "",
-                "code": r["friend_code"] or "",
-                "friend_code": r["friend_code"] or "",
+                "username": r.get("username") or "",
+                "code": r.get("friend_code") or "",
+                "friend_code": r.get("friend_code") or "",
                 "public_key": _public_key_for(conn, uk),
                 "is_online": bool(st.get("is_online", False)),
                 "online_label": st.get("online_label", ""),
@@ -10924,8 +11025,8 @@ async def api_search_all(request):
                 "gender": st.get("gender", ""),
                 "is_typing": bool(st.get("is_typing", False)),
                 "battery_pct": st.get("battery_pct", -1),
-                "verified": bool(r["is_verified"]),
-                "is_verified": bool(r["is_verified"]),
+                "verified": bool(r.get("is_verified")),
+                "is_verified": bool(r.get("is_verified")),
                 "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                 "has_conversation": has_conv,
                 "type": "user",
@@ -10988,7 +11089,7 @@ async def api_search_all(request):
 # «АльтСвязь 2.0.6»: входящие звонки (POST /api/calls/invite и др.)
 # ---------------------------------------------------------------------------
 _CALL_INVITES = {}
-CALL_INVITE_TTL_SEC = 45.0
+CALL_INVITE_TTL_SEC = 35.0
 _CALL_ROOM_STATUS = {}
 CALL_STATUS_TTL_SEC = 300.0
 
@@ -11021,29 +11122,173 @@ def _call_get_status(room):
 
 
 def _call_peer_user_key(conn, raw):
+    """Резолвит собеседника звонка: user_key, @username, PA-код или алиас устройства."""
     raw = (raw or "").strip()
     if not raw:
         return ""
-    code = _norm_friend_code(raw) or raw
+    uname = raw.lstrip("@").strip().lower()
+    code = _norm_friend_code(raw)
     row = None
     try:
-        row = conn.execute("SELECT user_key FROM chat_profiles WHERE friend_code=?", (code,)).fetchone()
-        if not row and raw:
-            row = conn.execute("SELECT user_key FROM chat_profiles WHERE user_key=?", (raw,)).fetchone()
-        if not row and raw:
-            uname = raw.lower().lstrip("@")
-            if uname:
-                row = conn.execute("SELECT user_key FROM chat_profiles WHERE LOWER(username)=?", (uname,)).fetchone()
+        # 1) user_key в профилях и пользователях
+        row = conn.execute("SELECT user_key FROM chat_profiles WHERE user_key=? LIMIT 1", (raw,)).fetchone()
+        if not row:
+            try:
+                row = conn.execute("SELECT user_key FROM users WHERE user_key=? LIMIT 1", (raw,)).fetchone()
+            except sqlite3.Error:
+                row = None
+        # 2) username (@username)
+        if not row and uname:
+            row = conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE LOWER(username)=? LIMIT 1", (uname,)
+            ).fetchone()
+        # 3) друг-код PA-XXXX
+        if not row and code:
+            row = conn.execute(
+                "SELECT user_key FROM chat_profiles WHERE friend_code=? LIMIT 1", (code,)
+            ).fetchone()
+        # 4) алиас устройства (старый ключ устройства / вторая запись)
+        if not row:
+            try:
+                alias = conn.execute(
+                    "SELECT user_key FROM device_aliases WHERE alias=? OR LOWER(alias)=? LIMIT 1",
+                    (raw, uname),
+                ).fetchone()
+                if alias and alias["user_key"]:
+                    row = conn.execute(
+                        "SELECT user_key FROM chat_profiles WHERE user_key=? LIMIT 1",
+                        (alias["user_key"],),
+                    ).fetchone()
+                    if not row:
+                        row = alias
+            except sqlite3.Error:
+                row = None
+        # 5) устройство по fingerprint (на случай, если передан device_fp)
+        if not row:
+            try:
+                dev = conn.execute(
+                    "SELECT user_key FROM devices WHERE device_fp=? LIMIT 1", (raw,)
+                ).fetchone()
+                if dev and dev["user_key"]:
+                    row = dev
+            except sqlite3.Error:
+                row = None
     except sqlite3.Error:
         row = None
-    return (row["user_key"] or "") if row else ""
+    uk = (row["user_key"] or "").strip() if row else ""
+    if uk:
+        # Если нашли по алиасу — приводим к каноническому ключу.
+        try:
+            canon = conn.execute(
+                "SELECT user_key FROM device_aliases WHERE alias=? LIMIT 1", (uk,)
+            ).fetchone()
+            if canon and canon["user_key"]:
+                uk = (canon["user_key"] or uk).strip()
+        except sqlite3.Error:
+            pass
+    return uk
+
+
+def _call_identity_keys(user_key):
+    """Все ключи/алиасы/@username получателя для поиска приглашений и WS-рассылки."""
+    keys = set()
+    uk = (user_key or "").strip()
+    if not uk or uk == "guest":
+        return keys
+    keys.add(uk)
+    conn = _db_conn()
+    try:
+        try:
+            row = conn.execute(
+                "SELECT username, friend_code FROM chat_profiles WHERE user_key=? LIMIT 1", (uk,)
+            ).fetchone()
+            if row:
+                uname = (row["username"] or "").strip().lower().lstrip("@")
+                if uname:
+                    keys.add(uname)
+                    keys.add("@" + uname)
+                if row["friend_code"]:
+                    keys.add(str(row["friend_code"]).strip())
+        except sqlite3.Error:
+            pass
+        try:
+            for a in conn.execute(
+                "SELECT alias FROM device_aliases WHERE user_key=?", (uk,)
+            ).fetchall():
+                alias = (a["alias"] or "").strip()
+                if alias:
+                    keys.add(alias)
+        except sqlite3.Error:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return keys
+
+
+def _call_find_invite(user_key):
+    """Активное (не старше 35 с) входящее приглашение для пользователя по любому его ключу."""
+    if not user_key or user_key == "guest":
+        return None
+    now = time.time()
+    my_keys = _call_identity_keys(user_key)
+    my_keys.add(user_key.strip().lower())
+    found = None
+    for k in list(_CALL_INVITES.keys()):
+        it = _CALL_INVITES.get(k) or {}
+        if now - float(it.get("ts") or 0) > CALL_INVITE_TTL_SEC:
+            _CALL_INVITES.pop(k, None)
+            continue
+        targets = set(str(x) for x in (it.get("target_keys") or []))
+        targets.add(str(k))
+        uname = str(it.get("peer_username") or "").strip().lower().lstrip("@")
+        matched = (
+            k == user_key
+            or k.lower() in my_keys
+            or bool(targets & my_keys)
+            or (bool(uname) and (uname in my_keys or ("@" + uname) in my_keys))
+        )
+        if matched:
+            if found is None or float(it.get("ts") or 0) >= float(found.get("ts") or 0):
+                found = it
+    return found
+
+
+def _call_pop_invite(user_key):
+    """Забирает и удаляет активное входящее приглашение пользователя (по всем ключам)."""
+    inv = _call_find_invite(user_key)
+    if not inv:
+        return None
+    room = str(inv.get("room") or "")
+    from_key = str(inv.get("from_key") or "")
+    for k in list(_CALL_INVITES.keys()):
+        it = _CALL_INVITES.get(k) or {}
+        if it is inv or (room and str(it.get("room") or "") == room and str(it.get("from_key") or "") == from_key):
+            _CALL_INVITES.pop(k, None)
+    return inv
+
+
+def _call_drop_room_invites(room, from_key=""):
+    """Убирает ожидающие приглашения комнаты (отмена/завершение/ответ)."""
+    room = str(room or "").strip()
+    from_key = str(from_key or "").strip()
+    for k in list(_CALL_INVITES.keys()):
+        it = _CALL_INVITES.get(k) or {}
+        same_room = bool(room) and str(it.get("room") or "") == room
+        same_from = bool(from_key) and str(it.get("from_key") or "") == from_key and (not room or not it.get("room"))
+        if same_room or same_from:
+            _CALL_INVITES.pop(k, None)
 
 
 async def api_calls_invite(request):
     """POST /api/calls/invite — сигнал входящего аудио-/видеозвонка собеседнику.
 
-    Тело: {peer|code|to, room, audio_only}. Собеседнику мгновенно уходит
-    WebSocket-событие call_invite, а также оно доступно через GET /api/calls/pending.
+    Тело: {peer_username, peer_key, room_id, call_type: "audio"|"video"}
+    (поддерживаются и старые поля peer|code|to|user_key, room, audio_only).
+    Собеседнику мгновенно уходит WebSocket-событие call_invite во все его сокеты,
+    а также приглашение доступно через GET /api/calls/pending (TTL 35 сек).
     """
     rate_err = _rate_limited(request)
     if rate_err:
@@ -11057,15 +11302,35 @@ async def api_calls_invite(request):
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
-    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
-    room = str(body.get("room") or "").strip()[:64]
-    audio_only = bool(body.get("audio_only", True))
-    if not raw_peer or not room:
+    peer_candidates = [
+        body.get("peer_key"),
+        body.get("peer_username"),
+        body.get("peer"),
+        body.get("code"),
+        body.get("to"),
+        body.get("user_key"),
+        body.get("username"),
+    ]
+    room = str(body.get("room_id") or body.get("room") or "").strip()[:64]
+    call_type = str(body.get("call_type") or "").strip().lower()
+    if call_type not in ("audio", "video"):
+        call_type = "audio" if bool(body.get("audio_only", True)) else "video"
+    audio_only = call_type == "audio"
+    if not room or not any(str(c or "").strip() for c in peer_candidates):
         return web.json_response({"ok": False, "error": "Нужен собеседник и комната звонка"}, status=400)
     conn = _db_conn()
     try:
-        peer_key = _call_peer_user_key(conn, raw_peer)
+        peer_key = ""
+        for cand in peer_candidates:
+            raw_c = str(cand or "").strip()
+            if not raw_c:
+                continue
+            peer_key = _call_peer_user_key(conn, raw_c)
+            if peer_key:
+                break
         from_name = ""
+        from_username = ""
+        peer_username = ""
         try:
             row = conn.execute(
                 "SELECT display_name, nickname, username FROM chat_profiles WHERE user_key=?",
@@ -11073,32 +11338,55 @@ async def api_calls_invite(request):
             ).fetchone()
             if row:
                 from_name = (row["display_name"] or row["nickname"] or row["username"] or "").strip()
+                from_username = (row["username"] or "").strip().lstrip("@")
         except sqlite3.Error:
             pass
+        if peer_key:
+            try:
+                prow = conn.execute(
+                    "SELECT username FROM chat_profiles WHERE user_key=?", (peer_key,)
+                ).fetchone()
+                if prow and prow["username"]:
+                    peer_username = (prow["username"] or "").strip().lstrip("@")
+            except sqlite3.Error:
+                pass
     finally:
         conn.close()
     if not peer_key or peer_key == "guest":
         return web.json_response({"ok": False, "error": "Собеседник не найден"}, status=404)
+    target_keys = _call_identity_keys(peer_key)
+    target_keys.add(peer_key)
     entry = {
         "room": room,
+        "room_id": room,
         "audio_only": audio_only,
+        "call_type": call_type,
         "from_key": user_key,
+        "from_username": from_username,
         "from_name": from_name,
+        "peer_key": peer_key,
+        "peer_username": peer_username,
+        "target_keys": sorted(target_keys),
         "ts": time.time(),
     }
     _CALL_INVITES[peer_key] = entry
     _call_set_status(room, "ringing")
-    _ws_broadcast([peer_key], {
+    # Рассылаем call_invite во все WebSocket-сокеты получателя (все его ключи/алиасы).
+    _ws_broadcast(sorted(target_keys), {
         "type": "call_invite",
         "room": room,
+        "room_id": room,
         "audio_only": audio_only,
+        "call_type": call_type,
         "from": user_key,
         "from_key": user_key,
+        "from_username": from_username,
         "from_name": from_name,
     })
     return web.json_response({
-        "ok": True, "peer_key": peer_key, "room": room,
-        "audio_only": audio_only, "from_name": from_name,
+        "ok": True, "peer_key": peer_key, "room": room, "room_id": room,
+        "audio_only": audio_only, "call_type": call_type, "from_name": from_name,
+        "ttl_sec": CALL_INVITE_TTL_SEC,
     })
 
 
@@ -11107,22 +11395,18 @@ async def api_calls_pending(request):
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "call": None}, status=401)
-    inv = None
-    now = time.time()
-    for k in list(_CALL_INVITES.keys()):
-        it = _CALL_INVITES.get(k) or {}
-        if now - float(it.get("ts") or 0) > CALL_INVITE_TTL_SEC:
-            _CALL_INVITES.pop(k, None)
-            continue
-        if k == user_key:
-            inv = it
+    inv = _call_find_invite(user_key)
     if not inv:
         return web.json_response({"ok": True, "call": None})
     return web.json_response({"ok": True, "call": {
-        "room": inv["room"],
+        "room": inv.get("room", ""),
+        "room_id": inv.get("room_id") or inv.get("room", ""),
         "audio_only": bool(inv.get("audio_only", True)),
+        "call_type": inv.get("call_type") or ("audio" if bool(inv.get("audio_only", True)) else "video"),
         "from_key": inv.get("from_key", ""),
+        "from_username": inv.get("from_username", ""),
         "from_name": inv.get("from_name", ""),
+        "ttl_sec": CALL_INVITE_TTL_SEC,
     }})
 
 
@@ -11135,12 +11419,12 @@ async def api_calls_decline(request):
     if not isinstance(body, dict):
         body = {}
     user_key, _fp, _ip = _resolve_identity(request)
-    inv = _CALL_INVITES.pop(user_key, None) if user_key else None
+    inv = _call_pop_invite(user_key) if user_key else None
     peer = ""
     if inv:
         peer = inv.get("from_key", "")
     if not peer:
-        raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or "").strip()
+        raw_peer = str(body.get("peer_key") or body.get("peer_username") or body.get("peer") or body.get("code") or body.get("to") or "").strip()
         if raw_peer:
             conn = _db_conn()
             try:
@@ -11148,11 +11432,13 @@ async def api_calls_decline(request):
             finally:
                 conn.close()
     if peer and peer != user_key:
-        room = (inv.get("room", "") if inv else "") or str(body.get("room") or "")
+        room = (inv.get("room", "") if inv else "") or str(body.get("room_id") or body.get("room") or "")
+        _call_drop_room_invites(room)
         _call_set_status(room, "ended", "rejected")
-        _ws_broadcast([peer], {"type": "call_rejected", "from": user_key, "room": room})
-        _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
-        _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
+        targets = sorted(_call_identity_keys(peer) | {peer})
+        _ws_broadcast(targets, {"type": "call_rejected", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
+        _ws_broadcast(targets, {"type": "call_reject", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
+        _ws_broadcast(targets, {"type": "call_declined", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
     return web.json_response({"ok": True, "declined": True, "rejected": True})
 
 
@@ -11217,7 +11503,10 @@ def _call_signal_store(peer_key, payload):
 def _call_peer_from_body(user_key, body, inv=None):
     if inv and inv.get("from_key"):
         return inv.get("from_key", "")
-    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
+    raw_peer = str(
+        body.get("peer_key") or body.get("peer") or body.get("peer_username")
+        or body.get("code") or body.get("to") or body.get("user_key") or ""
+    ).strip()
     return _call_resolve_peer(raw_peer) if raw_peer else ""
 
 
@@ -11232,18 +11521,20 @@ async def api_calls_answer(request):
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
-    inv = _CALL_INVITES.pop(user_key, None)
+    inv = _call_pop_invite(user_key)
     peer = _call_peer_from_body(user_key, body, inv)
-    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    room = str(body.get("room_id") or body.get("room") or (inv.get("room") if inv else "") or "")
     audio_only = bool(body.get("audio_only", inv.get("audio_only", True) if inv else True))
+    _call_drop_room_invites(room)
     if room:
         _call_set_status(room, "active")
     if peer and peer != user_key:
-        _ws_broadcast([peer], {
+        _ws_broadcast(sorted(_call_identity_keys(peer) | {peer}), {
             "type": "call_answer",
             "from": user_key,
             "from_key": user_key,
             "room": room,
+            "room_id": room,
             "audio_only": audio_only,
         })
     return web.json_response({"ok": True, "answered": True, "peer_key": peer, "room": room})
@@ -11258,14 +11549,16 @@ async def api_calls_reject(request):
     if not isinstance(body, dict):
         body = {}
     user_key, _fp, _ip = _resolve_identity(request)
-    inv = _CALL_INVITES.pop(user_key, None) if user_key else None
+    inv = _call_pop_invite(user_key) if user_key else None
     peer = _call_peer_from_body(user_key, body, inv)
-    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    room = str(body.get("room_id") or body.get("room") or (inv.get("room") if inv else "") or "")
+    _call_drop_room_invites(room)
     _call_set_status(room, "ended", "rejected")
     if peer and peer != user_key:
-        _ws_broadcast([peer], {"type": "call_rejected", "from": user_key, "room": room})
-        _ws_broadcast([peer], {"type": "call_reject", "from": user_key, "room": room})
-        _ws_broadcast([peer], {"type": "call_declined", "from": user_key, "room": room})
+        targets = sorted(_call_identity_keys(peer) | {peer})
+        _ws_broadcast(targets, {"type": "call_rejected", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
+        _ws_broadcast(targets, {"type": "call_reject", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
+        _ws_broadcast(targets, {"type": "call_declined", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
     return web.json_response({"ok": True, "rejected": True})
 
 
@@ -11280,13 +11573,15 @@ async def api_calls_end(request):
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
-    inv = _CALL_INVITES.pop(user_key, None)
+    inv = _call_pop_invite(user_key)
     peer = _call_peer_from_body(user_key, body, inv)
-    room = str(body.get("room") or (inv.get("room") if inv else "") or "")
+    room = str(body.get("room_id") or body.get("room") or (inv.get("room") if inv else "") or "")
+    _call_drop_room_invites(room)
     _call_set_status(room, "ended", "ended")
     if peer and peer != user_key:
-        _ws_broadcast([peer], {"type": "call_ended", "from": user_key, "room": room})
-        _ws_broadcast([peer], {"type": "call_end", "from": user_key, "room": room})
+        targets = sorted(_call_identity_keys(peer) | {peer})
+        _ws_broadcast(targets, {"type": "call_ended", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
+        _ws_broadcast(targets, {"type": "call_end", "from": user_key, "from_key": user_key, "room": room, "room_id": room})
     return web.json_response({"ok": True, "ended": True})
 
 
@@ -11308,12 +11603,15 @@ async def api_calls_signal(request):
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
         return web.json_response({"ok": False, "error": "Не авторизован"}, status=401)
-    raw_peer = str(body.get("peer") or body.get("code") or body.get("to") or body.get("user_key") or "").strip()
+    raw_peer = str(
+        body.get("peer_key") or body.get("peer") or body.get("peer_username")
+        or body.get("code") or body.get("to") or body.get("user_key") or ""
+    ).strip()
     peer_key = _call_resolve_peer(raw_peer)
     if not peer_key or peer_key == "guest":
         return web.json_response({"ok": False, "error": "Собеседник не найден"}, status=404)
     raw_type = str(body.get("type") or "").strip().lower()
-    room = str(body.get("room") or "")[:64]
+    room = str(body.get("room_id") or body.get("room") or "")[:64]
     if raw_type == "offer":
         event_type = "webrtc_offer"
     elif raw_type == "answer":
@@ -11452,7 +11750,7 @@ async def api_users_delete(request):
         _typing_clear(user_key)
     except Exception:  # noqa: BLE001
         pass
-    _CALL_INVITES.pop(user_key, None)
+    _call_pop_invite(user_key)
     try:
         _log_activity("account_delete", username, "", "Аккаунт удалён навсегда", ref="auth")
     except Exception:  # noqa: BLE001
