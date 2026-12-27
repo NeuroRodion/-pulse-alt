@@ -10948,6 +10948,101 @@ def _ws_notify_dm(peer_key, sender_key, msg):
     _ws_broadcast([peer_key, sender_key], payload)
 
 
+def _ws_typing_target_keys(data):
+    """Разбирает адресата события typing/typing_stop по всем известным идентификаторам."""
+    raw_ids = []
+    for field in (
+        "to", "peer", "to_username", "to_key", "to_user_key",
+        "peer_username", "peer_key", "to_id", "id",
+    ):
+        val = str(data.get(field) or "").strip()
+        if val:
+            raw_ids.append(val)
+    target_keys = set()
+    resolved_key = ""
+    for raw in raw_ids:
+        norm = raw.lstrip("@").strip().lower()
+        if raw:
+            target_keys.add(raw)
+        if norm:
+            target_keys.add(norm)
+            target_keys.add("@" + norm)
+        try:
+            rk = _call_resolve_peer(raw)
+        except Exception:  # noqa: BLE001
+            rk = ""
+        if rk and not resolved_key:
+            resolved_key = rk
+        if rk:
+            target_keys.add(rk)
+            try:
+                target_keys.update(_call_identity_keys(rk))
+            except Exception:  # noqa: BLE001
+                pass
+    norm_keys = {k.lstrip("@").strip().lower() for k in target_keys}
+    for ws_key in list(_WS_CLIENTS.keys()):
+        if ws_key == resolved_key or ws_key.strip().lower() in norm_keys:
+            target_keys.add(ws_key)
+    return raw_ids, target_keys, resolved_key
+
+
+def _ws_presence_peers(user_key):
+    """Активные собеседники пользователя (друзья/контакты в обе стороны)."""
+    peers = set()
+    uk = (user_key or "").strip()
+    if not uk or uk == "guest":
+        return peers
+    conn = _db_conn()
+    try:
+        try:
+            for r in conn.execute(
+                "SELECT friend_key FROM chat_friends WHERE user_key=?", (uk,)
+            ).fetchall():
+                v = (r["friend_key"] or "").strip()
+                if v and v != uk:
+                    peers.add(v)
+            for r in conn.execute(
+                "SELECT user_key FROM chat_friends WHERE friend_key=?", (uk,)
+            ).fetchall():
+                v = (r["user_key"] or "").strip()
+                if v and v != uk:
+                    peers.add(v)
+        except sqlite3.Error:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return peers
+
+
+def _ws_broadcast_offline(user_key, off_ts):
+    """Мгновенно сообщает активным собеседникам, что пользователь вышел (только что)."""
+    targets = set()
+    for peer in _ws_presence_peers(user_key):
+        targets.add(peer)
+        try:
+            targets.update(_call_identity_keys(peer))
+        except Exception:  # noqa: BLE001
+            pass
+    # Дополнительно — все открытые WS-собеседники, кроме самого ушедшего.
+    for ws_key in list(_WS_CLIENTS.keys()):
+        if ws_key != user_key:
+            targets.add(ws_key)
+    payload = {
+        "type": "presence",
+        "event": "offline",
+        "user_key": user_key,
+        "from_key": user_key,
+        "is_online": False,
+        "online_label": "был(а) только что",
+        "last_seen_ts": off_ts,
+        "last_seen_at": int(off_ts),
+    }
+    _ws_broadcast(sorted(targets), payload)
+
+
 async def api_ws(request):
     """GET /ws?token=... — WebSocket пользователя.
 
@@ -10987,42 +11082,8 @@ async def api_ws(request):
                         break
                 elif mtype == "typing":
                     # Собеседник ищется по любому идентификатору: user_key, username без @, id.
-                    raw_ids = []
-                    for field in (
-                        "to", "peer", "to_username", "to_key", "to_user_key",
-                        "peer_username", "peer_key", "to_id", "id",
-                    ):
-                        val = str(data.get(field) or "").strip()
-                        if val:
-                            raw_ids.append(val)
+                    raw_ids, target_keys, resolved_key = _ws_typing_target_keys(data)
                     if raw_ids:
-                        target_keys = set()
-                        resolved_key = ""
-                        for raw in raw_ids:
-                            norm = raw.lstrip("@").strip().lower()
-                            if raw:
-                                target_keys.add(raw)
-                            if norm:
-                                target_keys.add(norm)
-                                target_keys.add("@" + norm)
-                            try:
-                                rk = _call_resolve_peer(raw)
-                            except Exception:  # noqa: BLE001
-                                rk = ""
-                            if rk and not resolved_key:
-                                resolved_key = rk
-                            if rk:
-                                target_keys.add(rk)
-                                try:
-                                    target_keys.update(_call_identity_keys(rk))
-                                except Exception:  # noqa: BLE001
-                                    pass
-                        # Дополнительно захватываем все активные WS-ключи, совпавшие
-                        # с идентификаторами по регистру/@ (на случай алиасов устройства).
-                        norm_keys = {k.lstrip("@").strip().lower() for k in target_keys}
-                        for ws_key in list(_WS_CLIENTS.keys()):
-                            if ws_key == resolved_key or ws_key.strip().lower() in norm_keys:
-                                target_keys.add(ws_key)
                         from_username = _profile_username_for_key(user_key)
                         # Держим HTTP-фолбэк (/api/dm → peer_typing) в том же состоянии,
                         # что и мгновенное WebSocket-событие «печатает...».
@@ -11036,9 +11097,30 @@ async def api_ws(request):
                             "from_key": user_key,
                             "from_username": from_username,
                         })
+                elif mtype == "typing_stop":
+                    # Мгновенная остановка «печатает...» у собеседника в тот же тик.
+                    if registered:
+                        try:
+                            _typing_clear(user_key)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raw_ids, target_keys, _resolved_key = _ws_typing_target_keys(data)
+                    if raw_ids or target_keys:
+                        from_username = _profile_username_for_key(user_key)
+                        _ws_broadcast(sorted(target_keys), {
+                            "type": "typing_stop",
+                            "from_key": user_key,
+                            "from_username": from_username,
+                        })
                 elif mtype == "offline":
                     if registered:
-                        _mark_online_state(user_key, False)
+                        off_ts = int(time.time())
+                        _mark_online_state(user_key, False, off_ts)
+                        try:
+                            _typing_clear(user_key)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _ws_broadcast_offline(user_key, off_ts)
                 elif mtype in ("call_answer", "call_reject", "call_end",
                                "webrtc_offer", "webrtc_answer", "webrtc_ice"):
                     peer_raw = str(data.get("peer") or data.get("to") or "").strip()
@@ -11061,7 +11143,15 @@ async def api_ws(request):
                 conns.discard(ws)
                 if not conns:
                     _WS_CLIENTS.pop(user_key, None)
-                    _mark_online_state(user_key, False)
+                    off_ts = int(time.time())
+                    _mark_online_state(user_key, False, off_ts)
+                    try:
+                        _typing_clear(user_key)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # Мгновенно рассылаем собеседникам точный статус «только что»
+                    # (без 25-секундной задержки ONLINE_WINDOW_SEC).
+                    _ws_broadcast_offline(user_key, off_ts)
     return ws
 
 
@@ -11402,6 +11492,67 @@ def _call_peer_user_key(conn, raw):
     return uk
 
 
+def _call_clean_human_text(raw, user_key=""):
+    """Отбрасывает технические идентификаторы (user_key U_..., PA-XXXX, guest, цифры)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower().lstrip("@")
+    uk = str(user_key or "").strip().lower()
+    if not low or low == uk:
+        return ""
+    if low.startswith("u_") or low.startswith("pa-") or low.startswith("guest"):
+        return ""
+    if low.isdigit():
+        return ""
+    return s.strip().lstrip("@").strip()
+
+
+def _call_caller_identity(conn, user_key):
+    """Возвращает (from_name, from_username) звонящего из человеческих полей профиля."""
+    name = ""
+    username = ""
+    try:
+        row = conn.execute(
+            "SELECT display_name, nickname, username FROM chat_profiles WHERE user_key=? LIMIT 1",
+            (user_key,),
+        ).fetchone()
+        if row:
+            keys = row.keys()
+            if "display_name" in keys:
+                name = str(row["display_name"] or "").strip()
+            if not name and "nickname" in keys:
+                name = str(row["nickname"] or "").strip()
+            if "username" in keys:
+                username = str(row["username"] or "").strip().lstrip("@")
+    except sqlite3.Error:
+        pass
+    if not name or not username:
+        try:
+            ucols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "user_key" in ucols:
+                sel = ["user_key"]
+                sel.append("display_name" if "display_name" in ucols else "'' AS display_name")
+                sel.append("nickname" if "nickname" in ucols else "'' AS nickname")
+                sel.append("username" if "username" in ucols else "'' AS username")
+                urow = conn.execute(
+                    "SELECT " + ",".join(sel) + " FROM users WHERE user_key=? LIMIT 1",
+                    (user_key,),
+                ).fetchone()
+                if urow:
+                    if not name:
+                        name = str(urow["display_name"] or urow["nickname"] or "").strip()
+                    if not username:
+                        username = str(urow["username"] or "").strip().lstrip("@")
+        except sqlite3.Error:
+            pass
+    name = _call_clean_human_text(name, user_key)
+    username = _call_clean_human_text(username, user_key)
+    if not name:
+        name = username
+    return name, username
+
+
 def _call_identity_keys(user_key):
     """Все ключи/алиасы/@username получателя для поиска приглашений и WS-рассылки."""
     keys = set()
@@ -11542,19 +11693,8 @@ async def api_calls_invite(request):
             peer_key = _call_peer_user_key(conn, raw_c)
             if peer_key:
                 break
-        from_name = ""
-        from_username = ""
+        from_name, from_username = _call_caller_identity(conn, user_key)
         peer_username = ""
-        try:
-            row = conn.execute(
-                "SELECT display_name, nickname, username FROM chat_profiles WHERE user_key=?",
-                (user_key,),
-            ).fetchone()
-            if row:
-                from_name = (row["display_name"] or row["nickname"] or row["username"] or "").strip()
-                from_username = (row["username"] or "").strip().lstrip("@")
-        except sqlite3.Error:
-            pass
         if peer_key:
             try:
                 prow = conn.execute(
@@ -11592,6 +11732,7 @@ async def api_calls_invite(request):
         "from_key": user_key,
         "from_username": from_username,
         "from_name": from_name,
+        "caller_name": from_name,
         "peer_key": peer_key,
         "peer_username": peer_username,
         "target_keys": sorted(target_keys),
@@ -11610,10 +11751,13 @@ async def api_calls_invite(request):
         "from_key": user_key,
         "from_username": from_username,
         "from_name": from_name,
+        "caller_name": from_name,
+        "caller_username": from_username,
     })
     return web.json_response({
         "ok": True, "peer_key": peer_key, "room": room, "room_id": room,
         "audio_only": audio_only, "call_type": call_type, "from_name": from_name,
+        "from_username": from_username, "caller_name": from_name,
         "ttl_sec": CALL_INVITE_TTL_SEC,
     })
 
@@ -11626,14 +11770,31 @@ async def api_calls_pending(request):
     inv = _call_find_invite(user_key)
     if not inv:
         return web.json_response({"ok": True, "call": None})
+    from_name = str(inv.get("from_name") or inv.get("caller_name") or "").strip()
+    from_username = str(inv.get("from_username") or "").strip().lstrip("@")
+    from_key = str(inv.get("from_key") or "").strip()
+    if (not from_name or not from_username) and from_key:
+        conn = _db_conn()
+        try:
+            fresh_name, fresh_username = _call_caller_identity(conn, from_key)
+            if not from_name:
+                from_name = fresh_name
+            if not from_username:
+                from_username = fresh_username
+        finally:
+            conn.close()
+    from_name = _call_clean_human_text(from_name, from_key) or from_username
+    from_username = _call_clean_human_text(from_username, from_key)
     return web.json_response({"ok": True, "call": {
         "room": inv.get("room", ""),
         "room_id": inv.get("room_id") or inv.get("room", ""),
         "audio_only": bool(inv.get("audio_only", True)),
         "call_type": inv.get("call_type") or ("audio" if bool(inv.get("audio_only", True)) else "video"),
-        "from_key": inv.get("from_key", ""),
-        "from_username": inv.get("from_username", ""),
-        "from_name": inv.get("from_name", ""),
+        "from_key": from_key,
+        "from_username": from_username,
+        "from_name": from_name,
+        "caller_name": from_name,
+        "caller_username": from_username,
         "ttl_sec": CALL_INVITE_TTL_SEC,
     }})
 
