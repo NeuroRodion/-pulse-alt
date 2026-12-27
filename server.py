@@ -2853,33 +2853,13 @@ def _ddos_banned_ip(request: web.Request) -> str:
     return ""
 
 
-def _record_chat_flood(user_key: str) -> bool:
-    """True — разрешено отправить сообщение; False — слишком часто (флуд).
-
-    Анти-флуд общего чата: не чаще 1 сообщения в CHAT_MIN_INTERVAL_SEC.
-    """
-    now = time.time()
-    last = _CHAT_LAST.get(user_key, 0.0)
-    if now - last < CHAT_MIN_INTERVAL_SEC:
-        return False
-    _CHAT_LAST[user_key] = now
+def _record_chat_flood(user_key: str) -> bool:  # noqa: ARG001
+    """Отключено: жёсткий rate-limit оставлен только на входе/регистрации."""
     return True
 
 
-def _record_msg_flood(user_key: str) -> bool:
-    """Мягкий антиспам: не более MSG_FLOOD_MAX сообщений за MSG_FLOOD_WINDOW_SEC.
-
-    True — можно отправлять; False — пользователь превысил лимит.
-    """
-    if not user_key or user_key == "guest":
-        return True
-    now = time.time()
-    dq = _MSG_FLOOD[user_key]
-    while dq and now - dq[0] > MSG_FLOOD_WINDOW_SEC:
-        dq.popleft()
-    if len(dq) >= MSG_FLOOD_MAX:
-        return False
-    dq.append(now)
+def _record_msg_flood(user_key: str) -> bool:  # noqa: ARG001
+    """Отключено: рабочие маршруты сообщений/звонков не должны давать 429."""
     return True
 
 
@@ -2897,7 +2877,27 @@ def _purge_expired_stories() -> int:
         conn.close()
 
 
+# Жёсткий rate-limit только на входе и регистрации. Все рабочие маршруты
+# реального времени (звонки, typing, dm, chats, messages, ws, ping, профиль)
+# никогда не попадают под «слишком много попыток».
+AUTH_RATE_LIMIT_PATHS = (
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/quick",
+)
+
+
+def _is_auth_rate_limited_path(request: web.Request) -> bool:
+    try:
+        path = (request.path or "").rstrip("/")
+    except Exception:  # noqa: BLE001
+        return False
+    return path in AUTH_RATE_LIMIT_PATHS
+
+
 def _rate_limited(request: web.Request) -> str:
+    if not _is_auth_rate_limited_path(request):
+        return ""
     now = time.time()
     ip = _client_ip(request)
     key = _user_key(request)
@@ -7881,10 +7881,13 @@ async def _cors_middleware(request, handler):
         # Любой preflight-запрос отвечаем 200 OK с полным набором CORS-заголовков,
         # чтобы браузеры и приложения не видели «Failed to fetch».
         return web.Response(status=200, headers=_cors_headers(request))
-    # Быстрый in-memory анти-DDoS щит: выполняется до любого обращения к SQLite.
-    shield = _ddos_banned_ip(request)
-    if shield:
-        return web.json_response({"ok": False, "error": shield}, status=429)
+    # Быстрый in-memory анти-DDoS щит только для входа/регистрации:
+    # опросы звонков, typing, dm, chats и прочий realtime-трафик не считаются
+    # и никогда не получают 429 «слишком много попыток».
+    if _is_auth_rate_limited_path(request):
+        shield = _ddos_banned_ip(request)
+        if shield:
+            return web.json_response({"ok": False, "error": shield}, status=429)
     response = await handler(request)
     try:
         _presence_touch_from_request(request)
