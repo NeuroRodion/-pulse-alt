@@ -10986,44 +10986,55 @@ async def api_ws(request):
                     except Exception:  # noqa: BLE001
                         break
                 elif mtype == "typing":
-                    peer = str(data.get("peer") or data.get("to") or "").strip()
-                    if peer:
-                        # Мгновенная пересылка в тот же тик; если передан код чата,
-                        # резолвим его в user_key только когда такого WS-адресата нет.
-                        if registered and peer not in _WS_CLIENTS:
+                    # Собеседник ищется по любому идентификатору: user_key, username без @, id.
+                    raw_ids = []
+                    for field in (
+                        "to", "peer", "to_username", "to_key", "to_user_key",
+                        "peer_username", "peer_key", "to_id", "id",
+                    ):
+                        val = str(data.get(field) or "").strip()
+                        if val:
+                            raw_ids.append(val)
+                    if raw_ids:
+                        target_keys = set()
+                        resolved_key = ""
+                        for raw in raw_ids:
+                            norm = raw.lstrip("@").strip().lower()
+                            if raw:
+                                target_keys.add(raw)
+                            if norm:
+                                target_keys.add(norm)
+                                target_keys.add("@" + norm)
                             try:
-                                resolved = _call_resolve_peer(peer)
-                                if resolved:
-                                    peer = resolved
+                                rk = _call_resolve_peer(raw)
                             except Exception:  # noqa: BLE001
-                                pass
-                        from_username = ""
-                        try:
-                            tconn = _db_conn()
-                            try:
-                                prow = tconn.execute(
-                                    "SELECT username FROM chat_profiles WHERE user_key=? LIMIT 1",
-                                    (user_key,),
-                                ).fetchone()
-                                if prow:
-                                    from_username = (prow["username"] or "").strip().lstrip("@")
-                            finally:
-                                tconn.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                                rk = ""
+                            if rk and not resolved_key:
+                                resolved_key = rk
+                            if rk:
+                                target_keys.add(rk)
+                                try:
+                                    target_keys.update(_call_identity_keys(rk))
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        # Дополнительно захватываем все активные WS-ключи, совпавшие
+                        # с идентификаторами по регистру/@ (на случай алиасов устройства).
+                        norm_keys = {k.lstrip("@").strip().lower() for k in target_keys}
+                        for ws_key in list(_WS_CLIENTS.keys()):
+                            if ws_key == resolved_key or ws_key.strip().lower() in norm_keys:
+                                target_keys.add(ws_key)
+                        from_username = _profile_username_for_key(user_key)
                         # Держим HTTP-фолбэк (/api/dm → peer_typing) в том же состоянии,
                         # что и мгновенное WebSocket-событие «печатает...».
                         if registered:
                             try:
-                                _typing_set(user_key, peer)
+                                _typing_set(user_key, resolved_key or raw_ids[0].lstrip("@"))
                             except Exception:  # noqa: BLE001
                                 pass
-                        _ws_broadcast(sorted(_call_identity_keys(peer) | {peer}), {
+                        _ws_broadcast(sorted(target_keys), {
                             "type": "typing",
-                            "from": user_key,
                             "from_key": user_key,
                             "from_username": from_username,
-                            "peer": peer,
                         })
                 elif mtype == "offline":
                     if registered:
