@@ -46,12 +46,18 @@
     return api('/api/calls/signal', body).catch(function () {});
   }
 
+  // Российские STUN-серверы (для сборки и эксплуатации в РФ).
+  var ICE_SERVERS = [
+    {urls: 'stun:stun.sipnet.ru:3478'},
+    {urls: 'stun:stun.zadarma.com:3478'},
+    {urls: 'stun:stun.yandex.ru:3478'}
+  ];
+  var lastOfferSdp = '', lastAnswerSdp = '';
+
   function createPc() {
     pc = new RTCPeerConnection({
-      iceServers: [
-        {urls: 'stun:stun.l.google.com:19302'},
-        {urls: 'stun:stun1.l.google.com:19302'}
-      ]
+      iceServers: ICE_SERVERS,
+      iceCandidatePoolSize: 2
     });
     pc.onicecandidate = function (e) {
       if (e.candidate) {
@@ -75,15 +81,27 @@
     };
   }
 
+  function sendOffer() {
+    return pc.createOffer().then(function (offer) {
+      return pc.setLocalDescription(offer).then(function () {
+        lastOfferSdp = offer.sdp;
+        return signal('offer', {sdp: offer.sdp});
+      });
+    });
+  }
+
   function maybeOffer() {
     if (!isCaller || offerSent || !mediaReady || !wsOpen) return;
     offerSent = true;
-    pc.createOffer().then(function (offer) {
-      return pc.setLocalDescription(offer).then(function () {
-        return signal('offer', {sdp: offer.sdp});
-      });
-    }).catch(function () { notify('onFailed', 'Не удалось начать звонок'); });
+    sendOffer().catch(function () { notify('onFailed', 'Не удалось начать звонок'); });
   }
+
+  // Повтор offer, пока не пришёл answer: если собеседник принял звонок позже,
+  // чем истёк TTL первого сигнала, соединение всё равно установится без таймаута.
+  setInterval(function () {
+    if (!isCaller || !offerSent || remoteSet || !mediaReady || !wsOpen || !lastOfferSdp) return;
+    signal('offer', {sdp: lastOfferSdp});
+  }, 2500);
 
   function flushIce() {
     var list = pendingIce.splice(0);
@@ -103,13 +121,23 @@
       if (id > lastId) lastId = id;
     }
     var t = sig.type;
+    if (t === 'call_answer' && isCaller) {
+      // Собеседник нажал «Принять» — сразу повторяем offer, не дожидаясь таймера.
+      if (!remoteSet && lastOfferSdp) signal('offer', {sdp: lastOfferSdp});
+      return Promise.resolve();
+    }
     if (t === 'webrtc_offer' && !isCaller) {
-      if (remoteSet) return Promise.resolve();
+      if (remoteSet) {
+        // Повторный offer (потерялся answer) — повторяем сохранённый answer.
+        if (lastAnswerSdp) signal('answer', {sdp: lastAnswerSdp});
+        return Promise.resolve();
+      }
       remoteSet = true;
       return pc.setRemoteDescription({type: 'offer', sdp: sig.sdp || ''})
         .then(flushIce)
         .then(function () { return pc.createAnswer(); })
         .then(function (ans) {
+          lastAnswerSdp = ans.sdp;
           return pc.setLocalDescription(ans).then(function () {
             return signal('answer', {sdp: ans.sdp});
           });

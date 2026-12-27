@@ -540,6 +540,8 @@ _MIGRATION_COLUMNS = {
         ("is_pro", "INTEGER DEFAULT 0"),
         ("pro_until", "INTEGER DEFAULT 0"),
         ("stealth_mode", "INTEGER DEFAULT 0"),
+        ("hide_photo_from_strangers", "INTEGER DEFAULT 0"),
+        ("deny_strangers_calls", "INTEGER DEFAULT 0"),
         ("max_user_id", "TEXT"),
         ("password_hash", "TEXT"),
         ("password_salt", "TEXT"),
@@ -1081,7 +1083,10 @@ def _db_conn():
                 recovery_code TEXT DEFAULT '',
                 bio TEXT DEFAULT '',
                 mood_status TEXT DEFAULT '',
-                interests TEXT DEFAULT ''
+                interests TEXT DEFAULT '',
+                stealth_mode INTEGER DEFAULT 0,
+                hide_photo_from_strangers INTEGER DEFAULT 0,
+                deny_strangers_calls INTEGER DEFAULT 0
             )"""
         )
         # Оповещения о входе с нового устройства (push + баннер в приложении).
@@ -3661,6 +3666,14 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
     effective_ts = last_seen_ts if last_seen_ts > 0 else float(last_seen or 0)
     battery = int(row["battery_pct"] or -1) if "battery_pct" in keys else -1
     stealth = int(row["stealth_mode"] or 0) if "stealth_mode" in keys else 0
+    # «Режим невидимки» (АльтСвязь PRO): статус и время захода скрыты от других,
+    # но только пока подписка/права создателя активны.
+    if stealth and requester_user_key != user_key:
+        try:
+            if not _privacy_pro_active(conn, user_key):
+                stealth = 0
+        except Exception:  # noqa: BLE001
+            pass
     flag_online = bool(int(row["is_online"] or 0)) if "is_online" in keys else False
     has_ws = bool(_WS_CLIENTS.get(user_key))
     # Если last_seen_ts пустой: для онлайн-пользователя подставляем текущее время,
@@ -3697,22 +3710,24 @@ def _status_for(conn, user_key, chat_key, requester_user_key=None):
         gender = ""
     # Строгий онлайн: открытый WebSocket ИЛИ heartbeat/POST не старше 25 секунд.
     fresh = effective_ts > 0 and (time.time() - effective_ts) <= ONLINE_WINDOW_SEC
-    if stealth:
-        online, label, ts_out = False, _short_offline_label(effective_ts, gender), effective_ts
+    hidden_stealth = bool(stealth) and requester_user_key != user_key
+    if hidden_stealth:
+        # Невидимка: не раскрываем ни «в сети», ни время последнего захода.
+        online, label, ts_out = False, "не в сети", 0.0
     elif has_ws or (flag_online and fresh):
         online, label, ts_out = True, "в сети", effective_ts
     else:
         online, label, ts_out = False, _short_offline_label(effective_ts, gender), effective_ts
     is_typing = False
-    if chat_key:
+    if chat_key and not hidden_stealth:
         is_typing = _typing_active(user_key, chat_key)
     return {
         "is_online": online,
         "online_label": label,
-        "last_seen_at": last_seen,
+        "last_seen_at": 0 if hidden_stealth else last_seen,
         "last_seen_ts": ts_out,
         "is_typing": is_typing,
-        "battery_pct": battery if (not stealth and requester_user_key != user_key) else -1,
+        "battery_pct": battery if (not hidden_stealth and requester_user_key != user_key) else -1,
         "gender": gender,
     }
 
@@ -3953,6 +3968,56 @@ def _has_messages_for(conn, user_key, other_key):
         return row is not None
     except Exception:
         return False
+
+
+def _is_contact_for(conn, user_key, other_key) -> bool:
+    """Знакомый ли собеседник: есть переписка или контакт в chat_friends."""
+    a = (user_key or "").strip()
+    b = (other_key or "").strip()
+    if not a or not b or a == "guest" or b == "guest":
+        return False
+    if a == b:
+        return True
+    try:
+        if _has_messages_for(conn, a, b):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM chat_friends WHERE (user_key=? AND friend_key=?) "
+            "OR (user_key=? AND friend_key=?) LIMIT 1",
+            (a, b, b, a),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _privacy_flag(conn, user_key, column: str) -> bool:
+    """Читает булев флаг приватности из chat_profiles (0 при отсутствии колонки)."""
+    if column not in ("stealth_mode", "hide_photo_from_strangers", "deny_strangers_calls"):
+        return False
+    try:
+        row = conn.execute(
+            f"SELECT {column} FROM chat_profiles WHERE user_key=?", (user_key,)
+        ).fetchone()
+        return bool(row and int(row[column] or 0))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _avatar_b64_for_viewer(conn, target_key, viewer_key):
+    """Аватар для конкретного зрителя: PRO-флаг скрывает фото от посторонних."""
+    try:
+        if (viewer_key or "") != (target_key or "") and _privacy_flag(
+            conn, target_key, "hide_photo_from_strangers"
+        ):
+            if not _is_contact_for(conn, viewer_key, target_key):
+                return ""
+    except Exception:  # noqa: BLE001
+        pass
+    return _avatar_b64_for(conn, target_key)
 
 def _is_creator_user_key(conn, user_key):
     """Создатель ли пользователь (строго по @rids_2026 / is_creator=1)."""
@@ -5257,6 +5322,9 @@ async def api_auth_register(request):
     recovery_code = _ensure_recovery_code(vconn, user_key)
     key_backup_out = _encrypted_key_backup_for(vconn, user_key)
     av = _avatar_b64_for(vconn, user_key)
+    reg_invisible = _privacy_flag(vconn, user_key, "stealth_mode")
+    reg_hide_photo = _privacy_flag(vconn, user_key, "hide_photo_from_strangers")
+    reg_deny_calls = _privacy_flag(vconn, user_key, "deny_strangers_calls")
     vconn.close()
     return web.json_response({
         "ok": True,
@@ -5270,6 +5338,9 @@ async def api_auth_register(request):
         "avatar_b64": av,
         "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
         "is_pro": False,
+        "invisible": reg_invisible,
+        "hide_photo_from_strangers": reg_hide_photo,
+        "deny_strangers_calls": reg_deny_calls,
         "recovery_code": recovery_code,
         "encrypted_key_backup": key_backup_out,
         **vfields,
@@ -5359,6 +5430,9 @@ async def api_auth_login(request):
     payload["encrypted_key_backup"] = _encrypted_key_backup_for(conn, profile_user_key)
     payload["notify_new_logins"] = notify_new_logins
     payload["dm_privacy"] = dm_privacy
+    payload["invisible"] = _privacy_flag(conn, profile_user_key, "stealth_mode")
+    payload["hide_photo_from_strangers"] = _privacy_flag(conn, profile_user_key, "hide_photo_from_strangers")
+    payload["deny_strangers_calls"] = _privacy_flag(conn, profile_user_key, "deny_strangers_calls")
     payload["ok"] = True
     payload["note"] = "Вход выполнен"
     conn.close()
@@ -5578,6 +5652,9 @@ async def api_auth_quick(request):
                 "avatar_b64": av,
                 "avatar_url": ("data:image/jpeg;base64," + av) if av else "",
                 "is_pro": is_pro,
+                "invisible": _privacy_flag(conn, profile_user_key, "stealth_mode"),
+                "hide_photo_from_strangers": _privacy_flag(conn, profile_user_key, "hide_photo_from_strangers"),
+                "deny_strangers_calls": _privacy_flag(conn, profile_user_key, "deny_strangers_calls"),
                 "recovery_code": recovery_code,
                 "encrypted_key_backup": key_backup_out,
                 **vfields,
@@ -5692,7 +5769,7 @@ async def api_search_people(request):
     conn.close()
     out = []
     for r in rows:
-        av = _avatar_b64_for(conn, r["user_key"])
+        av = _avatar_b64_for_viewer(conn, r["user_key"], user_key)
         has_conv = _has_messages_for(conn, user_key, r["user_key"]) if user_key != "guest" else False
         if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, q, r["friend_code"]):
             continue
@@ -5810,7 +5887,7 @@ async def api_chat_people(request):
         if _should_hide_account((r["nickname"] or r["display_name"] or ""), (r["username"] or ""), has_conv, "", r["friend_code"]):
             continue
         st = _status_for(conn, r["user_key"], "", user_key)
-        av = _avatar_b64_for(conn, r["user_key"])
+        av = _avatar_b64_for_viewer(conn, r["user_key"], user_key)
         out.append({
             "user_key": r["user_key"],
             "nick": html_escape(r["nickname"] or r["display_name"] or r["username"] or ""),
@@ -5924,7 +6001,7 @@ async def api_chat_search(request):
     out = []
     for r in rows[:80]:
         uk = r["user_key"]
-        av = _avatar_b64_for(conn, uk)
+        av = _avatar_b64_for_viewer(conn, uk, user_key)
         st = status_map.get(uk, {})
         has_conv = _has_messages_for(conn, user_key, uk) if user_key != "guest" else False
         out.append({
@@ -5961,7 +6038,7 @@ async def api_friends_list(request):
     out = []
     for r in rows:
         st = _status_for(conn, r["user_key"], "", user_key)
-        av = _avatar_b64_for(conn, r["user_key"])
+        av = _avatar_b64_for_viewer(conn, r["user_key"], user_key)
         out.append({
             "user_key": r["user_key"], "nick": html_escape(r["nickname"]), "code": r["friend_code"],
             "public_key": _public_key_for(conn, r["user_key"]),
@@ -6020,7 +6097,7 @@ async def api_chats(request):
             if last is None:
                 continue
             st = _status_for(conn, fk, r["friend_code"] or "", user_key)
-            av = _avatar_b64_for(conn, fk)
+            av = _avatar_b64_for_viewer(conn, fk, user_key)
             real_username = (r["username"] or "").strip()
             if real_username.upper().startswith("PA-"):
                 real_username = ""
@@ -6282,7 +6359,7 @@ async def api_dm_get(request):
     peer_status = _status_for(conn, friend["user_key"], friend["friend_code"], user_key)
     my_status = _status_for(conn, user_key, friend["friend_code"], friend["user_key"])
     peer_public_key = _public_key_for(conn, friend["user_key"])
-    peer_avatar = _avatar_b64_for(conn, friend["user_key"])
+    peer_avatar = _avatar_b64_for_viewer(conn, friend["user_key"], user_key)
     conn.close()
     out = [{
         "id": r["id"], "user_key": r["user_key"], "nick": html_escape(r["sender_nick"]),
@@ -7922,6 +7999,9 @@ async def api_me(request):
             } for r in alert_rows]
         except sqlite3.Error:
             login_alerts = []
+        me_invisible = _privacy_flag(conn, user_key, "stealth_mode")
+        me_hide_photo = _privacy_flag(conn, user_key, "hide_photo_from_strangers")
+        me_deny_calls = _privacy_flag(conn, user_key, "deny_strangers_calls")
     finally:
         conn.close()
     avatar_url = ("data:image/jpeg;base64," + av) if av else ""
@@ -7938,6 +8018,9 @@ async def api_me(request):
         "avatar_url": avatar_url,
         "dm_privacy": dm_privacy,
         "notify_new_logins": notify_new_logins,
+        "invisible": me_invisible,
+        "hide_photo_from_strangers": me_hide_photo,
+        "deny_strangers_calls": me_deny_calls,
         "recovery_code": recovery_code,
         "login_alerts": login_alerts,
         "is_pro": is_pro,
@@ -7955,6 +8038,9 @@ async def api_me(request):
             "avatar_url": avatar_url,
             "dm_privacy": dm_privacy,
             "notify_new_logins": notify_new_logins,
+            "invisible": me_invisible,
+            "hide_photo_from_strangers": me_hide_photo,
+            "deny_strangers_calls": me_deny_calls,
             "recovery_code": recovery_code,
             "is_pro": is_pro,
             "is_creator": is_creator,
@@ -7990,6 +8076,18 @@ async def api_privacy_update(request):
         _ensure_profile(conn, user_key)
         updates = []
         args = []
+        pro_fields = ("invisible", "hide_photo_from_strangers", "deny_strangers_calls")
+        if any(k in body for k in pro_fields):
+            # Расширенная приватность — платная функция АльтСвязь PRO (или владелец).
+            if not _privacy_pro_active(conn, user_key):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "Доступно с подпиской АльтСвязь PRO",
+                        "need_pro": True,
+                    },
+                    status=403,
+                )
         if "dm_privacy" in body:
             value = str(body.get("dm_privacy") or "").strip().lower()
             if value not in ("all", "contacts", "nobody"):
@@ -8002,6 +8100,15 @@ async def api_privacy_update(request):
             flag = 1 if bool(body.get("notify_new_logins")) else 0
             updates.append("notify_new_logins=?")
             args.append(flag)
+        if "invisible" in body:
+            updates.append("stealth_mode=?")
+            args.append(1 if bool(body.get("invisible")) else 0)
+        if "hide_photo_from_strangers" in body:
+            updates.append("hide_photo_from_strangers=?")
+            args.append(1 if bool(body.get("hide_photo_from_strangers")) else 0)
+        if "deny_strangers_calls" in body:
+            updates.append("deny_strangers_calls=?")
+            args.append(1 if bool(body.get("deny_strangers_calls")) else 0)
         if not updates:
             return web.json_response(
                 {"ok": False, "error": "Не передано ни одного параметра"}, status=400
@@ -8013,12 +8120,18 @@ async def api_privacy_update(request):
         conn.commit()
         dm_privacy = _dm_privacy_for(conn, user_key)
         notify_new_logins = _notify_new_logins_for(conn, user_key)
+        invisible = _privacy_flag(conn, user_key, "stealth_mode")
+        hide_photo = _privacy_flag(conn, user_key, "hide_photo_from_strangers")
+        deny_calls = _privacy_flag(conn, user_key, "deny_strangers_calls")
     finally:
         conn.close()
     return web.json_response({
         "ok": True,
         "dm_privacy": dm_privacy,
         "notify_new_logins": notify_new_logins,
+        "invisible": invisible,
+        "hide_photo_from_strangers": hide_photo,
+        "deny_strangers_calls": deny_calls,
     })
 
 
@@ -8913,8 +9026,9 @@ async def api_user_profile(request):
         bio = (row["bio"] or "").strip()
         mood_status = (row["mood_status"] or "").strip()
         interests = _interests_from(row)
-        av = _avatar_b64_for(conn, row["user_key"])
+        av = _avatar_b64_for_viewer(conn, row["user_key"], user_key)
         avatar_url = ("data:image/jpeg;base64," + av) if av else ""
+        target_public_key = _public_key_for(conn, row["user_key"])
         # Реальный статус присутствия: «● в сети» или точное время последнего визита.
         try:
             st = _status_for(conn, row["user_key"], "", user_key)
@@ -8936,6 +9050,7 @@ async def api_user_profile(request):
         "verified": bool(row["is_verified"]),
         "is_verified": bool(row["is_verified"]),
         "is_creator": _is_creator_profile_row(row),
+        "public_key": target_public_key,
         "avatar": av,
         "avatar_b64": av,
         "avatar_url": avatar_url,
@@ -10119,6 +10234,29 @@ def _profile_pro_active(conn, user_key) -> bool:
         return False
     until = sub["unlimited_until"] or ""
     return (not until) or (date.fromisoformat(until) >= date.today())
+
+
+def _privacy_pro_active(conn, user_key) -> bool:
+    """Доступ к расширенной приватности: создатель, PRO-подписка или флаг is_pro профиля."""
+    if not user_key or user_key == "guest":
+        return False
+    try:
+        if _is_creator_user_key(conn, user_key):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        row = conn.execute(
+            "SELECT is_pro FROM chat_profiles WHERE user_key=?", (user_key,)
+        ).fetchone()
+        if row and int(row["is_pro"] or 0):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return _profile_pro_active(conn, user_key)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _history_to_messages(history):
@@ -11361,6 +11499,7 @@ async def api_calls_invite(request):
     if not room or not any(str(c or "").strip() for c in peer_candidates):
         return web.json_response({"ok": False, "error": "Нужен собеседник и комната звонка"}, status=400)
     conn = _db_conn()
+    stranger_calls_blocked = False
     try:
         peer_key = ""
         for cand in peer_candidates:
@@ -11392,10 +11531,24 @@ async def api_calls_invite(request):
                     peer_username = (prow["username"] or "").strip().lstrip("@")
             except sqlite3.Error:
                 pass
+            # «Запретить звонки от незнакомцев» (АльтСвязь PRO): блокируем вызов
+            # от того, с кем нет переписки/контакта. Создатель и сам звонящий — исключения.
+            if (
+                peer_key != user_key
+                and _privacy_flag(conn, peer_key, "deny_strangers_calls")
+                and not _is_contact_for(conn, user_key, peer_key)
+                and not _is_creator_user_key(conn, user_key)
+            ):
+                stranger_calls_blocked = True
     finally:
         conn.close()
     if not peer_key or peer_key == "guest":
         return web.json_response({"ok": False, "error": "Собеседник не найден"}, status=404)
+    if stranger_calls_blocked:
+        return web.json_response(
+            {"ok": False, "error": "Пользователь принимает звонки только от знакомых"},
+            status=403,
+        )
     target_keys = _call_identity_keys(peer_key)
     target_keys.add(peer_key)
     entry = {
