@@ -6053,6 +6053,20 @@ async def api_friends_list(request):
     return web.json_response({"ok": True, "friends": out})
 
 
+def _account_exists_in_users(conn, user_key) -> bool:
+    """Есть ли аккаунт с таким user_key в таблице users (не удалён ли он)."""
+    uk = (user_key or "").strip()
+    if not uk:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM users WHERE user_key=? LIMIT 1", (uk,)
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return True
+
+
 async def api_chats(request):
     """GET /api/chats — список чатов пользователя.
 
@@ -6060,6 +6074,7 @@ async def api_chats(request):
     переписки (есть хотя бы 1 сообщение между пользователями). Посторонние
     зарегистрированные люди сюда не попадают — они находятся через поиск
     (/api/users/search) и появляются в чатах после первого сообщения.
+    Удалённые аккаунты (нет в таблице users) в список чатов не возвращаются.
     """
     user_key, _fp, _ip = _resolve_identity(request)
     if not user_key or user_key == "guest":
@@ -6085,6 +6100,8 @@ async def api_chats(request):
         conversations = []
         for r in rows:
             fk = r["user_key"]
+            if not _account_exists_in_users(conn, fk):
+                continue
             if not _has_messages_for(conn, user_key, fk):
                 continue
             last = conn.execute(
@@ -11183,6 +11200,8 @@ async def api_search_all(request):
             uk = r.get("user_key") or ""
             if not uk or uk == user_key or uk == "guest":
                 continue
+            if not _account_exists_in_users(conn, uk):
+                continue
             name = r.get("display_name") or r.get("nickname") or r.get("username") or ""
             try:
                 has_conv = _has_messages_for(conn, user_key, uk) if user_key != "guest" else False
@@ -11924,6 +11943,10 @@ async def api_users_delete(request):
         ]
         if username:
             statements.append(("DELETE FROM pro_subscriptions WHERE username=?", (username,)))
+            # Упоминания удалённого аккаунта в списках диалогов других людей.
+            statements.append(("DELETE FROM chat_friends WHERE LOWER(friend_key)=?", (username.lower(),)))
+            statements.append(("DELETE FROM chat_friends WHERE LOWER(user_key)=?", (username.lower(),)))
+            statements.append(("DELETE FROM device_aliases WHERE LOWER(alias)=?", (username.lower(),)))
         with _DB_LOCK:
             for sql, args in statements:
                 try:
