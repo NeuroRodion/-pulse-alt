@@ -10749,9 +10749,44 @@ def _ws_broadcast(user_keys, payload):
                 pass
 
 
+def _profile_username_for_key(user_key):
+    """@username (без @) профиля по user_key — для идентификации отправителя на клиенте."""
+    uk = (user_key or "").strip()
+    if not uk or uk == "guest":
+        return ""
+    try:
+        conn = _db_conn()
+        try:
+            row = conn.execute(
+                "SELECT username FROM chat_profiles WHERE user_key=? LIMIT 1", (uk,)
+            ).fetchone()
+            if row:
+                return (row["username"] or "").strip().lstrip("@")
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def _ws_notify_dm(peer_key, sender_key, msg):
-    """Мгновенная доставка нового личного сообщения через WebSocket."""
-    payload = {"type": "message", "peer": sender_key, "message": msg}
+    """Мгновенная доставка нового личного сообщения через WebSocket.
+
+    В событии передаются все идентификаторы отправителя (from_key, from_username,
+    message.username), чтобы клиент мгновенно сопоставил собеседника по любому из них.
+    """
+    sender_username = _profile_username_for_key(sender_key)
+    msg_out = dict(msg) if isinstance(msg, dict) else msg
+    if isinstance(msg_out, dict) and sender_username:
+        msg_out.setdefault("username", sender_username)
+        msg_out.setdefault("sender_username", sender_username)
+    payload = {
+        "type": "message",
+        "peer": sender_key,
+        "from_key": sender_key,
+        "from_username": sender_username,
+        "message": msg_out,
+    }
     _ws_broadcast([peer_key, sender_key], payload)
 
 
@@ -10818,6 +10853,13 @@ async def api_ws(request):
                                 tconn.close()
                         except Exception:  # noqa: BLE001
                             pass
+                        # Держим HTTP-фолбэк (/api/dm → peer_typing) в том же состоянии,
+                        # что и мгновенное WebSocket-событие «печатает...».
+                        if registered:
+                            try:
+                                _typing_set(user_key, peer)
+                            except Exception:  # noqa: BLE001
+                                pass
                         _ws_broadcast(sorted(_call_identity_keys(peer) | {peer}), {
                             "type": "typing",
                             "from": user_key,
